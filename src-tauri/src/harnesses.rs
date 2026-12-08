@@ -1,6 +1,7 @@
-use crate::roam_ops::find_cli;
+use crate::roam_ops::{find_cli, home_dir, open_external_url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,10 +12,14 @@ pub struct SubHarnessInfo {
     pub display_name: String,
     pub binary: String,
     pub installed: bool,
+    pub logged_in: bool,
+    pub enabled: bool,
     pub is_current_host: bool,
     pub callable: bool,
     pub supports_acp: bool,
     pub strengths: String,
+    pub install_url: String,
+    pub account_url: String,
     #[serde(default)]
     pub models_hint: Vec<String>,
 }
@@ -29,6 +34,45 @@ pub struct CustomHarnessSpec {
     pub strengths: String,
     #[serde(default)]
     pub supports_acp: bool,
+    #[serde(default)]
+    pub install_url: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HarnessPrefs {
+    #[serde(default)]
+    disabled: Vec<String>,
+}
+
+fn prefs_path() -> PathBuf {
+    home_dir().join(".orchroam-harness-prefs.json")
+}
+
+fn load_disabled_set() -> HashSet<String> {
+    let Ok(raw) = fs::read_to_string(prefs_path()) else {
+        return HashSet::new();
+    };
+    let prefs: HarnessPrefs = serde_json::from_str(&raw).unwrap_or_default();
+    prefs.disabled.into_iter().collect()
+}
+
+pub fn set_harness_enabled(harness_id: &str, enabled: bool) -> Result<(), String> {
+    let id = normalize_host(harness_id);
+    let mut set = load_disabled_set();
+    if enabled {
+        set.remove(&id);
+    } else {
+        set.insert(id);
+    }
+    let mut list: Vec<String> = set.into_iter().collect();
+    list.sort();
+    let body = serde_json::to_string_pretty(&HarnessPrefs { disabled: list })
+        .map_err(|e| e.to_string())?;
+    fs::write(prefs_path(), body + "\n").map_err(|e| format!("保存开关状态失败: {}", e))
+}
+
+pub fn is_harness_enabled(harness_id: &str) -> bool {
+    !load_disabled_set().contains(&normalize_host(harness_id))
 }
 
 pub fn normalize_host(host: &str) -> String {
@@ -51,22 +95,125 @@ fn load_custom_specs(orch_home: &Path) -> Vec<CustomHarnessSpec> {
     serde_json::from_str::<Vec<CustomHarnessSpec>>(&raw).unwrap_or_default()
 }
 
+/// Fast non-destructive login status probe for installed CLIs.
+fn check_logged_in(id: &str, bin: &Path) -> bool {
+    match id {
+        "codex" => Command::new(bin)
+            .args(["login", "status"])
+            .output()
+            .map(|o| {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+                .to_lowercase();
+                o.status.success() && combined.contains("logged in")
+            })
+            .unwrap_or(false),
+        "antigravity" => Command::new(bin)
+            .arg("models")
+            .output()
+            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            .unwrap_or(false),
+        "claude" => {
+            if home_dir().join(".claude.json").is_file() || std::env::var("ANTHROPIC_API_KEY").is_ok() {
+                return true;
+            }
+            Command::new(bin)
+                .args(["auth", "status"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        "opencode" => {
+            home_dir().join(".local/share/opencode/auth.json").is_file()
+                || home_dir().join(".config/opencode/opencode.json").is_file()
+        }
+        "gemini" => {
+            home_dir().join(".gemini/oauth_creds.json").is_file()
+                || std::env::var("GEMINI_API_KEY").is_ok()
+        }
+        _ => true,
+    }
+}
+
+/// Launch interactive login or switch-account flow in the OS terminal (macOS Terminal / Windows cmd).
+pub fn launch_harness_auth(harness_id: &str, switch_account: bool) -> Result<String, String> {
+    let id = normalize_host(harness_id);
+    let shell_cmd = match (id.as_str(), switch_account) {
+        ("codex", false) => "codex login",
+        ("codex", true) => "codex logout && codex login",
+        ("antigravity", false) => "agy",
+        ("antigravity", true) => "agy",
+        ("claude", false) => "claude login",
+        ("claude", true) => "claude logout && claude login",
+        ("opencode", _) => "opencode auth login",
+        ("gemini", _) => "gemini",
+        _ => return Err(format!("暂不支持自动拉起 '{}' 的登录命令", id)),
+    };
+
+    // For Antigravity switch-account, also open account portal as helpful fallback
+    if id == "antigravity" && switch_account {
+        let _ = open_external_url("https://antigravity.google");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "tell application \"Terminal\"\n  activate\n  do script \"{}\"\nend tell",
+            shell_cmd.replace('"', "\\\"")
+        );
+        Command::new("osascript")
+            .args(["-e", &script])
+            .spawn()
+            .map_err(|e| format!("无法打开 Terminal: {}", e))?;
+        Ok(format!(
+            "已在终端打开 {} 命令（{}），完成登录后点「刷新状态」即可！",
+            if switch_account { "切换账号" } else { "登录" },
+            shell_cmd
+        ))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "cmd", "/K", shell_cmd])
+            .spawn()
+            .map_err(|e| format!("无法打开命令提示符: {}", e))?;
+        Ok(format!(
+            "已在终端打开 {} 命令（{}），完成登录后点「刷新状态」即可！",
+            if switch_account { "切换账号" } else { "登录" },
+            shell_cmd
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(format!("请在终端运行：{}", shell_cmd))
+    }
+}
+
 pub fn discover_sub_harnesses(orch_home: &Path, current_host: &str) -> Vec<SubHarnessInfo> {
     let host_norm = normalize_host(current_host);
+    let disabled = load_disabled_set();
+
     let builtins = [
         (
             "antigravity",
             "Antigravity (agy)",
             "agy",
             true,
-            "全模态阅读（图片/PDF/音视频）、深度架构设计、跨文件重构、高密度提纯",
+            "全模态阅读（图片/PDF/音视频）、深度架构设计、跨文件重构",
+            "https://antigravity.google",
+            "https://antigravity.google",
         ),
         (
             "codex",
             "OpenAI Codex CLI",
             "codex",
             false,
-            "高速命令行采集、脚本批处理、定向编码实现、只读代码审查",
+            "高速命令行采集、脚本批处理、定向编码实现、只读审查",
+            "https://github.com/openai/codex",
+            "https://chatgpt.com",
         ),
         (
             "claude",
@@ -74,6 +221,8 @@ pub fn discover_sub_harnesses(orch_home: &Path, current_host: &str) -> Vec<SubHa
             "claude",
             false,
             "高质量代码审查、深度重构、精准长文与技术写作",
+            "https://docs.anthropic.com/en/docs/claude-code/overview",
+            "https://claude.ai",
         ),
         (
             "opencode",
@@ -81,6 +230,8 @@ pub fn discover_sub_harnesses(orch_home: &Path, current_host: &str) -> Vec<SubHa
             "opencode",
             true,
             "开源多模型编码代理、兼容多 Provider",
+            "https://opencode.ai",
+            "https://opencode.ai",
         ),
         (
             "gemini",
@@ -88,22 +239,34 @@ pub fn discover_sub_harnesses(orch_home: &Path, current_host: &str) -> Vec<SubHa
             "gemini",
             false,
             "大上下文资料分析与轻量命令行任务",
+            "https://github.com/google-gemini/gemini-cli",
+            "https://aistudio.google.com",
         ),
     ];
 
     let mut out = Vec::new();
-    for (id, display, bin, acp, strengths) in builtins {
-        let found = find_cli(bin).is_some();
+    for (id, display, bin, acp, strengths, install_url, account_url) in builtins {
+        let bin_path = find_cli(bin);
+        let installed = bin_path.is_some();
+        let logged_in = bin_path
+            .as_deref()
+            .map(|p| check_logged_in(id, p))
+            .unwrap_or(false);
+        let enabled = !disabled.contains(id);
         let is_self = host_norm == id;
         out.push(SubHarnessInfo {
             id: id.to_string(),
             display_name: display.to_string(),
             binary: bin.to_string(),
-            installed: found,
+            installed,
+            logged_in,
+            enabled,
             is_current_host: is_self,
-            callable: found && !is_self,
+            callable: installed && logged_in && enabled && !is_self,
             supports_acp: acp,
             strengths: strengths.to_string(),
+            install_url: install_url.to_string(),
+            account_url: account_url.to_string(),
             models_hint: Vec::new(),
         });
     }
@@ -112,17 +275,22 @@ pub fn discover_sub_harnesses(orch_home: &Path, current_host: &str) -> Vec<SubHa
         if out.iter().any(|x| x.id == custom.id) {
             continue;
         }
-        let found = find_cli(&custom.binary).is_some();
+        let installed = find_cli(&custom.binary).is_some();
+        let enabled = !disabled.contains(&custom.id);
         let is_self = host_norm == custom.id;
         out.push(SubHarnessInfo {
-            id: custom.id,
+            id: custom.id.clone(),
             display_name: custom.display_name,
             binary: custom.binary,
-            installed: found,
+            installed,
+            logged_in: installed,
+            enabled,
             is_current_host: is_self,
-            callable: found && !is_self,
+            callable: installed && enabled && !is_self,
             supports_acp: custom.supports_acp,
             strengths: custom.strengths,
+            install_url: custom.install_url,
+            account_url: String::new(),
             models_hint: Vec::new(),
         });
     }
@@ -180,6 +348,12 @@ pub fn delegate_to_sub_harness(
         return Err(format!(
             "防递归保护已拦截：当前主控本身就是 '{}'，禁止自我调用 '{}'！请选择其他可用子 Harness。",
             host_norm, target
+        ));
+    }
+    if !is_harness_enabled(&target) {
+        return Err(format!(
+            "子 Harness '{}' 已被用户在 OrchRoam 面板手动关闭，禁止调用。",
+            target
         ));
     }
     if prompt.trim().is_empty() {
@@ -253,7 +427,6 @@ pub fn delegate_to_sub_harness(
             run_capture(&bin, &refs, Some(&workdir))
         }
         _ => {
-            // Check declarative custom harnesses in <orch_home>/harnesses.json
             let customs = load_custom_specs(orch_home);
             if let Some(spec) = customs.into_iter().find(|c| c.id == target) {
                 let bin = find_cli(&spec.binary)

@@ -221,8 +221,14 @@ input:focus { border-color: var(--green); }
 }
 .action-tile .muted { margin: 4px 0 0; font-size: 12.5px; }
 
-.engine-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-.engine-card { background: var(--surface-soft); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 4px; }
+.engine-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+.engine-card { background: var(--surface-soft); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.engine-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.engine-title { font-size: 13.5px; font-weight: 650; }
+.engine-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.warn-text { color: var(--warn); }
+.switch-wrap { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+.switch-wrap input { accent-color: var(--green); width: 15px; height: 15px; cursor: pointer; }
 .ok-text { color: var(--green); }
 .off-text { color: var(--muted); }
 

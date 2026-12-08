@@ -74,6 +74,21 @@ fn delete_habit(target: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn toggle_sub_harness(harness_id: String, enabled: bool) -> Result<String, String> {
+    harnesses::set_harness_enabled(&harness_id, enabled)?;
+    Ok(format!(
+        "已{}子 Harness：{}",
+        if enabled { "启用" } else { "停用" },
+        harness_id
+    ))
+}
+
+#[tauri::command]
+fn launch_harness_auth(harness_id: String, switch_account: bool) -> Result<String, String> {
+    harnesses::launch_harness_auth(&harness_id, switch_account)
+}
+
+#[tauri::command]
 fn restart_workbuddy() -> Result<ActionResult, String> {
     roam_ops::restart_workbuddy()
 }
@@ -159,6 +174,8 @@ fn main() {
             cancel_login,
             list_habits,
             delete_habit,
+            toggle_sub_harness,
+            launch_harness_auth,
             restart_workbuddy,
             copy_text,
             copy_guest_prompt,

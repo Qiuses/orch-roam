@@ -342,18 +342,77 @@ function renderSubHarnesses(list) {
   if (!grid) return;
   grid.innerHTML = list
     .map((h) => {
-      const stateText = h.is_current_host
-        ? "当前主控（防递归屏蔽）"
-        : h.callable
-        ? `已就绪${h.supports_acp ? " · ACP" : ""}`
-        : "未安装";
-      const cls = h.callable ? "ok-text" : "off-text";
+      let badgeHtml = "";
+      let actionsHtml = "";
+
+      if (h.is_current_host) {
+        badgeHtml = `<strong class="off-text">当前主控（防递归屏蔽）</strong>`;
+        actionsHtml = `<span class="meta-label">当前宿主本身</span>`;
+      } else if (!h.installed) {
+        badgeHtml = `<strong class="off-text">未安装</strong>`;
+        actionsHtml = h.install_url
+          ? `<button class="btn-mini btn-mini-accent" data-h-open="${escapeHtml(h.install_url)}">下载 / 安装指引 →</button>`
+          : `<span class="meta-label">手动安装 ${escapeHtml(h.binary)}</span>`;
+      } else if (!h.logged_in) {
+        badgeHtml = `<strong class="warn-text">已安装 · 未登录</strong>`;
+        actionsHtml = `<button class="btn-mini btn-mini-accent" data-h-login="${escapeHtml(h.id)}">去登录 →</button>`;
+      } else {
+        badgeHtml = h.enabled
+          ? `<strong class="ok-text">已登录 · 可调用${h.supports_acp ? " (ACP)" : ""}</strong>`
+          : `<strong class="off-text">已登录 · 已停用</strong>`;
+        actionsHtml = `
+          <label class="switch-wrap">
+            <input type="checkbox" data-h-toggle="${escapeHtml(h.id)}" ${h.enabled ? "checked" : ""} />
+            <span>${h.enabled ? "已开启" : "已关闭"}</span>
+          </label>
+          <button class="btn-mini" data-h-switch="${escapeHtml(h.id)}">切换账号</button>
+        `;
+      }
+
       return `<div class="engine-card">
-        <span class="meta-label">${h.display_name}</span>
-        <strong class="${cls}">${stateText}</strong>
+        <div class="engine-top">
+          <span class="engine-title">${escapeHtml(h.display_name)}</span>
+          ${badgeHtml}
+        </div>
+        <div class="engine-actions">${actionsHtml}</div>
       </div>`;
     })
     .join("");
+
+  grid.querySelectorAll("[data-h-open]").forEach((btn) => {
+    btn.addEventListener("click", () => openUrl(btn.dataset.hOpen));
+  });
+  grid.querySelectorAll("[data-h-login]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const msg = await invoke("launch_harness_auth", { harnessId: btn.dataset.hLogin, switchAccount: false });
+        showToast(msg);
+      } catch (e) {
+        showToast(String(e), true);
+      }
+    });
+  });
+  grid.querySelectorAll("[data-h-switch]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const msg = await invoke("launch_harness_auth", { harnessId: btn.dataset.hSwitch, switchAccount: true });
+        showToast(msg);
+      } catch (e) {
+        showToast(String(e), true);
+      }
+    });
+  });
+  grid.querySelectorAll("[data-h-toggle]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      try {
+        const msg = await invoke("toggle_sub_harness", { harnessId: chk.dataset.hToggle, enabled: chk.checked });
+        showToast(msg);
+        await refreshStatus();
+      } catch (e) {
+        showToast(String(e), true);
+      }
+    });
+  });
 }
 
 async function loadHabitsList() {
