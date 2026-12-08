@@ -1,185 +1,405 @@
 const invoke = window.__TAURI__?.core?.invoke;
-
 const $ = (id) => document.getElementById(id);
 
-let currentStatus = null;
+const AI_REPO_PROMPT = `请帮我从公开模板 https://github.com/Qiuses/orchestrator-template 复制创建一个属于我自己的 GitHub 私有仓库（Private），仓库名建议叫 Orchestrator。请使用 gh CLI 或 GitHub 工具完成创建，不要把仓库设为公开，创建完成后把仓库的 HTTPS 地址（https://github.com/<我的用户名>/Orchestrator.git）发给我。`;
+
+const AI_TOKEN_PROMPT = `我已知晓风险。请指导我（或在授权下协助我）在 GitHub 创建一个最小权限 Fine-Grained Personal Access Token：名称为 orchestrator-roam，Repository access 仅限我的私有仓库 Orchestrator，Repository permissions 仅给 Contents: Read and write，其余权限全部保持 No access。请不要将生成后的 Token 明文写入任何本地文件或聊天记录。`;
+
+let statusData = null;
+let wizardStep = 0; // 0 = not in wizard, 1/2/3 = active wizard step
+let approvalPollTimer = null;
+let durationTimer = null;
 
 function showToast(msg, isError = false) {
   const el = $("toast");
   el.textContent = msg;
   el.className = `toast ${isError ? "toast-err" : "toast-ok"}`;
-  clearTimeout(el._timer);
-  el._timer = setTimeout(() => el.classList.add("hidden"), 6000);
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.add("hidden"), 5500);
+}
+
+async function copyText(text, label = "已复制到剪贴板") {
+  try {
+    if (invoke) {
+      await invoke("copy_text", { text });
+    } else if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+    }
+    showToast(label);
+  } catch (e) {
+    showToast(String(e), true);
+  }
+}
+
+async function openUrl(url) {
+  try {
+    await invoke("open_url", { url });
+  } catch (e) {
+    showToast(String(e), true);
+  }
+}
+
+function showPhase(name) {
+  ["onboarding", "login", "wizard", "dashboard"].forEach((p) => {
+    $(`phase-${p}`).classList.toggle("hidden", p !== name);
+  });
+  $("btnOpenGuideTop").classList.toggle("hidden", name === "onboarding" || name === "wizard");
+}
+
+function formatDuration(ms) {
+  if (!ms || ms < 0) return "00:00:00";
+  const sec = Math.floor(ms / 1000);
+  const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+  const s = String(sec % 60).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
+
+function startDurationTicker(startedAtMs) {
+  clearInterval(durationTimer);
+  if (!startedAtMs) {
+    $("dashDuration").textContent = "--:--:--";
+    return;
+  }
+  const tick = () => {
+    $("dashDuration").textContent = formatDuration(Date.now() - startedAtMs);
+  };
+  tick();
+  durationTimer = setInterval(tick, 1000);
+}
+
+function stopApprovalPoll() {
+  if (approvalPollTimer) {
+    clearInterval(approvalPollTimer);
+    approvalPollTimer = null;
+  }
 }
 
 async function refreshStatus() {
-  if (!invoke) {
-    showToast("未检测到 Tauri 运行时（请通过 OrchRoam 客户端打开）", true);
+  if (!invoke) return;
+  try {
+    statusData = await invoke("get_status");
+    renderFromStatus(statusData);
+  } catch (e) {
+    showToast(String(e), true);
+  }
+}
+
+function renderFromStatus(st) {
+  const pill = $("statusPill");
+
+  if (wizardStep > 0) {
+    pill.textContent = "登录引导中...";
+    pill.className = "pill pill-busy";
+    showPhase("wizard");
     return;
   }
-  try {
-    currentStatus = await invoke("get_status");
-    renderStatus(currentStatus);
-  } catch (err) {
-    showToast(String(err), true);
-  }
-}
 
-function renderStatus(st) {
-  const pill = $("statusPill");
-  if (st.mounted) {
-    pill.textContent = "已挂载 · 运行中";
-    pill.className = "pill pill-on";
-    $("view-unmounted").classList.add("hidden");
-    $("view-mounted").classList.remove("hidden");
-    $("mountedDir").textContent = st.guest_dir;
-
-    const dirtyBox = $("dirtySummary");
-    const pushWrap = $("pushToggleWrap");
-    const exitTokWrap = $("exitTokenWrap");
-
-    if (st.dirty_files && st.dirty_files.length > 0) {
-      dirtyBox.textContent = `检测到本次新沉淀的记忆（${st.dirty_files.length} 项）：\n` + st.dirty_files.join("\n");
-      pushWrap.classList.remove("hidden");
-      const needTok = $("chkPushCloud").checked && !st.has_in_memory_token;
-      exitTokWrap.classList.toggle("hidden", !needTok);
-    } else {
-      dirtyBox.textContent = "本次尚无新的记忆变更，退场时可直接无痕清理。";
-      pushWrap.classList.add("hidden");
-      exitTokWrap.classList.add("hidden");
-    }
-  } else {
-    pill.textContent = "未挂载 · 准备进场";
+  if (!st.onboarded && !st.mounted) {
+    pill.textContent = "首次引导";
     pill.className = "pill pill-idle";
-    $("view-mounted").classList.add("hidden");
-    $("view-unmounted").classList.remove("hidden");
+    showPhase("onboarding");
+    $("ob-welcome").classList.remove("hidden");
+    $("ob-setup").classList.add("hidden");
+    return;
   }
 
-  // Render environment tab
-  const rows = [
-    ["当前平台", st.platform, true],
-    ["WorkBuddy", st.workbuddy_detected ? `已检测到 (${st.workbuddy_name})` : "未自动探测到（可手动重启）", st.workbuddy_detected],
-    ["Git", st.has_git ? "已就绪" : "未安装（拉取云端仓库必需）", st.has_git],
-    ["Antigravity (agy)", st.has_agy ? "已就绪（自动启用 orch_agy_*）" : "未安装（将优雅降级）", st.has_agy],
-    ["Codex (codex)", st.has_codex ? "已就绪（自动启用 orch_codex_*）" : "未安装（将优雅降级）", st.has_codex],
-    ["MCP 配置路径", st.mcp_path, true],
-  ];
-  $("envList").innerHTML = rows
-    .map(
-      ([k, v, ok]) =>
-        `<div class="env-row"><span>${k}</span><span class="${ok ? "tag-ok" : "tag-no"}">${v}</span></div>`
-    )
-    .join("");
+  if (st.mounted && !st.login_completed) {
+    // Resume wizard at step 3 if user closed mid-login
+    enterWizardStep(3);
+    return;
+  }
+
+  if (st.mounted && st.login_completed) {
+    stopApprovalPoll();
+    pill.textContent = "已登录 · 运行中";
+    pill.className = "pill pill-on";
+    showPhase("dashboard");
+
+    $("dashRepoName").textContent = st.repo_name || "Personal Orchestrator";
+    $("dashSize").textContent = st.repo_size_human || "-";
+    $("dashStartTime").textContent = st.started_at_iso || "已连接";
+    $("dashDirtyCount").textContent = `${(st.dirty_files || []).length} 项`;
+    $("dashGuestDir").textContent = st.guest_dir;
+    startDurationTicker(st.started_at_ms);
+
+    $("engAgy").textContent = st.has_agy ? "已就绪 (orch_agy_*)" : "未安装 (优雅降级)";
+    $("engAgy").className = st.has_agy ? "ok-text" : "off-text";
+    $("engCodex").textContent = st.has_codex ? "已就绪 (orch_codex_*)" : "未安装 (优雅降级)";
+    $("engCodex").className = st.has_codex ? "ok-text" : "off-text";
+    $("engSkill").textContent = st.skill_installed ? `已安装 (${st.skill_command})` : "未安装";
+    $("engSkill").className = st.skill_installed ? "ok-text" : "off-text";
+    return;
+  }
+
+  // Unmounted & onboarded -> Login screen
+  stopApprovalPoll();
+  clearInterval(durationTimer);
+  pill.textContent = "未登录";
+  pill.className = "pill pill-idle";
+  showPhase("login");
 }
 
-// Tabs
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    const target = btn.dataset.tab;
-    ["roam", "guide", "env"].forEach((name) => {
-      $(`tab-${name}`).classList.toggle("hidden", name !== target);
-    });
+function enterWizardStep(step) {
+  wizardStep = step;
+  $("statusPill").textContent = `登录中 (${step}/3)`;
+  $("statusPill").className = "pill pill-busy";
+  showPhase("wizard");
+
+  [1, 2, 3].forEach((n) => {
+    const el = $(`st-${n}`);
+    el.classList.remove("active", "done");
+    if (n < step) el.classList.add("done");
+    if (n === step) el.classList.add("active");
+    $(`wiz-step-${n}`).classList.toggle("hidden", n !== step);
   });
+
+  if (step === 1) $("wizTitle").textContent = "第 1 步：拉取私有库并安装专用 MCP 与 Skill";
+  if (step === 2) $("wizTitle").textContent = "第 2 步：重启 WorkBuddy";
+  if (step === 3) {
+    $("wizTitle").textContent = "第 3 步：在 WorkBuddy 信任 my-orchestrator";
+    startApprovalPolling();
+  } else {
+    stopApprovalPoll();
+  }
+}
+
+function startApprovalPolling() {
+  stopApprovalPoll();
+  approvalPollTimer = setInterval(async () => {
+    try {
+      const st = await invoke("get_status");
+      statusData = st;
+      if (st.mcp_approved) {
+        stopApprovalPoll();
+        $("wiz3DetectText").textContent = "✅ 已自动检测到 WorkBuddy 信任 my-orchestrator！正在进入已登录界面...";
+        await invoke("complete_login");
+        wizardStep = 0;
+        showToast("已自动完成登录验证，欢迎使用你的专属 Orchestrator！");
+        await refreshStatus();
+      }
+    } catch (_) {}
+  }, 1500);
+}
+
+// ==================== PHASE 1 EVENTS ====================
+$("btnObHasBoth").addEventListener("click", async () => {
+  await invoke("set_onboarded", { done: true });
+  await refreshStatus();
+});
+$("btnObNeedSetup").addEventListener("click", () => {
+  $("ob-welcome").classList.add("hidden");
+  $("ob-setup").classList.remove("hidden");
+});
+$("btnObBack").addEventListener("click", () => {
+  $("ob-setup").classList.add("hidden");
+  $("ob-welcome").classList.remove("hidden");
+});
+$("btnObDone").addEventListener("click", async () => {
+  await invoke("set_onboarded", { done: true });
+  await refreshStatus();
+});
+$("btnOpenGuideTop").addEventListener("click", () => {
+  showPhase("onboarding");
+  $("ob-welcome").classList.add("hidden");
+  $("ob-setup").classList.remove("hidden");
 });
 
-// Mount (Step 1)
-$("btnMount").addEventListener("click", async () => {
+document.querySelectorAll("[data-copy]").forEach((btn) => {
+  btn.addEventListener("click", () => copyText(btn.dataset.copy, "已复制：" + btn.dataset.copy));
+});
+document.querySelectorAll("[data-open]").forEach((btn) => {
+  btn.addEventListener("click", () => openUrl(btn.dataset.open));
+});
+
+$("btnCopyAiRepoPrompt").addEventListener("click", () =>
+  copyText(AI_REPO_PROMPT, "已复制 AI 建库提示词，可直接发给 AI 执行！")
+);
+$("chkAcceptTokenRisk").addEventListener("change", (e) => {
+  $("aiTokenPromptWrap").classList.toggle("hidden", !e.target.checked);
+});
+$("btnCopyAiTokenPrompt").addEventListener("click", () =>
+  copyText(AI_TOKEN_PROMPT, "已复制 AI 协助创建密钥提示词（请务必注意隐私安全）")
+);
+
+// ==================== PHASE 2 EVENTS ====================
+$("btnToggleToken").addEventListener("click", () => {
+  const inp = $("tokenInput");
+  const isPwd = inp.type === "password";
+  inp.type = isPwd ? "text" : "password";
+  $("btnToggleToken").textContent = isPwd ? "隐藏密文" : "显示明文";
+});
+
+$("btnCheckRepo").addEventListener("click", async () => {
+  const repoUrl = $("repoUrl").value.trim();
+  const token = $("tokenInput").value.trim() || null;
+  const msgEl = $("repoCheckMsg");
+  if (!repoUrl) {
+    msgEl.textContent = "请先填写仓库地址";
+    msgEl.className = "inline-hint hint-err";
+    return;
+  }
+  const btn = $("btnCheckRepo");
+  btn.disabled = true;
+  btn.textContent = "检测中...";
+  try {
+    const res = await invoke("check_repo", { repoUrl, token });
+    msgEl.textContent = res.message;
+    msgEl.className = "inline-hint hint-ok";
+  } catch (e) {
+    msgEl.textContent = String(e);
+    msgEl.className = "inline-hint hint-err";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "检测仓库";
+  }
+});
+
+$("btnStartLogin").addEventListener("click", async () => {
   const repoUrl = $("repoUrl").value.trim();
   const token = $("tokenInput").value.trim();
   if (!repoUrl || !token) {
-    showToast("请先填写云端私有仓库地址和专属 Token", true);
+    showToast("请填写私有仓库地址与专属密钥", true);
     return;
   }
-  const btn = $("btnMount");
-  btn.disabled = true;
-  btn.textContent = "正在安全拉取并挂载...";
+  enterWizardStep(1);
   try {
-    const res = await invoke("mount_guest", { repoUrl, token });
+    await invoke("mount_guest", { repoUrl, token });
     $("tokenInput").value = "";
-    showToast(res.message);
+    // Auto-advance to Step 2: restart WorkBuddy
+    enterWizardStep(2);
+    try {
+      const r = await invoke("restart_workbuddy");
+      showToast(r.message);
+      // Auto-advance to Step 3 if restart succeeded!
+      enterWizardStep(3);
+    } catch (e) {
+      $("wiz2Text").textContent = `${e}（重启完成后请点击下方按钮继续）`;
+    }
+  } catch (e) {
+    wizardStep = 0;
+    showToast(String(e), true);
     await refreshStatus();
-  } catch (err) {
-    showToast(String(err), true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "一键拉取并无痕挂载";
   }
 });
 
-// Step 2: Restart WorkBuddy
-$("btnRestartWb").addEventListener("click", async () => {
+$("btnWizRestart").addEventListener("click", async () => {
   try {
-    const res = await invoke("restart_workbuddy");
-    showToast(res.message);
-  } catch (err) {
-    showToast(String(err), true);
+    const r = await invoke("restart_workbuddy");
+    showToast(r.message);
+    enterWizardStep(3);
+  } catch (e) {
+    showToast(String(e), true);
   }
 });
 
-// Step 3: Copy Guest Prompt
-$("btnCopyPrompt").addEventListener("click", async () => {
+$("btnWizStep2Done").addEventListener("click", () => enterWizardStep(3));
+
+$("btnWizStep3Done").addEventListener("click", async () => {
+  stopApprovalPoll();
+  await invoke("complete_login");
+  wizardStep = 0;
+  showToast("已进入已登录主面板！");
+  await refreshStatus();
+});
+
+$("btnCancelLogin").addEventListener("click", async () => {
+  stopApprovalPoll();
+  try {
+    await invoke("cancel_login");
+    wizardStep = 0;
+    showToast("已取消登录并清理临时挂载，回到未登录状态。");
+    await refreshStatus();
+  } catch (e) {
+    showToast(String(e), true);
+  }
+});
+
+// ==================== PHASE 3 EVENTS ====================
+$("btnCopyGuestDir").addEventListener("click", () => {
+  if (statusData?.guest_dir) copyText(statusData.guest_dir, "已复制本地临时仓库地址");
+});
+$("btnOpenGuestDir").addEventListener("click", async () => {
+  try {
+    const r = await invoke("open_guest_folder");
+    showToast(r.message);
+  } catch (e) {
+    showToast(String(e), true);
+  }
+});
+$("btnCopySkillCmd").addEventListener("click", () =>
+  copyText(statusData?.skill_command || "/my-orch", "已复制 /my-orch，直接发进 WorkBuddy 即可确认调用！")
+);
+$("btnCopyGuestPrompt").addEventListener("click", async () => {
   try {
     await invoke("copy_guest_prompt");
-    showToast("访客隔离首句已复制到剪贴板，去 WorkBuddy 新对话按 ⌘V / Ctrl+V 粘贴即可！");
-  } catch (err) {
-    showToast(String(err), true);
+    showToast("已复制完整访客隔离首句！");
+  } catch (e) {
+    showToast(String(e), true);
   }
 });
+$("btnRefreshDash").addEventListener("click", refreshStatus);
 
-// Step 4: Open Guest Folder
-$("btnOpenFolder").addEventListener("click", async () => {
-  try {
-    const res = await invoke("open_guest_folder");
-    showToast(res.message);
-  } catch (err) {
-    showToast(String(err), true);
+// Logout Modal
+function syncLogoutTokenVisibility() {
+  const dirtyCount = statusData?.dirty_files?.length || 0;
+  const needTok = dirtyCount > 0 && $("chkLogoutPush").checked && !statusData?.has_in_memory_token;
+  $("logoutTokenBox").classList.toggle("hidden", !needTok);
+}
+
+$("btnOpenLogout").addEventListener("click", async () => {
+  await refreshStatus();
+  const dirty = statusData?.dirty_files || [];
+  if (dirty.length > 0) {
+    $("logoutDirtyInfo").textContent = `本次新沉淀记忆（${dirty.length} 项）：\n` + dirty.join("\n");
+    $("chkLogoutPush").disabled = false;
+    $("chkLogoutPush").checked = true;
+  } else {
+    $("logoutDirtyInfo").textContent = "本次未产生新的记忆文件变更。";
+    $("chkLogoutPush").checked = false;
+    $("chkLogoutPush").disabled = true;
   }
+  $("chkKeepMcpSkill").checked = false;
+  syncLogoutTokenVisibility();
+  $("logoutModal").classList.remove("hidden");
 });
 
-// Step 5: Leave
-$("chkPushCloud").addEventListener("change", () => {
-  if (!currentStatus) return;
-  const needTok = $("chkPushCloud").checked && !currentStatus.has_in_memory_token;
-  $("exitTokenWrap").classList.toggle("hidden", !needTok);
+$("chkLogoutPush").addEventListener("change", syncLogoutTokenVisibility);
+$("btnToggleLogoutToken").addEventListener("click", () => {
+  const inp = $("logoutTokenInput");
+  const isPwd = inp.type === "password";
+  inp.type = isPwd ? "text" : "password";
+  $("btnToggleLogoutToken").textContent = isPwd ? "隐藏密文" : "显示明文";
 });
+$("btnCloseLogout").addEventListener("click", () => $("logoutModal").classList.add("hidden"));
+$("btnCancelLogout").addEventListener("click", () => $("logoutModal").classList.add("hidden"));
 
-$("btnLeave").addEventListener("click", async () => {
-  const hasDirty = currentStatus?.dirty_files?.length > 0;
-  const pushToCloud = hasDirty && $("chkPushCloud").checked;
-  const tokenOverride = $("exitTokenInput").value.trim() || null;
+$("btnConfirmLogout").addEventListener("click", async () => {
+  const pushToCloud = !$("chkLogoutPush").disabled && $("chkLogoutPush").checked;
+  const keepMcpAndSkill = $("chkKeepMcpSkill").checked;
+  const cleanChatMode = document.querySelector('input[name="chatClean"]:checked')?.value || "current";
+  const tokenOverride = $("logoutTokenInput").value.trim() || null;
 
-  const btn = $("btnLeave");
+  const btn = $("btnConfirmLogout");
   btn.disabled = true;
-  btn.textContent = "正在安全退场...";
+  btn.textContent = "正在登出并清理...";
   try {
-    const res = await invoke("leave_guest", { pushToCloud, tokenOverride });
-    $("exitTokenInput").value = "";
+    const res = await invoke("leave_guest", {
+      pushToCloud,
+      keepMcpAndSkill,
+      cleanChatMode,
+      tokenOverride,
+    });
+    $("logoutTokenInput").value = "";
+    $("logoutModal").classList.add("hidden");
     showToast(res.message);
     await refreshStatus();
-  } catch (err) {
-    showToast(String(err), true);
+  } catch (e) {
+    showToast(String(e), true);
   } finally {
     btn.disabled = false;
-    btn.textContent = "一键安全退场并销毁本地残留";
+    btn.textContent = "确认登出";
   }
 });
-
-$("btnRefreshDirty").addEventListener("click", refreshStatus);
-$("btnRefreshEnv").addEventListener("click", refreshStatus);
-
-// External helper links
-const openUrl = (url) => invoke && invoke("open_url", { url }).catch((e) => showToast(String(e), true));
-$("linkCreateToken").addEventListener("click", (e) => {
-  e.preventDefault();
-  openUrl("https://github.com/settings/personal-access-tokens/new");
-});
-$("btnOpenTokenPage").addEventListener("click", () =>
-  openUrl("https://github.com/settings/personal-access-tokens/new")
-);
-$("btnOpenTemplate").addEventListener("click", () =>
-  openUrl("https://github.com/Qiuses/orchestrator-template")
-);
 
 refreshStatus();

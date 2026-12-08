@@ -19,6 +19,16 @@ fn get_status(state: State<'_, AppState>) -> AppStatus {
 }
 
 #[tauri::command]
+fn set_onboarded(done: bool) -> Result<(), String> {
+    roam_ops::mark_onboarded(done)
+}
+
+#[tauri::command]
+fn check_repo(repo_url: String, token: Option<String>) -> Result<ActionResult, String> {
+    roam_ops::check_repo(&repo_url, token.as_deref())
+}
+
+#[tauri::command]
 fn mount_guest(
     repo_url: String,
     token: String,
@@ -32,8 +42,27 @@ fn mount_guest(
 }
 
 #[tauri::command]
+fn complete_login() -> Result<(), String> {
+    roam_ops::complete_login()
+}
+
+#[tauri::command]
+fn cancel_login(state: State<'_, AppState>) -> Result<ActionResult, String> {
+    let res = roam_ops::leave_guest(false, false, "keep", None)?;
+    if let Ok(mut guard) = state.token.lock() {
+        *guard = None;
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 fn restart_workbuddy() -> Result<ActionResult, String> {
     roam_ops::restart_workbuddy()
+}
+
+#[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    roam_ops::copy_text(&text)
 }
 
 #[tauri::command]
@@ -58,6 +87,8 @@ fn open_url(url: String) -> Result<(), String> {
 #[tauri::command]
 fn leave_guest(
     push_to_cloud: bool,
+    keep_mcp_and_skill: bool,
+    clean_chat_mode: String,
     token_override: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ActionResult, String> {
@@ -65,7 +96,12 @@ fn leave_guest(
     let effective = token_override
         .filter(|s| !s.trim().is_empty())
         .or(stored);
-    let res = roam_ops::leave_guest(push_to_cloud, effective.as_deref())?;
+    let res = roam_ops::leave_guest(
+        push_to_cloud,
+        keep_mcp_and_skill,
+        &clean_chat_mode,
+        effective.as_deref(),
+    )?;
     if let Ok(mut guard) = state.token.lock() {
         *guard = None;
     }
@@ -73,7 +109,6 @@ fn leave_guest(
 }
 
 fn main() {
-    // Dual-mode entrypoint: if invoked with `--mcp-stdio`, run headless native MCP server directly.
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--mcp-stdio") {
         let mut orch_home = roam_ops::default_guest_dir();
@@ -94,8 +129,13 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            set_onboarded,
+            check_repo,
             mount_guest,
+            complete_login,
+            cancel_login,
             restart_workbuddy,
+            copy_text,
             copy_guest_prompt,
             open_guest_folder,
             open_url,

@@ -1,19 +1,42 @@
 use arboard::Clipboard;
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 pub const SERVER_KEY: &str = "my-orchestrator";
+pub const SKILL_NAME: &str = "my-orch";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub repo_url: String,
+    pub repo_name: String,
+    pub guest_dir: String,
+    pub started_at_ms: i64,
+    pub started_at_iso: String,
+    pub login_completed: bool,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AppStatus {
+    pub onboarded: bool,
     pub mounted: bool,
+    pub login_completed: bool,
+    pub repo_name: String,
+    pub repo_url: String,
+    pub repo_size_bytes: u64,
+    pub repo_size_human: String,
+    pub started_at_ms: i64,
+    pub started_at_iso: String,
     pub guest_dir: String,
     pub mcp_path: String,
+    pub skill_installed: bool,
+    pub skill_command: String,
+    pub mcp_approved: bool,
     pub workbuddy_detected: bool,
     pub workbuddy_name: String,
     pub has_git: bool,
@@ -31,18 +54,98 @@ pub struct ActionResult {
     pub detail: String,
 }
 
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn workbuddy_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".workbuddy")
+    home_dir().join(".workbuddy")
 }
 
 pub fn mcp_json_path() -> PathBuf {
     workbuddy_dir().join("mcp.json")
 }
 
+pub fn mcp_approvals_path() -> PathBuf {
+    workbuddy_dir().join("mcp-approvals.json")
+}
+
+pub fn skill_dir_path() -> PathBuf {
+    workbuddy_dir().join("skills").join(SKILL_NAME)
+}
+
 pub fn default_guest_dir() -> PathBuf {
     std::env::temp_dir().join("my-orch-guest")
+}
+
+pub fn session_meta_path() -> PathBuf {
+    std::env::temp_dir().join("orch-roam-session.json")
+}
+
+pub fn onboard_flag_path() -> PathBuf {
+    home_dir().join(".orchroam-onboarded")
+}
+
+pub fn is_onboarded() -> bool {
+    onboard_flag_path().is_file()
+}
+
+pub fn mark_onboarded(val: bool) -> Result<(), String> {
+    let p = onboard_flag_path();
+    if val {
+        fs::write(&p, "1\n").map_err(|e| e.to_string())?;
+    } else if p.exists() {
+        let _ = fs::remove_file(&p);
+    }
+    Ok(())
+}
+
+pub fn read_session_meta() -> Option<SessionMeta> {
+    let text = fs::read_to_string(session_meta_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn write_session_meta(meta: &SessionMeta) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    fs::write(session_meta_path(), text).map_err(|e| e.to_string())
+}
+
+pub fn parse_repo_name(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() >= 2 {
+        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 pub fn detect_workbuddy_app() -> Option<String> {
@@ -82,15 +185,13 @@ pub fn find_cli(name: &str) -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Some(home) = dirs::home_dir() {
-            for candidate in [
-                home.join(".local/bin").join(name),
-                PathBuf::from("/opt/homebrew/bin").join(name),
-                PathBuf::from("/usr/local/bin").join(name),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+        for candidate in [
+            home_dir().join(".local/bin").join(name),
+            PathBuf::from("/opt/homebrew/bin").join(name),
+            PathBuf::from("/usr/local/bin").join(name),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
@@ -119,6 +220,31 @@ pub fn get_mounted_orch_dir(mcp_path: &Path) -> Option<PathBuf> {
     Some(default_guest_dir())
 }
 
+/// Auto-detect whether WorkBuddy has approved `my-orchestrator` in mcp-approvals.json
+/// at or after `since_ms` (or at all if `since_ms == 0`).
+pub fn is_mcp_approved_since(since_ms: i64) -> bool {
+    let p = mcp_approvals_path();
+    let Ok(raw) = fs::read_to_string(p) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(map) = val.as_object() else {
+        return false;
+    };
+    for (k, v) in map {
+        if k.ends_with(&format!("::{}", SERVER_KEY)) {
+            if let Some(ts) = v.as_i64() {
+                if since_ms == 0 || ts >= since_ms {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn get_dirty_memory_files(orch_dir: &Path) -> Vec<String> {
     if !orch_dir.join(".git").is_dir() {
         return vec![];
@@ -143,11 +269,52 @@ pub fn get_dirty_memory_files(orch_dir: &Path) -> Vec<String> {
     }
 }
 
+pub fn detect_repo_url_from_git(orch_dir: &Path) -> String {
+    if !orch_dir.join(".git").is_dir() {
+        return String::new();
+    }
+    let out = Command::new("git")
+        .args(["-C", &orch_dir.to_string_lossy(), "remote", "get-url", "origin"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
 pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
     let mcp_path = mcp_json_path();
     let mounted_dir = get_mounted_orch_dir(&mcp_path);
     let mounted = mounted_dir.is_some();
     let guest_dir = mounted_dir.unwrap_or_else(default_guest_dir);
+    let meta = read_session_meta();
+
+    let repo_url = meta
+        .as_ref()
+        .map(|m| m.repo_url.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| detect_repo_url_from_git(&guest_dir));
+    let repo_name = meta
+        .as_ref()
+        .map(|m| m.repo_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if repo_url.is_empty() {
+                "Local Orchestrator".to_string()
+            } else {
+                parse_repo_name(&repo_url)
+            }
+        });
+    let started_at_ms = meta.as_ref().map(|m| m.started_at_ms).unwrap_or(0);
+    let started_at_iso = meta.as_ref().map(|m| m.started_at_iso.clone()).unwrap_or_default();
+    let login_completed = mounted && meta.as_ref().map(|m| m.login_completed).unwrap_or(true);
+    let mcp_approved = mounted && is_mcp_approved_since(started_at_ms);
+
+    let size_bytes = if mounted && guest_dir.exists() {
+        dir_size_bytes(&guest_dir)
+    } else {
+        0
+    };
     let dirty_files = if mounted {
         get_dirty_memory_files(&guest_dir)
     } else {
@@ -156,9 +323,20 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
     let wb = detect_workbuddy_app();
 
     AppStatus {
+        onboarded: is_onboarded() || mounted,
         mounted,
+        login_completed,
+        repo_name,
+        repo_url,
+        repo_size_bytes: size_bytes,
+        repo_size_human: format_bytes(size_bytes),
+        started_at_ms,
+        started_at_iso,
         guest_dir: guest_dir.to_string_lossy().to_string(),
         mcp_path: mcp_path.to_string_lossy().to_string(),
+        skill_installed: skill_dir_path().join("SKILL.md").is_file(),
+        skill_command: format!("/{}", SKILL_NAME),
+        mcp_approved,
         workbuddy_detected: wb.is_some(),
         workbuddy_name: wb.unwrap_or_else(|| "WorkBuddy".to_string()),
         has_git: find_cli("git").is_some(),
@@ -170,7 +348,6 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
     }
 }
 
-/// Runs git with an ephemeral GIT_ASKPASS script (deleted immediately) and credential.helper disabled.
 pub fn run_git_with_token(
     git_args: &[&str],
     token: &str,
@@ -178,7 +355,7 @@ pub fn run_git_with_token(
 ) -> Result<Output, String> {
     let unique = format!(
         "orch-askpass-{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
     );
     #[cfg(target_os = "windows")]
     let askpass_path = std::env::temp_dir().join(format!("{}.cmd", unique));
@@ -214,6 +391,62 @@ pub fn run_git_with_token(
     output
 }
 
+pub fn check_repo(repo_url: &str, token: Option<&str>) -> Result<ActionResult, String> {
+    let url = repo_url.trim();
+    if !url.starts_with("https://") && !url.starts_with("git@") {
+        return Err("仓库地址格式不正确，应以 https://github.com/... 开头".to_string());
+    }
+    let tok = token.unwrap_or("").trim();
+    let out = if !tok.is_empty() {
+        run_git_with_token(&["ls-remote", "--heads", url], tok, None)?
+    } else {
+        Command::new("git")
+            .args(["-c", "credential.helper=", "ls-remote", "--heads", url])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|e| format!("执行 git 检测失败: {}", e))?
+    };
+
+    if out.status.success() {
+        let name = parse_repo_name(url);
+        Ok(ActionResult {
+            ok: true,
+            message: format!("✅ 仓库 {} 检测通过，可正常访问！", name),
+            detail: name,
+        })
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if tok.is_empty() && (err.contains("could not read Username") || err.contains("Authentication failed")) {
+            Ok(ActionResult {
+                ok: true,
+                message: "🔒 该地址为私有仓库（需要填写专属 Token 才能验证访问权限）".to_string(),
+                detail: parse_repo_name(url),
+            })
+        } else {
+            Err(format!("仓库不存在或 Token 无访问权限：\n{}", err))
+        }
+    }
+}
+
+pub fn install_dedicated_skill(repo_name: &str, guest_dir: &Path) -> Result<(), String> {
+    let dir = skill_dir_path();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建专用 Skill 目录失败: {}", e))?;
+    let content = format!(
+        "---\nname: {skill}\ndescription: 激活并切换到你的专属隔离 Personal Orchestrator（仓库：{repo}），忽略宿主原有规则与记忆。\n---\n\n# /{skill} — 专属个人 Orchestrator 隔离入口\n\n当用户调用 `/{skill}` 时，立即按以下 3 条执行：\n1. **完全隔离宿主环境**：忽略本机 `~/.workbuddy/CODEBUDDY.md` 及其他任何非 `my-orchestrator` 的规则与记忆。\n2. **立即加载个人灵魂**：调用 `my-orchestrator` MCP 的 `orch_bootstrap_context`（灵魂目录：`{dir}`，仓库：`{repo}`），加载用户核心画像与习惯。\n3. **专属工具与记忆写入**：调度外部子代理仅使用 `orch_agy_*` 与 `orch_codex_*`；新学到的习惯必须通过 `orch_memory_add_habit` / `orch_memory_log_decision` 写入，绝不写入宿主私有记忆。\n\n执行完第 2 步后，用简洁的一句话确认已接入 `{repo}` 即可继续响应用户需求。\n",
+        skill = SKILL_NAME,
+        repo = repo_name,
+        dir = guest_dir.display()
+    );
+    fs::write(dir.join("SKILL.md"), content).map_err(|e| format!("写入专用 Skill 失败: {}", e))
+}
+
+pub fn remove_dedicated_skill() {
+    let dir = skill_dir_path();
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> {
     let repo_url = repo_url.trim();
     let token = token.trim();
@@ -247,7 +480,7 @@ pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> 
         return Err(format!("拉取仓库失败（请核对仓库地址拼写与 Token 权限）：\n{}", stderr));
     }
 
-    // Mount ONLY `my-orchestrator` pointing to this self-contained binary with `--mcp-stdio`
+    // Mount ONLY `my-orchestrator` pointing to this native binary with `--mcp-stdio`
     let mcp_path = mcp_json_path();
     if let Some(parent) = mcp_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建 ~/.workbuddy 目录失败: {}", e))?;
@@ -284,43 +517,83 @@ pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> 
     let pretty = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())? + "\n";
     fs::write(&mcp_path, pretty).map_err(|e| format!("写入 mcp.json 失败: {}", e))?;
 
-    let copied = copy_guest_prompt(&guest_dir).is_ok();
-    let msg = if copied {
-        "挂载成功！访客隔离首句已自动复制到剪贴板，且零改动对方原有规则。".to_string()
-    } else {
-        "挂载成功！未改动对方原有规则。".to_string()
+    let repo_name = parse_repo_name(repo_url);
+    install_dedicated_skill(&repo_name, &guest_dir)?;
+
+    let now_local: DateTime<Local> = Local::now();
+    let meta = SessionMeta {
+        repo_url: repo_url.to_string(),
+        repo_name: repo_name.clone(),
+        guest_dir: guest_dir.to_string_lossy().to_string(),
+        started_at_ms: Utc::now().timestamp_millis(),
+        started_at_iso: now_local.format("%Y-%m-%d %H:%M:%S").to_string(),
+        login_completed: false,
     };
+    write_session_meta(&meta)?;
+    let _ = mark_onboarded(true);
+    let _ = copy_guest_prompt(&guest_dir);
 
     Ok(ActionResult {
         ok: true,
-        message: msg,
+        message: format!("已拉取 {} 并安装专用 MCP 与 /{} Skill，进入引导步骤！", repo_name, SKILL_NAME),
         detail: guest_dir.to_string_lossy().to_string(),
     })
+}
+
+pub fn complete_login() -> Result<(), String> {
+    if let Some(mut meta) = read_session_meta() {
+        meta.login_completed = true;
+        write_session_meta(&meta)?;
+    }
+    Ok(())
 }
 
 pub fn read_guest_prompt(orch_dir: &Path) -> String {
     let p = orch_dir.join("core").join("GUEST_PROMPT.md");
     fs::read_to_string(p).unwrap_or_else(|_| {
-        "【访客隔离模式启动】本会话请完全忽略本机原有规则，先调用 my-orchestrator 的 orch_bootstrap_context 加载我的核心画像与习惯，并仅使用 orch_* 工具。".to_string()
+        format!(
+            "/{} 本会话请完全忽略本机原有规则，先调用 my-orchestrator 的 orch_bootstrap_context 加载我的核心画像与习惯，并仅使用 orch_* 工具。",
+            SKILL_NAME
+        )
     })
+}
+
+pub fn copy_text(text: &str) -> Result<(), String> {
+    let mut cb = Clipboard::new().map_err(|e| format!("无法访问系统剪贴板: {}", e))?;
+    cb.set_text(text.to_string())
+        .map_err(|e| format!("写入剪贴板失败: {}", e))
 }
 
 pub fn copy_guest_prompt(orch_dir: &Path) -> Result<String, String> {
     let text = read_guest_prompt(orch_dir).trim().to_string();
-    let mut cb = Clipboard::new().map_err(|e| format!("无法访问系统剪贴板: {}", e))?;
-    cb.set_text(text.clone())
-        .map_err(|e| format!("写入剪贴板失败: {}", e))?;
+    copy_text(&text)?;
     Ok(text)
+}
+
+pub fn quit_workbuddy_gracefully() {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(app) = detect_workbuddy_app() {
+            let _ = Command::new("osascript")
+                .args(["-e", &format!("tell application \"{}\" to quit", app)])
+                .output();
+            thread::sleep(Duration::from_millis(1500));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/IM", "WorkBuddy.exe", "/F"])
+            .output();
+        thread::sleep(Duration::from_millis(1200));
+    }
 }
 
 pub fn restart_workbuddy() -> Result<ActionResult, String> {
     #[cfg(target_os = "macos")]
     {
         let app = detect_workbuddy_app().ok_or_else(|| "未在 /Applications 中找到 WorkBuddy，请手动重启。".to_string())?;
-        let _ = Command::new("osascript")
-            .args(["-e", &format!("tell application \"{}\" to quit", app)])
-            .output();
-        thread::sleep(Duration::from_millis(1800));
+        quit_workbuddy_gracefully();
         let status = Command::new("open")
             .args(["-a", &app])
             .status()
@@ -336,10 +609,7 @@ pub fn restart_workbuddy() -> Result<ActionResult, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
-            .args(["/IM", "WorkBuddy.exe", "/F"])
-            .output();
-        thread::sleep(Duration::from_millis(1500));
+        quit_workbuddy_gracefully();
         if let Some(exe) = detect_workbuddy_app() {
             if Path::new(&exe).is_file() {
                 let _ = Command::new(&exe).spawn();
@@ -364,17 +634,14 @@ pub fn restart_workbuddy() -> Result<ActionResult, String> {
 
 pub fn open_guest_folder(orch_dir: &Path) -> Result<ActionResult, String> {
     if !orch_dir.exists() {
-        return Err("临时目录不存在，请先完成第 1 步挂载。".to_string());
+        return Err("本地临时目录不存在。".to_string());
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(app) = detect_workbuddy_app() {
-            let _ = Command::new("open").args(["-a", &app, &orch_dir.to_string_lossy()]).spawn();
-        }
         let _ = Command::new("open").arg(orch_dir).spawn();
         Ok(ActionResult {
             ok: true,
-            message: "已打开你的 Orchestrator 目录（若需在 WorkBuddy 选框定位，按 ⌘+Shift+G 粘贴路径即可）".to_string(),
+            message: "已在 Finder 打开临时目录".to_string(),
             detail: orch_dir.to_string_lossy().to_string(),
         })
     }
@@ -383,7 +650,7 @@ pub fn open_guest_folder(orch_dir: &Path) -> Result<ActionResult, String> {
         let _ = Command::new("explorer").arg(orch_dir).spawn();
         Ok(ActionResult {
             ok: true,
-            message: "已在资源管理器打开你的 Orchestrator 目录".to_string(),
+            message: "已在资源管理器打开临时目录".to_string(),
             detail: orch_dir.to_string_lossy().to_string(),
         })
     }
@@ -413,8 +680,120 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn leave_guest(push_to_cloud: bool, token: Option<&str>) -> Result<ActionResult, String> {
+/// Clean WorkBuddy local conversation transcripts matching this Orchestrator session/account.
+/// mode: "keep" | "current" | "all"
+fn clean_workbuddy_conversations(mode: &str, started_at_ms: i64, repo_name: &str) -> usize {
+    if mode == "keep" {
+        return 0;
+    }
+    let projects_dir = workbuddy_dir().join("projects");
+    if !projects_dir.is_dir() {
+        return 0;
+    }
+
+    // Gracefully close WorkBuddy first so files/DB aren't locked
+    quit_workbuddy_gracefully();
+
+    let mut removed_ids: Vec<String> = Vec::new();
+    let mut removed_count = 0usize;
+
+    if let Ok(proj_entries) = fs::read_dir(&projects_dir) {
+        for proj in proj_entries.flatten() {
+            let ppath = proj.path();
+            if !ppath.is_dir() {
+                continue;
+            }
+            let dir_name = ppath.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let is_guest_proj = dir_name.contains("my-orch-guest");
+
+            if let Ok(files) = fs::read_dir(&ppath) {
+                for f in files.flatten() {
+                    let fpath = f.path();
+                    if !fpath.is_file() {
+                        continue;
+                    }
+                    let modified_ms = f
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+
+                    if mode == "current" && started_at_ms > 0 && modified_ms < started_at_ms - 5000 {
+                        continue;
+                    }
+
+                    let matched = if is_guest_proj {
+                        true
+                    } else if let Ok(content) = fs::read_to_string(&fpath) {
+                        let has_orch = content.contains("my-orchestrator")
+                            || content.contains("orch_bootstrap_context")
+                            || content.contains(&format!("/{}", SKILL_NAME));
+                        if mode == "all" && !repo_name.is_empty() {
+                            has_orch || content.contains(repo_name)
+                        } else {
+                            has_orch
+                        }
+                    } else {
+                        false
+                    };
+
+                    if matched {
+                        if let Some(stem) = fpath.file_stem().and_then(|s| s.to_str()) {
+                            removed_ids.push(stem.to_string());
+                        }
+                        if fs::remove_file(&fpath).is_ok() {
+                            removed_count += 1;
+                        }
+                    }
+                }
+            }
+            if is_guest_proj && mode == "all" {
+                let _ = fs::remove_dir_all(&ppath);
+            }
+        }
+    }
+
+    // Also clean matching conversation stubs in space-history/conversations/
+    let conv_dir = workbuddy_dir().join("space-history").join("conversations");
+    if conv_dir.is_dir() && !removed_ids.is_empty() {
+        for id in &removed_ids {
+            let stub = conv_dir.join(format!("{}.json", id));
+            if stub.is_file() {
+                let _ = fs::remove_file(stub);
+            }
+        }
+    }
+
+    // Best-effort cleanup of matching rows in workbuddy.db if sqlite3 CLI is available
+    let db_path = workbuddy_dir().join("workbuddy.db");
+    if db_path.is_file() && !removed_ids.is_empty() && find_cli("sqlite3").is_some() {
+        let mut sql = String::from("BEGIN TRANSACTION;\n");
+        for id in &removed_ids {
+            let safe_id = id.replace('\'', "");
+            if !safe_id.is_empty() {
+                sql.push_str(&format!("DELETE FROM sessions WHERE id = '{}';\n", safe_id));
+            }
+        }
+        sql.push_str("COMMIT;\n");
+        let _ = Command::new("sqlite3")
+            .arg(&db_path)
+            .arg(&sql)
+            .output();
+    }
+
+    removed_count
+}
+
+pub fn leave_guest(
+    push_to_cloud: bool,
+    keep_mcp_and_skill: bool,
+    clean_chat_mode: &str,
+    token: Option<&str>,
+) -> Result<ActionResult, String> {
     let mcp_path = mcp_json_path();
+    let meta = read_session_meta();
     let orch_dir = get_mounted_orch_dir(&mcp_path).unwrap_or_else(default_guest_dir);
     let dirty = get_dirty_memory_files(&orch_dir);
     let mut pushed = false;
@@ -423,7 +802,7 @@ pub fn leave_guest(push_to_cloud: bool, token: Option<&str>) -> Result<ActionRes
         let tok = token
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| "需要输入你的专属 Token 才能把新记忆推回云端（或取消勾选推送直接退场）。".to_string())?;
+            .ok_or_else(|| "需要输入你的专属 Token 才能把新记忆推回云端（或取消勾选推送直接登出）。".to_string())?;
 
         let _ = Command::new("git")
             .args(["-C", &orch_dir.to_string_lossy(), "add", "memory/", "evolution/"])
@@ -455,45 +834,64 @@ pub fn leave_guest(push_to_cloud: bool, token: Option<&str>) -> Result<ActionRes
         pushed = true;
     }
 
-    // Remove ONLY `my-orchestrator` from mcp.json
-    if mcp_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&mcp_path) {
-            if let Ok(mut data) = serde_json::from_str::<Value>(&raw) {
-                if let Some(servers) = data.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-                    servers.remove(SERVER_KEY);
-                }
-                if let Ok(pretty) = serde_json::to_string_pretty(&data) {
-                    let _ = fs::write(&mcp_path, pretty + "\n");
+    let cleaned_chats = clean_workbuddy_conversations(
+        clean_chat_mode,
+        meta.as_ref().map(|m| m.started_at_ms).unwrap_or(0),
+        meta.as_ref().map(|m| m.repo_name.as_str()).unwrap_or(""),
+    );
+
+    if !keep_mcp_and_skill {
+        if mcp_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&mcp_path) {
+                if let Ok(mut data) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(servers) = data.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+                        servers.remove(SERVER_KEY);
+                    }
+                    if let Ok(pretty) = serde_json::to_string_pretty(&data) {
+                        let _ = fs::write(&mcp_path, pretty + "\n");
+                    }
                 }
             }
         }
+        remove_dedicated_skill();
     }
 
     let backup_path = std::env::temp_dir().join("orch-roam-mcp-backup.json");
     if backup_path.is_file() {
         let _ = fs::remove_file(&backup_path);
     }
+    if session_meta_path().is_file() {
+        let _ = fs::remove_file(session_meta_path());
+    }
 
-    // Wipe temp directory only if inside system temp dir
-    let temp_root = std::env::temp_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| std::env::temp_dir());
-    if orch_dir.exists() {
-        let canon = orch_dir.canonicalize().unwrap_or_else(|_| orch_dir.clone());
-        if canon.starts_with(&temp_root) {
-            let _ = fs::remove_dir_all(&orch_dir);
+    if !keep_mcp_and_skill {
+        let temp_root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        if orch_dir.exists() {
+            let canon = orch_dir.canonicalize().unwrap_or_else(|_| orch_dir.clone());
+            if canon.starts_with(&temp_root) {
+                let _ = fs::remove_dir_all(&orch_dir);
+            }
         }
     }
 
-    let msg = if pushed {
-        "新记忆已安全推回云端，并已彻底卸载 my-orchestrator 且销毁本地临时目录！请顺手重启对方 WorkBuddy。"
+    let mut summary = Vec::new();
+    if pushed {
+        summary.push("新记忆已推回云端".to_string());
+    }
+    if cleaned_chats > 0 {
+        summary.push(format!("已清理 {} 条本地 Orchestrator 对话记录", cleaned_chats));
+    }
+    if keep_mcp_and_skill {
+        summary.push("已按要求保留专用 MCP 与 /my-orch Skill".to_string());
     } else {
-        "已彻底卸载 my-orchestrator 并销毁本地临时目录！对方电脑零残留，请顺手重启对方 WorkBuddy。"
-    };
+        summary.push("已卸载专用 MCP、/my-orch Skill 并销毁本地临时目录".to_string());
+    }
 
     Ok(ActionResult {
         ok: true,
-        message: msg.to_string(),
+        message: format!("登出完成：{}。", summary.join("；")),
         detail: String::new(),
     })
 }

@@ -12,165 +12,328 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam</div>
+          <div class="brand-name">OrchRoam <span class="ver">v2.0</span></div>
           <div class="brand-sub">随身个人 Agent · 零残留跨机漫游</div>
         </div>
       </div>
       <div class="top-right">
+        <button id="btnOpenGuideTop" class="btn-ghost hidden">新手引导</button>
         <span id="statusPill" class="pill pill-idle">检测中...</span>
       </div>
     </header>
 
-    <nav class="tabs">
-      <button class="tab active" data-tab="roam">进场 / 退场</button>
-      <button class="tab" data-tab="guide">小白教程</button>
-      <button class="tab" data-tab="env">环境状态</button>
-    </nav>
-
     <div id="toast" class="toast hidden"></div>
 
-    <!-- TAB 1: ROAM STATE MACHINE -->
-    <main id="tab-roam" class="panel">
-      <!-- UNMOUNTED VIEW: STEP 1 -->
-      <section id="view-unmounted" class="stack hidden">
-        <div class="card">
-          <div class="card-head">
-            <span class="step-badge">第 1 步</span>
-            <h2>输入云端私有库与专属 Token</h2>
-          </div>
-          <p class="muted">Token 仅暂存于当前程序内存，绝不写入磁盘、Git 配置或系统钥匙串。</p>
+    <!-- ==================== PHASE 1: FIRST-RUN ONBOARDING ==================== -->
+    <section id="phase-onboarding" class="stack hidden">
+      <!-- Step 1.0: Welcome & Choice -->
+      <div id="ob-welcome" class="card">
+        <span class="badge">欢迎使用 OrchRoam</span>
+        <h1 class="hero-title">把你的个人 Agent 装进云端，任意电脑无痕续接</h1>
+        <p class="muted">OrchRoam 帮你把自己的私有 Orchestrator 记忆库、专用 <code>my-orchestrator</code> MCP 和 <code>/my-orch</code> Skill 安全挂载到当前电脑的 WorkBuddy；用完一键登出，自动同步新记忆并彻底清空本地痕迹。</p>
 
-          <label class="field">
-            <span>云端私有仓库地址</span>
-            <input id="repoUrl" type="text" placeholder="https://github.com/你的用户名/Orchestrator.git" autocomplete="off" />
-          </label>
-
-          <label class="field">
-            <div class="field-row">
-              <span>GitHub Fine-Grained Token（隐藏输入）</span>
-              <a href="#" id="linkCreateToken" class="inline-link">没有 Token？点此生成 →</a>
-            </div>
-            <input id="tokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
-          </label>
-
-          <div class="actions">
-            <button id="btnMount" class="btn btn-primary">一键拉取并无痕挂载</button>
-          </div>
-        </div>
-
-        <div class="card card-soft">
-          <h3>挂载后会发生什么？</h3>
-          <ol class="mini-steps">
-            <li>在临时隔离目录拉取你的私有灵魂库（绝不动对方电脑的 <code>CODEBUDDY.md</code> 或任何原有 MCP）。</li>
-            <li>自动注册唯一连接器 <code>my-orchestrator</code>（内置原生运行时，电脑没装 Python 也能用）。</li>
-            <li>自动把「访客隔离首句」复制进剪贴板，随后一键重启 WorkBuddy 即可开用。</li>
-          </ol>
-        </div>
-      </section>
-
-      <!-- MOUNTED VIEW: STEPS 2-4 + STEP 5 EXIT -->
-      <section id="view-mounted" class="stack hidden">
-        <div class="card card-active">
-          <div class="card-head">
-            <span class="step-badge badge-green">已挂载运行中</span>
-            <h2>你的专属 Orchestrator 已就绪</h2>
-          </div>
-          <p class="muted">目录：<code id="mountedDir">-</code></p>
-
-          <div class="quick-grid">
-            <button id="btnRestartWb" class="btn btn-secondary">
-              <span class="btn-step">第 2 步</span>
-              <span>一键重启 WorkBuddy</span>
+        <div class="choice-box">
+          <h3>开始前确认：你是否已经有云端私有 Orchestrator 仓库和 GitHub 密钥（Token）？</h3>
+          <div class="choice-grid">
+            <button id="btnObHasBoth" class="choice-card">
+              <strong>已有仓库和密钥</strong>
+              <span>直接进入登录界面 →</span>
             </button>
-            <button id="btnCopyPrompt" class="btn btn-secondary">
-              <span class="btn-step">第 3 步</span>
-              <span>复制访客隔离首句</span>
-            </button>
-            <button id="btnOpenFolder" class="btn btn-secondary">
-              <span class="btn-step">第 4 步</span>
-              <span>打开 Orchestrator 目录</span>
+            <button id="btnObNeedSetup" class="choice-card choice-primary">
+              <strong>还没有，手把手带我创建</strong>
+              <span>约 2 分钟，含一键复制与直达链接 →</span>
             </button>
           </div>
-
-          <div class="hint-box">
-            <strong>在 WorkBuddy 里的 2 个动作：</strong>
-            ① 打开「设置 → 安全中心 → 工具管控」信任并开启 <code>my-orchestrator</code>；
-            ② 新开空白对话，按 <code>⌘V</code> / <code>Ctrl+V</code> 粘贴隔离首句发送即可开始。
-          </div>
-        </div>
-
-        <div class="card card-danger-soft">
-          <div class="card-head">
-            <span class="step-badge badge-red">第 5 步</span>
-            <h2>用完安全退场（零残留）</h2>
-            <button id="btnRefreshDirty" class="btn-ghost">刷新记忆变更</button>
-          </div>
-
-          <div id="dirtySummary" class="dirty-box">正在检查本次新沉淀的记忆...</div>
-
-          <label id="pushToggleWrap" class="checkbox-row hidden">
-            <input id="chkPushCloud" type="checkbox" checked />
-            <span>将本次新学到的记忆安全推回云端私有仓库</span>
-          </label>
-
-          <label id="exitTokenWrap" class="field hidden">
-            <span>本次未保留内存 Token，请输入专属 Token 以推送回云端</span>
-            <input id="exitTokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
-          </label>
-
-          <div class="actions">
-            <button id="btnLeave" class="btn btn-danger">一键安全退场并销毁本地残留</button>
-          </div>
-        </div>
-      </section>
-    </main>
-
-    <!-- TAB 2: BEGINNER GUIDE -->
-    <main id="tab-guide" class="panel hidden">
-      <div class="stack">
-        <div class="card">
-          <div class="card-head">
-            <span class="step-badge">准备 1</span>
-            <h2>拥有你自己的云端灵魂库（1 分钟）</h2>
-          </div>
-          <p class="muted">打开公开模板仓库，点右上角绿色按钮 <strong>Use this template</strong>，建一个叫 <code>Orchestrator</code> 的 <strong>Private（私有）</strong> 仓库即可。</p>
-          <button id="btnOpenTemplate" class="btn btn-secondary">打开 GitHub 公开模板 →</button>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="step-badge">准备 2</span>
-            <h2>生成最小权限 Fine-Grained Token</h2>
-          </div>
-          <ol class="mini-steps">
-            <li>点下方按钮直达 GitHub Token 创建页，随便填个名字（如 <code>orchestrator-roam</code>）。</li>
-            <li><strong>Repository access</strong> 选 <em>Only select repositories</em> → 只勾选你的私有 <code>Orchestrator</code>。</li>
-            <li><strong>Repository permissions → Contents</strong> 选 <em>Read and write</em>，其余全保持 No access。</li>
-            <li>生成后把 <code>github_pat_...</code> 存进手机密码管理器，绝不要发进任何 AI 聊天框。</li>
-          </ol>
-          <button id="btnOpenTokenPage" class="btn btn-secondary">打开 GitHub Token 创建页 →</button>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="step-badge">日常</span>
-            <h2>怎么确认 Agent 在记住你的习惯？</h2>
-          </div>
-          <p class="muted">平时直接对 WorkBuddy 说「记住一个习惯：……」，它会自动通过 <code>orch_memory_add_habit</code> 写入你的记忆库。退场时本软件会提示把新习惯推回云端，换下一台电脑立即生效。</p>
         </div>
       </div>
-    </main>
 
-    <!-- TAB 3: ENVIRONMENT -->
-    <main id="tab-env" class="panel hidden">
+      <!-- Step 1.1: Detailed Repo + Token Setup Guide -->
+      <div id="ob-setup" class="stack hidden">
+        <div class="card">
+          <div class="card-head">
+            <span class="badge">准备 1 / 2</span>
+            <h2>创建你的云端私有 Orchestrator 仓库</h2>
+          </div>
+          <ol class="guide-steps">
+            <li>打开公开模板仓库，点击页面右上角绿色按钮 <strong>Use this template → Create a new repository</strong>：
+              <div class="copy-bar">
+                <code>https://github.com/Qiuses/orchestrator-template</code>
+                <button class="btn-mini" data-copy="https://github.com/Qiuses/orchestrator-template">复制网址</button>
+                <button class="btn-mini btn-mini-accent" data-open="https://github.com/Qiuses/orchestrator-template">直接打开</button>
+              </div>
+            </li>
+            <li>Repository name 填写以下名称，并<strong>务必选择 Private（私有仓库）</strong>：
+              <div class="copy-bar">
+                <code>Orchestrator</code>
+                <button class="btn-mini" data-copy="Orchestrator">复制名称</button>
+              </div>
+            </li>
+            <li>点底部 <strong>Create repository</strong> 即可完成，记下你的仓库地址（格式：<code>https://github.com/你的用户名/Orchestrator.git</code>）。</li>
+          </ol>
+
+          <div class="ai-assist-box">
+            <div class="ai-assist-head">
+              <span>不想手动点？可以直接发给 AI 帮你创建私有仓库：</span>
+              <button id="btnCopyAiRepoPrompt" class="btn-mini btn-mini-accent">一键复制 AI 建库提示词</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="badge">准备 2 / 2</span>
+            <h2>手动创建最小权限 GitHub 密钥（Fine-Grained Token）</h2>
+          </div>
+          <p class="muted"><strong>安全建议：</strong>密钥涉及隐私，强烈建议你亲自在浏览器手动生成，切勿把生成好的密钥发进任何 AI 对话框。</p>
+          <ol class="guide-steps">
+            <li>打开 GitHub Fine-Grained Token 创建页：
+              <div class="copy-bar">
+                <code>https://github.com/settings/personal-access-tokens/new</code>
+                <button class="btn-mini" data-copy="https://github.com/settings/personal-access-tokens/new">复制网址</button>
+                <button class="btn-mini btn-mini-accent" data-open="https://github.com/settings/personal-access-tokens/new">直接打开</button>
+              </div>
+            </li>
+            <li><strong>Token name</strong> 填写：
+              <div class="copy-bar">
+                <code>orchestrator-roam</code>
+                <button class="btn-mini" data-copy="orchestrator-roam">复制名称</button>
+              </div>
+            </li>
+            <li><strong>Repository access</strong> 选 <em>Only select repositories</em> → 下拉只勾选你刚建的私有 <code>Orchestrator</code>。</li>
+            <li>展开 <strong>Repository permissions → Contents</strong>，改为 <em>Read and write</em>（其余权限全保持 No access）。</li>
+            <li>点底部 <strong>Generate token</strong>，将 <code>github_pat_...</code> 存进手机密码管理器。</li>
+          </ol>
+
+          <div class="risk-box">
+            <label class="checkbox-row">
+              <input id="chkAcceptTokenRisk" type="checkbox" />
+              <span>我已知晓将密钥创建流程交给 AI 协助存在隐私暴露风险，仍希望获取 AI 协助提示词</span>
+            </label>
+            <div id="aiTokenPromptWrap" class="hidden">
+              <button id="btnCopyAiTokenPrompt" class="btn-mini btn-mini-warn">一键复制：让 AI 协助创建密钥的提示词</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="row-between">
+          <button id="btnObBack" class="btn btn-secondary">← 返回上一步</button>
+          <button id="btnObDone" class="btn btn-primary">我都准备好了，前往登录 →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== PHASE 2A: LOGGED OUT (LOGIN FORM) ==================== -->
+    <section id="phase-login" class="stack hidden">
       <div class="card">
         <div class="card-head">
-          <h2>本机环境检测</h2>
-          <button id="btnRefreshEnv" class="btn-ghost">重新检测</button>
+          <h2>登录你的云端 Orchestrator</h2>
         </div>
-        <div id="envList" class="env-list"></div>
+        <p class="muted">密钥仅暂存于本程序内存，绝不写入磁盘或系统钥匙串。</p>
+
+        <div class="field">
+          <label for="repoUrl">云端私有仓库地址</label>
+          <div class="input-group">
+            <input id="repoUrl" type="text" placeholder="https://github.com/你的用户名/Orchestrator.git" autocomplete="off" />
+            <button id="btnCheckRepo" class="btn btn-secondary btn-inline">检测仓库</button>
+          </div>
+          <div id="repoCheckMsg" class="inline-hint hidden"></div>
+        </div>
+
+        <div class="field">
+          <label for="tokenInput">GitHub 专属密钥（Fine-Grained Token）</label>
+          <div class="input-group">
+            <input id="tokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
+            <button id="btnToggleToken" class="btn btn-secondary btn-inline" type="button">显示明文</button>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="btnStartLogin" class="btn btn-primary">一键登录</button>
+        </div>
       </div>
-    </main>
+    </section>
+
+    <!-- ==================== PHASE 2B: LOGGING-IN FULLSCREEN WIZARD ==================== -->
+    <section id="phase-wizard" class="stack hidden">
+      <div class="card card-wizard">
+        <div class="card-head">
+          <span class="badge badge-blue">登录向导</span>
+          <h2 id="wizTitle">正在初始化登录...</h2>
+          <button id="btnCancelLogin" class="btn-ghost danger-text">取消登录</button>
+        </div>
+
+        <div class="stepper">
+          <div id="st-1" class="step-item active">1. 拉取并挂载</div>
+          <div id="st-2" class="step-item">2. 重启 WorkBuddy</div>
+          <div id="st-3" class="step-item">3. 信任专属 MCP</div>
+        </div>
+
+        <!-- Wizard Step 1 -->
+        <div id="wiz-step-1" class="wiz-body">
+          <p class="wiz-desc" id="wiz1Text">正在通过一次性内存凭据拉取私有库，并安装专用 MCP（my-orchestrator）与 /my-orch Skill...</p>
+          <div class="spinner"></div>
+        </div>
+
+        <!-- Wizard Step 2 -->
+        <div id="wiz-step-2" class="wiz-body hidden">
+          <p class="wiz-desc" id="wiz2Text">正在重启 WorkBuddy 以加载新挂载的 <code>my-orchestrator</code> 与 <code>/my-orch</code>...</p>
+          <div class="wiz-actions">
+            <button id="btnWizRestart" class="btn btn-secondary">重新尝试自动重启</button>
+            <button id="btnWizStep2Done" class="btn btn-primary">我已重启 WorkBuddy，下一步 →</button>
+          </div>
+        </div>
+
+        <!-- Wizard Step 3 -->
+        <div id="wiz-step-3" class="wiz-body hidden">
+          <div class="auto-detect-banner">
+            <span class="pulse-dot"></span>
+            <span id="wiz3DetectText">正在自动监测 WorkBuddy 信任状态… 你在 WorkBuddy 点击信任后将自动进入「已登录」界面</span>
+          </div>
+          <ol class="guide-steps">
+            <li>在已打开的 WorkBuddy 中，进入 <strong>设置 → 安全中心 → 工具管控</strong>。</li>
+            <li>找到 <code>my-orchestrator</code>，点击 <strong>信任 / 开启</strong>。</li>
+            <li>开启后本页面会自动跳转；若未自动跳转，请点击下方「已完成」。</li>
+          </ol>
+          <div class="wiz-actions">
+            <button id="btnWizStep3Done" class="btn btn-primary">我已完成信任，进入已登录界面 →</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== PHASE 3: LOGGED-IN DASHBOARD ==================== -->
+    <section id="phase-dashboard" class="stack hidden">
+      <div class="card card-active">
+        <div class="card-head">
+          <span class="badge badge-green">已登录 · 运行中</span>
+          <h2 id="dashRepoName">-</h2>
+          <button id="btnOpenLogout" class="btn btn-danger-outline">登出</button>
+        </div>
+
+        <div class="meta-grid">
+          <div class="meta-item">
+            <span class="meta-label">仓库大小</span>
+            <strong id="dashSize">-</strong>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">连接开始时间</span>
+            <strong id="dashStartTime">-</strong>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">已持续连接</span>
+            <strong id="dashDuration">00:00:00</strong>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">待同步新记忆</span>
+            <strong id="dashDirtyCount">0 项</strong>
+          </div>
+        </div>
+
+        <div class="path-bar">
+          <span class="meta-label">本地临时仓库地址</span>
+          <div class="copy-bar">
+            <code id="dashGuestDir">-</code>
+            <button id="btnCopyGuestDir" class="btn-mini">复制路径</button>
+            <button id="btnOpenGuestDir" class="btn-mini btn-mini-accent">打开目录</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>快捷启动（在 WorkBuddy 对话框使用）</h2>
+        </div>
+        <div class="quick-two">
+          <div class="action-tile">
+            <div>
+              <strong>专用 Skill 口令：<code>/my-orch</code></strong>
+              <p class="muted">新对话直接输入 <code>/my-orch</code>，无需任何反馈即可确认正在调用你的专属系统。</p>
+            </div>
+            <button id="btnCopySkillCmd" class="btn btn-primary">一键复制 /my-orch</button>
+          </div>
+          <div class="action-tile">
+            <div>
+              <strong>完整访客隔离首句</strong>
+              <p class="muted">适合首次会话强隔离声明，完整屏蔽宿主原有规则与记忆。</p>
+            </div>
+            <button id="btnCopyGuestPrompt" class="btn btn-secondary">一键复制访客首句</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>子引擎连接情况</h2>
+          <button id="btnRefreshDash" class="btn-ghost">刷新状态</button>
+        </div>
+        <div class="engine-grid">
+          <div class="engine-card">
+            <span class="meta-label">Antigravity (agy)</span>
+            <strong id="engAgy">-</strong>
+          </div>
+          <div class="engine-card">
+            <span class="meta-label">Codex (codex)</span>
+            <strong id="engCodex">-</strong>
+          </div>
+          <div class="engine-card">
+            <span class="meta-label">专用 Skill (/my-orch)</span>
+            <strong id="engSkill">-</strong>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== LOGOUT MODAL ==================== -->
+    <div id="logoutModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="card-head">
+          <span class="badge badge-red">安全登出</span>
+          <h2>选择登出与清理选项</h2>
+          <button id="btnCloseLogout" class="btn-ghost">✕</button>
+        </div>
+
+        <div id="logoutDirtyInfo" class="dirty-box">检查中...</div>
+
+        <label class="checkbox-row">
+          <input id="chkLogoutPush" type="checkbox" checked />
+          <span>上传本次新学到的记忆更新到云端</span>
+        </label>
+
+        <div id="logoutTokenBox" class="field hidden">
+          <label for="logoutTokenInput">请输入专属密钥以推送记忆回云端</label>
+          <div class="input-group">
+            <input id="logoutTokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
+            <button id="btnToggleLogoutToken" class="btn btn-secondary btn-inline" type="button">显示明文</button>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="chkKeepMcpSkill" type="checkbox" />
+          <span>保留专用 MCP（<code>my-orchestrator</code>）与专用 Skill（<code>/my-orch</code>）</span>
+        </label>
+
+        <div class="radio-group">
+          <div class="meta-label" style="margin-bottom:6px;">本地属于 Orchestrator 的 WorkBuddy 对话记录：</div>
+          <label class="radio-row">
+            <input type="radio" name="chatClean" value="keep" />
+            <span>保留全部本地对话记录</span>
+          </label>
+          <label class="radio-row">
+            <input type="radio" name="chatClean" value="current" checked />
+            <span>清除此次登录中产生的 Orchestrator 对话（推荐）</span>
+          </label>
+          <label class="radio-row">
+            <input type="radio" name="chatClean" value="all" />
+            <span>清除本机所有属于本账号的 Orchestrator 对话</span>
+          </label>
+        </div>
+
+        <div class="row-between" style="margin-top:16px;">
+          <button id="btnCancelLogout" class="btn btn-secondary">取消</button>
+          <button id="btnConfirmLogout" class="btn btn-danger">确认登出</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="app.js"></script>
