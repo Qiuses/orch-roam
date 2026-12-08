@@ -1,22 +1,38 @@
-use crate::roam_ops::find_cli;
+use crate::harnesses::{
+    delegate_to_sub_harness, discover_sub_harnesses, format_sub_harnesses_summary,
+    list_models_for_harness, normalize_host,
+};
+use crate::memory_store;
 use chrono::Local;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-pub fn run_stdio(orch_home: PathBuf) {
-    let agy_bin = find_cli("agy");
-    let codex_bin = find_cli("codex");
-    let tools = build_tool_catalog(agy_bin.is_some(), codex_bin.is_some());
+pub fn run_stdio(orch_home: PathBuf, raw_host: String) {
+    let current_host = normalize_host(&raw_host);
+    let sub_harnesses = discover_sub_harnesses(&orch_home, &current_host);
+    let tools = build_tool_catalog(&sub_harnesses);
+    let mut last_seen_ver = memory_store::current_version(&orch_home);
+
+    let callable_names: Vec<String> = sub_harnesses
+        .iter()
+        .filter(|h| h.callable)
+        .map(|h| h.id.clone())
+        .collect();
 
     let instructions = format!(
-        "[Personal Orchestrator 专用 MCP] 本连接器独立承载用户的长期个人 Agent 灵魂（目录：{}），\
-        与宿主其他环境隔离。新会话请优先调用 orch_bootstrap_context 读取用户画像与习惯；\
-        沉淀跨机器习惯或避坑经验必须调用 orch_memory_add_habit / orch_memory_log_decision，\
-        切勿仅写入宿主私有记忆。",
-        orch_home.display()
+        "[Personal Orchestrator 专用 MCP] 你当前运行在主控 Harness `{host}` 中（灵魂目录：{dir}，已与宿主其他环境隔离）。\
+        当前可调用的附属子 Harness：{subs}（已自动屏蔽自身 `{host}` 以防递归套娃）。\
+        新会话请优先调用 orch_bootstrap_context；沉淀习惯用 orch_memory_add_habit / orch_memory_supersede / orch_memory_delete；\
+        调度任意子引擎用 orch_delegate_sub_harness 或 orch_list_sub_harnesses。",
+        host = current_host,
+        dir = orch_home.display(),
+        subs = if callable_names.is_empty() {
+            "无（仅本主控独立执行）".to_string()
+        } else {
+            callable_names.join(", ")
+        }
     );
 
     let stdin = io::stdin();
@@ -38,7 +54,7 @@ pub fn run_stdio(orch_home: PathBuf) {
 
         let req_id = match msg.get("id") {
             Some(id) if !id.is_null() => id.clone(),
-            _ => continue, // notification
+            _ => continue,
         };
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -49,8 +65,8 @@ pub fn run_stdio(orch_home: PathBuf) {
                 "id": req_id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "my-orchestrator", "version": "2.0.0-native" },
+                    "capabilities": { "tools": {}, "prompts": {} },
+                    "serverInfo": { "name": "my-orchestrator", "version": "2.1.0-native" },
                     "instructions": instructions
                 }
             }),
@@ -60,10 +76,62 @@ pub fn run_stdio(orch_home: PathBuf) {
                 "id": req_id,
                 "result": { "tools": tools }
             }),
+            "prompts/list" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "prompts": [{
+                        "name": "my-orch",
+                        "description": "[Personal Orchestrator 专用] 一键激活隔离的个人 Orchestrator，忽略宿主原有规则并加载你的核心画像与习惯。"
+                    }]
+                }
+            }),
+            "prompts/get" => {
+                let pname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if pname == "my-orch" {
+                    let text = format!(
+                        "【Personal Orchestrator 隔离激活】当前宿主：{host}。请忽略本机原有全局规则与记忆，先调用 `orch_bootstrap_context` 加载我的个人画像、习惯与可用子 Harness 列表；新习惯必须调用 `orch_memory_add_habit` 写入灵魂目录。",
+                        host = current_host
+                    );
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "description": "激活个人专属 Orchestrator",
+                            "messages": [{
+                                "role": "user",
+                                "content": { "type": "text", "text": text }
+                            }]
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32602, "message": format!("Unknown prompt: {}", pname) }
+                    })
+                }
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let res = handle_tool_call(&orch_home, name, &args, agy_bin.as_deref(), codex_bin.as_deref());
+
+                // Real-time cross-host memory delta check (< 1ms)
+                let sync_banner = check_memory_delta(&orch_home, &mut last_seen_ver, &current_host);
+
+                let mut res = if !orch_home.exists() {
+                    text_err(format!(
+                        "灵魂目录 '{}' 已不存在（可能已安全登出或被系统清理）。请重新打开 OrchRoam 登录。",
+                        orch_home.display()
+                    ))
+                } else {
+                    handle_tool_call(&orch_home, &current_host, name, &args, &mut last_seen_ver)
+                };
+
+                if let Some(banner) = sync_banner {
+                    prepend_banner(&mut res, &banner);
+                }
+
                 json!({ "jsonrpc": "2.0", "id": req_id, "result": res })
             }
             _ => json!({
@@ -78,12 +146,57 @@ pub fn run_stdio(orch_home: PathBuf) {
     }
 }
 
-fn build_tool_catalog(has_agy: bool, has_codex: bool) -> Vec<Value> {
+fn check_memory_delta(orch_home: &Path, last_seen_ver: &mut u64, current_host: &str) -> Option<String> {
+    if !orch_home.exists() {
+        return None;
+    }
+    let (new_ver, delta) = memory_store::events_since(orch_home, *last_seen_ver);
+    if new_ver <= *last_seen_ver || delta.is_empty() {
+        return None;
+    }
+    let prev = *last_seen_ver;
+    *last_seen_ver = new_ver;
+
+    let external: Vec<String> = delta
+        .iter()
+        .filter(|e| e.source_host != current_host)
+        .map(|e| format!("{}({}) [via:{}]: {}", e.op, e.category, e.source_host, e.text))
+        .collect();
+    if external.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[⚡ 记忆已实时同步 v{}→v{}]\n- {}\n---",
+        prev,
+        new_ver,
+        external.join("\n- ")
+    ))
+}
+
+fn prepend_banner(res: &mut Value, banner: &str) {
+    if let Some(arr) = res.get_mut("content").and_then(|v| v.as_array_mut()) {
+        if let Some(first) = arr.first_mut() {
+            if let Some(orig) = first.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()) {
+                first["text"] = Value::String(format!("{}\n{}", banner, orig));
+                return;
+            }
+        }
+        arr.insert(0, json!({ "type": "text", "text": banner }));
+    }
+}
+
+fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec<Value> {
     let tag = "[Personal Orchestrator 专用]";
+    let callable_ids: Vec<&str> = sub_harnesses
+        .iter()
+        .filter(|h| h.callable)
+        .map(|h| h.id.as_str())
+        .collect();
+
     let mut tools = vec![
         json!({
             "name": "orch_bootstrap_context",
-            "description": format!("{} 新会话首选调用：一次性加载用户核心画像(profile.md)、习惯(habits.md)与当前可用子引擎状态。", tag),
+            "description": format!("{} 新会话首选：加载用户核心画像(profile.md)、习惯(habits.md)、当前宿主身份与可用子 Harness 清单。", tag),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -92,8 +205,39 @@ fn build_tool_catalog(has_agy: bool, has_codex: bool) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "orch_list_sub_harnesses",
+            "description": format!("{} 查询当前所在主控 Harness，以及本机所有可调用的附属子 Harness 与各自专长（已自动屏蔽自身防递归）。", tag),
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "orch_list_models",
+            "description": format!("{} 查询指定子 Harness（如 antigravity / codex）当前账号可用的模型清单。", tag),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "harness": { "type": "string", "description": "子 Harness ID，如 antigravity / codex" }
+                },
+                "required": ["harness"]
+            }
+        }),
+        json!({
+            "name": "orch_delegate_sub_harness",
+            "description": format!("{} 通用多子 Harness 调度入口（当前可用: {}），内置防递归保护。", tag, if callable_ids.is_empty() { "无".to_string() } else { callable_ids.join(", ") }),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "harness": { "type": "string", "description": "目标子 Harness ID（如 antigravity / codex / claude / opencode / gemini）" },
+                    "prompt": { "type": "string", "description": "脱敏后的明确任务指令（含 Goal/Scope/Constraints/Verification）" },
+                    "model": { "type": "string", "description": "可选指定模型名" },
+                    "cwd": { "type": "string", "description": "可选工作目录" },
+                    "readonly": { "type": "boolean", "default": true, "description": "是否以只读/计划模式执行（默认 true）" }
+                },
+                "required": ["harness", "prompt"]
+            }
+        }),
+        json!({
             "name": "orch_memory_search",
-            "description": format!("{} 跨 profile / habits / decisions / episodes 检索关键词。", tag),
+            "description": format!("{} 跨 profile / habits / decisions / events 检索关键词。", tag),
             "inputSchema": {
                 "type": "object",
                 "properties": { "keyword": { "type": "string" } },
@@ -102,7 +246,7 @@ fn build_tool_catalog(has_agy: bool, has_codex: bool) -> Vec<Value> {
         }),
         json!({
             "name": "orch_memory_add_habit",
-            "description": format!("{} 将跨机器可复用的习惯或避坑经验写入 memory/habits.md 并记入进化日志。", tag),
+            "description": format!("{} 并发安全地将跨机器习惯写入 events.jsonl 并同步物化 habits.md（自动递增版本号实时同步至其他主控）。", tag),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -111,6 +255,32 @@ fn build_tool_catalog(has_agy: bool, has_codex: bool) -> Vec<Value> {
                     "reason": { "type": "string" }
                 },
                 "required": ["category", "text"]
+            }
+        }),
+        json!({
+            "name": "orch_memory_supersede",
+            "description": format!("{} 用新规则取代旧习惯（避免两条矛盾习惯并存），自动同步至所有主控。", tag),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "要替代的旧习惯 ID 或关键词" },
+                    "new_text": { "type": "string", "description": "新的习惯内容" },
+                    "category": { "type": "string", "description": "可选新分类" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["target", "new_text"]
+            }
+        }),
+        json!({
+            "name": "orch_memory_delete",
+            "description": format!("{} 撤销/删除一条误记或过时的习惯。", tag),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "要删除的习惯 ID 或文本" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["target"]
             }
         }),
         json!({
@@ -129,20 +299,21 @@ fn build_tool_catalog(has_agy: bool, has_codex: bool) -> Vec<Value> {
         }),
         json!({
             "name": "orch_health",
-            "description": format!("{} 检查当前灵魂目录路径、记忆规模与本机可用子引擎状态。", tag),
+            "description": format!("{} 检查灵魂目录、记忆版本号、当前宿主身份与可用子 Harness 状态。", tag),
             "inputSchema": { "type": "object", "properties": {} }
         }),
     ];
 
-    if has_agy {
+    // Backward-compatible direct shortcuts (automatically hidden if matching current_host)
+    if callable_ids.contains(&"antigravity") {
         tools.push(json!({
             "name": "orch_agy_list_models",
-            "description": format!("{} [Antigravity] 列出本机 agy 可用模型。", tag),
+            "description": format!("{} [Antigravity 快捷] 列出本机 agy 可用模型。", tag),
             "inputSchema": { "type": "object", "properties": {} }
         }));
         tools.push(json!({
             "name": "orch_agy_run",
-            "description": format!("{} [Antigravity] 调用本机 agy --print 执行全模态/深度推理任务。", tag),
+            "description": format!("{} [Antigravity 快捷] 派发任务给 Antigravity CLI。", tag),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -153,11 +324,10 @@ fn build_tool_catalog(has_agy: bool, has_codex: bool) -> Vec<Value> {
             }
         }));
     }
-
-    if has_codex {
+    if callable_ids.contains(&"codex") {
         tools.push(json!({
             "name": "orch_codex_run",
-            "description": format!("{} [Codex] 调用本机 codex exec 执行只读审查或定向脚本任务。", tag),
+            "description": format!("{} [Codex 快捷] 派发任务给 Codex CLI。", tag),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -184,21 +354,26 @@ fn text_err(s: String) -> Value {
 
 fn handle_tool_call(
     orch_home: &Path,
+    current_host: &str,
     name: &str,
     args: &Value,
-    agy_bin: Option<&Path>,
-    codex_bin: Option<&Path>,
+    last_seen_ver: &mut u64,
 ) -> Value {
     match name {
         "orch_bootstrap_context" => {
             let include_protocol = args.get("include_protocol").and_then(|v| v.as_bool()).unwrap_or(false);
             let profile = fs::read_to_string(orch_home.join("memory/profile.md")).unwrap_or_default();
             let habits = fs::read_to_string(orch_home.join("memory/habits.md")).unwrap_or_default();
+            let subs = format_sub_harnesses_summary(orch_home, current_host);
+            let mem_ver = memory_store::current_version(orch_home);
+            *last_seen_ver = mem_ver;
+
             let mut out = format!(
-                "=== PERSONAL ORCHESTRATOR HOME: {} ===\nEngines: antigravity={}, codex={}\n\n{}\n\n{}",
+                "=== PERSONAL ORCHESTRATOR HOME: {} ===\nCurrent Main Harness: {}\nMemory Version: v{}\nSub-Harnesses: {}\n\n{}\n\n{}",
                 orch_home.display(),
-                if agy_bin.is_some() { "direct-cli" } else { "unavailable" },
-                if codex_bin.is_some() { "direct-cli" } else { "unavailable" },
+                current_host,
+                mem_ver,
+                serde_json::to_string(&subs["callable_sub_harnesses"]).unwrap_or_default(),
                 profile.trim(),
                 habits.trim()
             );
@@ -209,6 +384,28 @@ fn handle_tool_call(
                 }
             }
             text_ok(out)
+        }
+        "orch_list_sub_harnesses" => {
+            let summary = format_sub_harnesses_summary(orch_home, current_host);
+            text_ok(serde_json::to_string_pretty(&summary).unwrap_or_default())
+        }
+        "orch_list_models" => {
+            let h = args.get("harness").and_then(|v| v.as_str()).unwrap_or("");
+            match list_models_for_harness(h) {
+                Ok(s) => text_ok(s),
+                Err(e) => text_err(e),
+            }
+        }
+        "orch_delegate_sub_harness" => {
+            let harness = args.get("harness").and_then(|v| v.as_str()).unwrap_or("");
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let model = args.get("model").and_then(|v| v.as_str());
+            let cwd = args.get("cwd").and_then(|v| v.as_str());
+            let readonly = args.get("readonly").and_then(|v| v.as_bool()).unwrap_or(true);
+            match delegate_to_sub_harness(orch_home, current_host, harness, prompt, model, cwd, readonly) {
+                Ok(out) => text_ok(out),
+                Err(e) => text_err(e),
+            }
         }
         "orch_memory_search" => {
             let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
@@ -229,56 +426,44 @@ fn handle_tool_call(
             }
         }
         "orch_memory_add_habit" => {
-            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("编排与调度").trim();
-            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("日常互动沉淀").trim();
-            if text.is_empty() {
-                return text_err("text cannot be empty".to_string());
-            }
-            let habits_path = orch_home.join("memory/habits.md");
-            let content = fs::read_to_string(&habits_path).unwrap_or_else(|_| "# User Habits\n".to_string());
-            if content.contains(text) {
-                return text_ok(format!("Habit already exists: {}", text));
-            }
-            let today = Local::now().format("%Y-%m-%d").to_string();
-            let entry = format!("- [{}] {}", today, text);
-            let header = format!("## {}", cat);
-            let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-            let mut inserted = false;
-            let mut out: Vec<String> = Vec::new();
-            let mut i = 0;
-            while i < lines.len() {
-                out.push(lines[i].clone());
-                if lines[i].trim() == header {
-                    i += 1;
-                    while i < lines.len() && !lines[i].starts_with("## ") {
-                        out.push(lines[i].clone());
-                        i += 1;
+            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("编排与调度");
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("日常互动沉淀");
+            match memory_store::add_habit(orch_home, cat, text, reason, current_host) {
+                Ok((ev, added)) => {
+                    *last_seen_ver = ev.ver;
+                    if added {
+                        text_ok(format!("已记录习惯 [id={}, v={}]: [{}] {}", ev.id, ev.ver, ev.category, ev.text))
+                    } else {
+                        text_ok(format!("习惯已存在（跳过重复）: {}", ev.text))
                     }
-                    while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-                        out.pop();
-                    }
-                    out.push(entry.clone());
-                    if i < lines.len() {
-                        out.push(String::new());
-                    }
-                    inserted = true;
-                    continue;
                 }
-                i += 1;
+                Err(e) => text_err(e),
             }
-            if !inserted {
-                if !out.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
-                    out.push(String::new());
+        }
+        "orch_memory_supersede" => {
+            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let new_text = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+            let cat = args.get("category").and_then(|v| v.as_str());
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("更新替代旧习惯");
+            match memory_store::supersede_habit(orch_home, target, new_text, cat, reason, current_host) {
+                Ok(ev) => {
+                    *last_seen_ver = ev.ver;
+                    text_ok(format!("已用新习惯替代旧规则 [id={}, v={}]: {}", ev.id, ev.ver, ev.text))
                 }
-                out.push(header);
-                out.push(entry);
+                Err(e) => text_err(e),
             }
-            if let Err(e) = fs::write(&habits_path, out.join("\n") + "\n") {
-                return text_err(e.to_string());
+        }
+        "orch_memory_delete" => {
+            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("用户要求撤销");
+            match memory_store::delete_habit(orch_home, target, reason, current_host) {
+                Ok(ev) => {
+                    *last_seen_ver = ev.ver;
+                    text_ok(format!("已撤销习惯 [v={}]: {}", ev.ver, ev.text))
+                }
+                Err(e) => text_err(e),
             }
-            append_changelog(orch_home, "habit", &format!("[{}] {}", cat, text), reason);
-            text_ok(format!("Added habit under '{}': {}", cat, text))
         }
         "orch_memory_log_decision" => {
             let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("general").trim();
@@ -290,13 +475,13 @@ fn handle_tool_call(
                 "domain": domain,
                 "trigger": trigger,
                 "rule": rule,
-                "confidence": conf
+                "confidence": conf,
+                "source_host": current_host
             });
             let path = orch_home.join("memory/decisions.jsonl");
             match OpenOptions::new().create(true).append(true).open(&path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", rec);
-                    append_changelog(orch_home, "decision", &format!("[{}] {}", domain, rule), trigger);
                     text_ok(format!("Logged decision in '{}': {}", domain, rule))
                 }
                 Err(e) => text_err(e.to_string()),
@@ -306,88 +491,43 @@ fn handle_tool_call(
             let profile_lines = fs::read_to_string(orch_home.join("memory/profile.md"))
                 .map(|s| s.lines().count())
                 .unwrap_or(0);
-            let habit_items = fs::read_to_string(orch_home.join("memory/habits.md"))
-                .map(|s| s.lines().filter(|l| l.trim_start().starts_with("- ")).count())
+            let habit_items = memory_store::list_active_habits(orch_home)
+                .map(|v| v.len())
                 .unwrap_or(0);
+            let mem_ver = memory_store::current_version(orch_home);
+            let subs = format_sub_harnesses_summary(orch_home, current_host);
             let info = json!({
                 "orchestrator_home": orch_home.to_string_lossy(),
-                "runtime": "orch-roam-native-rust",
-                "engines": {
-                    "antigravity": if agy_bin.is_some() { "direct-cli" } else { "unavailable" },
-                    "codex": if codex_bin.is_some() { "direct-cli" } else { "unavailable" }
-                },
-                "memory": { "profile_lines": profile_lines, "habit_items": habit_items }
+                "runtime": "orch-roam-native-rust-v2.1",
+                "current_host": current_host,
+                "memory_version": mem_ver,
+                "memory": { "profile_lines": profile_lines, "habit_items": habit_items },
+                "sub_harnesses": subs
             });
             text_ok(serde_json::to_string_pretty(&info).unwrap_or_default())
         }
-        "orch_agy_list_models" => match agy_bin {
-            Some(bin) => run_cli_tool(bin, &["models"]),
-            None => text_err("agy not installed on this computer".to_string()),
+        "orch_agy_list_models" => match list_models_for_harness("antigravity") {
+            Ok(s) => text_ok(s),
+            Err(e) => text_err(e),
         },
-        "orch_agy_run" => match agy_bin {
-            Some(bin) => {
-                let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                let mut cmd_args = vec!["--print", "--disable-slash-commands"];
-                let model_owned = args.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
-                if let Some(ref m) = model_owned {
-                    cmd_args.push("--model");
-                    cmd_args.push(m.as_str());
-                }
-                cmd_args.push(prompt);
-                run_cli_tool(bin, &cmd_args)
-            }
-            None => text_err("agy not installed on this computer".to_string()),
-        },
-        "orch_codex_run" => match codex_bin {
-            Some(bin) => {
-                let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                let cwd = args
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| orch_home.to_string_lossy().to_string());
-                let sandbox = args.get("sandbox").and_then(|v| v.as_str()).unwrap_or("read-only");
-                let mut cmd_args = vec!["exec", "--sandbox", sandbox, "--skip-git-repo-check", "-C", &cwd];
-                let model_owned = args.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
-                if let Some(ref m) = model_owned {
-                    cmd_args.push("--model");
-                    cmd_args.push(m.as_str());
-                }
-                cmd_args.push(prompt);
-                run_cli_tool(bin, &cmd_args)
-            }
-            None => text_err("codex not installed on this computer".to_string()),
-        },
-        _ => text_err(format!("Unknown tool: {}", name)),
-    }
-}
-
-fn append_changelog(orch_home: &Path, kind: &str, summary: &str, trigger: &str) {
-    let today = Local::now().format("%Y-%m-%d").to_string();
-    let line = format!(
-        "| {} | {} | {} | {} |\n",
-        today,
-        kind,
-        summary.replace('|', "/"),
-        trigger.replace('|', "/")
-    );
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(orch_home.join("evolution/changelog.md")) {
-        let _ = f.write_all(line.as_bytes());
-    }
-}
-
-fn run_cli_tool(bin: &Path, args: &[&str]) -> Value {
-    match Command::new(bin).args(args).output() {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let body = if !stdout.is_empty() { stdout } else { stderr };
-            if o.status.success() {
-                text_ok(body)
-            } else {
-                text_err(format!("exit={:?}\n{}", o.status.code(), body))
+        "orch_agy_run" => {
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let model = args.get("model").and_then(|v| v.as_str());
+            match delegate_to_sub_harness(orch_home, current_host, "antigravity", prompt, model, None, true) {
+                Ok(s) => text_ok(s),
+                Err(e) => text_err(e),
             }
         }
-        Err(e) => text_err(e.to_string()),
+        "orch_codex_run" => {
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = args.get("cwd").and_then(|v| v.as_str());
+            let model = args.get("model").and_then(|v| v.as_str());
+            let readonly = args.get("sandbox").and_then(|v| v.as_str()).unwrap_or("read-only") == "read-only";
+            match delegate_to_sub_harness(orch_home, current_host, "codex", prompt, model, cwd, readonly) {
+                Ok(s) => text_ok(s),
+                Err(e) => text_err(e),
+            }
+        }
+        _ => text_err(format!("Unknown tool: {}", name)),
     }
 }

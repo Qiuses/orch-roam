@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod harnesses;
 mod mcp_server;
+mod memory_store;
 mod roam_ops;
 
+use memory_store::ActiveHabit;
 use roam_ops::{ActionResult, AppStatus};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -53,6 +56,21 @@ fn cancel_login(state: State<'_, AppState>) -> Result<ActionResult, String> {
         *guard = None;
     }
     Ok(res)
+}
+
+#[tauri::command]
+fn list_habits() -> Result<Vec<ActiveHabit>, String> {
+    let orch_dir = roam_ops::get_mounted_orch_dir(&roam_ops::mcp_json_path())
+        .unwrap_or_else(roam_ops::default_guest_dir);
+    memory_store::list_active_habits(&orch_dir)
+}
+
+#[tauri::command]
+fn delete_habit(target: String) -> Result<String, String> {
+    let orch_dir = roam_ops::get_mounted_orch_dir(&roam_ops::mcp_json_path())
+        .unwrap_or_else(roam_ops::default_guest_dir);
+    let ev = memory_store::delete_habit(&orch_dir, &target, "用户在 OrchRoam 界面撤销", "orch-roam-ui")?;
+    Ok(format!("已撤销习惯：{}", ev.text))
 }
 
 #[tauri::command]
@@ -112,14 +130,19 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--mcp-stdio") {
         let mut orch_home = roam_ops::default_guest_dir();
+        let mut host = "workbuddy".to_string();
         for i in 0..args.len() {
             if args[i] == "--orch-home" {
                 if let Some(p) = args.get(i + 1) {
                     orch_home = PathBuf::from(p);
                 }
+            } else if args[i] == "--host" {
+                if let Some(h) = args.get(i + 1) {
+                    host = h.clone();
+                }
             }
         }
-        mcp_server::run_stdio(orch_home);
+        mcp_server::run_stdio(orch_home, host);
         return;
     }
 
@@ -134,6 +157,8 @@ fn main() {
             mount_guest,
             complete_login,
             cancel_login,
+            list_habits,
+            delete_habit,
             restart_workbuddy,
             copy_text,
             copy_guest_prompt,

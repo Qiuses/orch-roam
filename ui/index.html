@@ -12,7 +12,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="ver">v2.0</span></div>
+          <div class="brand-name">OrchRoam <span class="ver">v2.1</span></div>
           <div class="brand-sub">随身个人 Agent · 零残留跨机漫游</div>
         </div>
       </div>
@@ -263,23 +263,18 @@
 
       <div class="card">
         <div class="card-head">
-          <h2>子引擎连接情况</h2>
+          <h2>可用子 Harness 与专长</h2>
           <button id="btnRefreshDash" class="btn-ghost">刷新状态</button>
         </div>
-        <div class="engine-grid">
-          <div class="engine-card">
-            <span class="meta-label">Antigravity (agy)</span>
-            <strong id="engAgy">-</strong>
-          </div>
-          <div class="engine-card">
-            <span class="meta-label">Codex (codex)</span>
-            <strong id="engCodex">-</strong>
-          </div>
-          <div class="engine-card">
-            <span class="meta-label">专用 Skill (/my-orch)</span>
-            <strong id="engSkill">-</strong>
-          </div>
+        <div id="subHarnessGrid" class="engine-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>当前记忆清单（支持一键撤销误记）</h2>
+          <button id="btnRefreshHabits" class="btn-ghost">刷新记忆</button>
         </div>
+        <div id="habitsList" class="habits-list">加载中...</div>
       </div>
     </section>
 
@@ -326,6 +321,7 @@
             <input type="radio" name="chatClean" value="all" />
             <span>清除本机所有属于本账号的 Orchestrator 对话</span>
           </label>
+          <div class="muted" style="margin:6px 0 0;font-size:11.5px;">提示：仅清理命中你专属仓库水印的对话；清理前会先关闭 WorkBuddy，请确认对方无正在执行的任务。</div>
         </div>
 
         <div class="row-between" style="margin-top:16px;">

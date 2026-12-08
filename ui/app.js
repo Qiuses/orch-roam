@@ -123,12 +123,8 @@ function renderFromStatus(st) {
     $("dashGuestDir").textContent = st.guest_dir;
     startDurationTicker(st.started_at_ms);
 
-    $("engAgy").textContent = st.has_agy ? "已就绪 (orch_agy_*)" : "未安装 (优雅降级)";
-    $("engAgy").className = st.has_agy ? "ok-text" : "off-text";
-    $("engCodex").textContent = st.has_codex ? "已就绪 (orch_codex_*)" : "未安装 (优雅降级)";
-    $("engCodex").className = st.has_codex ? "ok-text" : "off-text";
-    $("engSkill").textContent = st.skill_installed ? `已安装 (${st.skill_command})` : "未安装";
-    $("engSkill").className = st.skill_installed ? "ok-text" : "off-text";
+    renderSubHarnesses(st.sub_harnesses || []);
+    loadHabitsList();
     return;
   }
 
@@ -339,6 +335,67 @@ $("btnCopyGuestPrompt").addEventListener("click", async () => {
   }
 });
 $("btnRefreshDash").addEventListener("click", refreshStatus);
+$("btnRefreshHabits").addEventListener("click", loadHabitsList);
+
+function renderSubHarnesses(list) {
+  const grid = $("subHarnessGrid");
+  if (!grid) return;
+  grid.innerHTML = list
+    .map((h) => {
+      const stateText = h.is_current_host
+        ? "当前主控（防递归屏蔽）"
+        : h.callable
+        ? `已就绪${h.supports_acp ? " · ACP" : ""}`
+        : "未安装";
+      const cls = h.callable ? "ok-text" : "off-text";
+      return `<div class="engine-card">
+        <span class="meta-label">${h.display_name}</span>
+        <strong class="${cls}">${stateText}</strong>
+      </div>`;
+    })
+    .join("");
+}
+
+async function loadHabitsList() {
+  const el = $("habitsList");
+  if (!el || !invoke) return;
+  try {
+    const items = await invoke("list_habits");
+    if (!items || items.length === 0) {
+      el.innerHTML = `<div class="muted" style="margin:0;">暂无已沉淀的习惯。在 WorkBuddy 中说「记住一个习惯：…」即可自动记录。</div>`;
+      return;
+    }
+    el.innerHTML = items
+      .map(
+        (h) => `<div class="habit-row">
+          <div class="habit-main">
+            <span>${escapeHtml(h.text)}</span>
+            <span class="habit-meta">${escapeHtml(h.category)} · ${h.date}${h.source_host && h.source_host !== "seed" ? " · via:" + escapeHtml(h.source_host) : ""}</span>
+          </div>
+          <button class="btn-del" data-del-id="${escapeHtml(h.id)}">撤销</button>
+        </div>`
+      )
+      .join("");
+    el.querySelectorAll("[data-del-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const msg = await invoke("delete_habit", { target: btn.dataset.delId });
+          showToast(msg);
+          await loadHabitsList();
+          await refreshStatus();
+        } catch (e) {
+          showToast(String(e), true);
+        }
+      });
+    });
+  } catch (e) {
+    el.textContent = String(e);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
 
 // Logout Modal
 function syncLogoutTokenVisibility() {

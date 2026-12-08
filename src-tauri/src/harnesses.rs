@@ -1,0 +1,309 @@
+use crate::roam_ops::find_cli;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubHarnessInfo {
+    pub id: String,
+    pub display_name: String,
+    pub binary: String,
+    pub installed: bool,
+    pub is_current_host: bool,
+    pub callable: bool,
+    pub supports_acp: bool,
+    pub strengths: String,
+    #[serde(default)]
+    pub models_hint: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomHarnessSpec {
+    pub id: String,
+    pub display_name: String,
+    pub binary: String,
+    pub args_template: Vec<String>,
+    #[serde(default)]
+    pub strengths: String,
+    #[serde(default)]
+    pub supports_acp: bool,
+}
+
+pub fn normalize_host(host: &str) -> String {
+    match host.trim().to_lowercase().as_str() {
+        "agy" | "antigravity" | "antigravity-ide" => "antigravity".to_string(),
+        "codex" | "chatgpt" | "chatgpt-codex" => "codex".to_string(),
+        "claude" | "claude-code" | "claude-desktop" => "claude".to_string(),
+        "opencode" => "opencode".to_string(),
+        "gemini" | "gemini-cli" => "gemini".to_string(),
+        "workbuddy" | "" => "workbuddy".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn load_custom_specs(orch_home: &Path) -> Vec<CustomHarnessSpec> {
+    let p = orch_home.join("harnesses.json");
+    let Ok(raw) = fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<CustomHarnessSpec>>(&raw).unwrap_or_default()
+}
+
+pub fn discover_sub_harnesses(orch_home: &Path, current_host: &str) -> Vec<SubHarnessInfo> {
+    let host_norm = normalize_host(current_host);
+    let builtins = [
+        (
+            "antigravity",
+            "Antigravity (agy)",
+            "agy",
+            true,
+            "全模态阅读（图片/PDF/音视频）、深度架构设计、跨文件重构、高密度提纯",
+        ),
+        (
+            "codex",
+            "OpenAI Codex CLI",
+            "codex",
+            false,
+            "高速命令行采集、脚本批处理、定向编码实现、只读代码审查",
+        ),
+        (
+            "claude",
+            "Claude Code CLI",
+            "claude",
+            false,
+            "高质量代码审查、深度重构、精准长文与技术写作",
+        ),
+        (
+            "opencode",
+            "OpenCode CLI",
+            "opencode",
+            true,
+            "开源多模型编码代理、兼容多 Provider",
+        ),
+        (
+            "gemini",
+            "Gemini CLI",
+            "gemini",
+            false,
+            "大上下文资料分析与轻量命令行任务",
+        ),
+    ];
+
+    let mut out = Vec::new();
+    for (id, display, bin, acp, strengths) in builtins {
+        let found = find_cli(bin).is_some();
+        let is_self = host_norm == id;
+        out.push(SubHarnessInfo {
+            id: id.to_string(),
+            display_name: display.to_string(),
+            binary: bin.to_string(),
+            installed: found,
+            is_current_host: is_self,
+            callable: found && !is_self,
+            supports_acp: acp,
+            strengths: strengths.to_string(),
+            models_hint: Vec::new(),
+        });
+    }
+
+    for custom in load_custom_specs(orch_home) {
+        if out.iter().any(|x| x.id == custom.id) {
+            continue;
+        }
+        let found = find_cli(&custom.binary).is_some();
+        let is_self = host_norm == custom.id;
+        out.push(SubHarnessInfo {
+            id: custom.id,
+            display_name: custom.display_name,
+            binary: custom.binary,
+            installed: found,
+            is_current_host: is_self,
+            callable: found && !is_self,
+            supports_acp: custom.supports_acp,
+            strengths: custom.strengths,
+            models_hint: Vec::new(),
+        });
+    }
+
+    out
+}
+
+pub fn list_models_for_harness(harness_id: &str) -> Result<String, String> {
+    match normalize_host(harness_id).as_str() {
+        "antigravity" => {
+            let bin = find_cli("agy").ok_or_else(|| "本机未安装 agy".to_string())?;
+            run_capture(&bin, &["models"], None)
+        }
+        "codex" => {
+            let bin = find_cli("codex").ok_or_else(|| "本机未安装 codex".to_string())?;
+            let raw = run_capture(&bin, &["debug", "models"], None)?;
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                    let mut lines = Vec::new();
+                    for m in arr {
+                        let slug = m.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let vis = m.get("visibility").and_then(|v| v.as_str()).unwrap_or("");
+                        let name = m.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
+                        if !slug.is_empty() && vis == "list" {
+                            lines.push(format!("{}\t{}", slug, name));
+                        }
+                    }
+                    if !lines.is_empty() {
+                        return Ok(lines.join("\n"));
+                    }
+                }
+            }
+            Ok(raw)
+        }
+        other => Ok(format!(
+            "{} 暂不支持免推理列出模型，请直接通过 orch_delegate_sub_harness 指定模型名或使用其默认模型。",
+            other
+        )),
+    }
+}
+
+pub fn delegate_to_sub_harness(
+    orch_home: &Path,
+    current_host: &str,
+    harness_id: &str,
+    prompt: &str,
+    model: Option<&str>,
+    cwd: Option<&str>,
+    readonly: bool,
+) -> Result<String, String> {
+    let target = normalize_host(harness_id);
+    let host_norm = normalize_host(current_host);
+
+    if target == host_norm {
+        return Err(format!(
+            "防递归保护已拦截：当前主控本身就是 '{}'，禁止自我调用 '{}'！请选择其他可用子 Harness。",
+            host_norm, target
+        ));
+    }
+    if prompt.trim().is_empty() {
+        return Err("prompt 不能为空".to_string());
+    }
+
+    let workdir = cwd
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| orch_home.to_path_buf());
+
+    match target.as_str() {
+        "antigravity" => {
+            let bin = find_cli("agy").ok_or_else(|| "本机未安装 agy".to_string())?;
+            let mut args: Vec<String> = vec!["--print".into(), "--disable-slash-commands".into()];
+            if readonly {
+                args.extend(["--mode".into(), "plan".into()]);
+            }
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                args.extend(["--model".into(), m.trim().to_string()]);
+            }
+            args.push(prompt.to_string());
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            run_capture(&bin, &refs, Some(&workdir))
+        }
+        "codex" => {
+            let bin = find_cli("codex").ok_or_else(|| "本机未安装 codex".to_string())?;
+            let sandbox = if readonly { "read-only" } else { "workspace-write" };
+            let mut args: Vec<String> = vec![
+                "exec".into(),
+                "--sandbox".into(),
+                sandbox.into(),
+                "--skip-git-repo-check".into(),
+                "-C".into(),
+                workdir.to_string_lossy().to_string(),
+            ];
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                args.extend(["--model".into(), m.trim().to_string()]);
+            }
+            args.push(prompt.to_string());
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            run_capture(&bin, &refs, Some(&workdir))
+        }
+        "claude" => {
+            let bin = find_cli("claude").ok_or_else(|| "本机未安装 claude CLI".to_string())?;
+            let mut args: Vec<String> = vec!["-p".into(), "--output-format".into(), "text".into()];
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                args.extend(["--model".into(), m.trim().to_string()]);
+            }
+            args.push(prompt.to_string());
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            run_capture(&bin, &refs, Some(&workdir))
+        }
+        "opencode" => {
+            let bin = find_cli("opencode").ok_or_else(|| "本机未安装 opencode CLI".to_string())?;
+            let mut args: Vec<String> = vec!["run".into()];
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                args.extend(["--model".into(), m.trim().to_string()]);
+            }
+            args.push(prompt.to_string());
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            run_capture(&bin, &refs, Some(&workdir))
+        }
+        "gemini" => {
+            let bin = find_cli("gemini").ok_or_else(|| "本机未安装 gemini CLI".to_string())?;
+            let mut args: Vec<String> = vec!["-p".into(), prompt.to_string()];
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                args.splice(0..0, ["-m".into(), m.trim().to_string()]);
+            }
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            run_capture(&bin, &refs, Some(&workdir))
+        }
+        _ => {
+            // Check declarative custom harnesses in <orch_home>/harnesses.json
+            let customs = load_custom_specs(orch_home);
+            if let Some(spec) = customs.into_iter().find(|c| c.id == target) {
+                let bin = find_cli(&spec.binary)
+                    .ok_or_else(|| format!("自定义子 Harness '{}' 依赖命令 '{}' 未安装", target, spec.binary))?;
+                let args: Vec<String> = spec
+                    .args_template
+                    .into_iter()
+                    .map(|a| {
+                        a.replace("{{prompt}}", prompt)
+                            .replace("{{model}}", model.unwrap_or(""))
+                            .replace("{{cwd}}", &workdir.to_string_lossy())
+                    })
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                return run_capture(&bin, &refs, Some(&workdir));
+            }
+            Err(format!("未知的子 Harness：'{}'。请先调用 orch_list_sub_harnesses 查看可用列表。", target))
+        }
+    }
+}
+
+pub fn format_sub_harnesses_summary(orch_home: &Path, current_host: &str) -> Value {
+    let list = discover_sub_harnesses(orch_home, current_host);
+    let callable_ids: Vec<String> = list.iter().filter(|h| h.callable).map(|h| h.id.clone()).collect();
+    json!({
+        "current_host": normalize_host(current_host),
+        "callable_sub_harnesses": callable_ids,
+        "all_harnesses": list
+    })
+}
+
+fn run_capture(bin: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    if let Some(dir) = cwd {
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
+    cmd.env("PYTHONUTF8", "1");
+    let out = cmd
+        .args(args)
+        .output()
+        .map_err(|e| format!("启动 {} 失败: {}", bin.display(), e))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let body = if !stdout.is_empty() { stdout } else { stderr };
+    if out.status.success() {
+        Ok(body)
+    } else {
+        Err(format!("exit={:?}\n{}", out.status.code(), body))
+    }
+}

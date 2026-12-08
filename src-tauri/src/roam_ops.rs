@@ -1,3 +1,5 @@
+use crate::harnesses::{discover_sub_harnesses, SubHarnessInfo};
+use crate::memory_store;
 use arboard::Clipboard;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -42,6 +44,7 @@ pub struct AppStatus {
     pub has_git: bool,
     pub has_agy: bool,
     pub has_codex: bool,
+    pub sub_harnesses: Vec<SubHarnessInfo>,
     pub has_in_memory_token: bool,
     pub dirty_files: Vec<String>,
     pub platform: String,
@@ -342,6 +345,7 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
         has_git: find_cli("git").is_some(),
         has_agy: find_cli("agy").is_some(),
         has_codex: find_cli("codex").is_some(),
+        sub_harnesses: discover_sub_harnesses(&guest_dir, "workbuddy"),
         has_in_memory_token,
         dirty_files,
         platform: std::env::consts::OS.to_string(),
@@ -470,7 +474,15 @@ pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> 
     }
 
     let out = run_git_with_token(
-        &["clone", "--depth", "1", repo_url, &guest_dir.to_string_lossy()],
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "clone",
+            "--depth",
+            "1",
+            repo_url,
+            &guest_dir.to_string_lossy(),
+        ],
         token,
         None,
     )?;
@@ -510,7 +522,7 @@ pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> 
         json!({
             "type": "stdio",
             "command": exe_path.to_string_lossy(),
-            "args": ["--mcp-stdio", "--orch-home", guest_dir.to_string_lossy()]
+            "args": ["--mcp-stdio", "--host", "workbuddy", "--orch-home", guest_dir.to_string_lossy()]
         }),
     );
 
@@ -727,13 +739,14 @@ fn clean_workbuddy_conversations(mode: &str, started_at_ms: i64, repo_name: &str
                     let matched = if is_guest_proj {
                         true
                     } else if let Ok(content) = fs::read_to_string(&fpath) {
-                        let has_orch = content.contains("my-orchestrator")
+                        let has_watermark = !repo_name.is_empty() && content.contains(repo_name);
+                        let has_orch_tag = content.contains("my-orchestrator")
                             || content.contains("orch_bootstrap_context")
                             || content.contains(&format!("/{}", SKILL_NAME));
-                        if mode == "all" && !repo_name.is_empty() {
-                            has_orch || content.contains(repo_name)
+                        if !repo_name.is_empty() {
+                            has_watermark && has_orch_tag
                         } else {
-                            has_orch
+                            has_orch_tag
                         }
                     } else {
                         false
@@ -804,6 +817,33 @@ pub fn leave_guest(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "需要输入你的专属 Token 才能把新记忆推回云端（或取消勾选推送直接登出）。".to_string())?;
 
+        // Conflict-free semantic merge before pushing:
+        // 1) Snapshot local memory events & decisions in RAM
+        let local_events = memory_store::read_events_raw(&orch_dir.join("memory/events.jsonl"))
+            .unwrap_or_default();
+        let local_decisions: Vec<String> = fs::read_to_string(orch_dir.join("memory/decisions.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        // 2) Fetch & reset to latest origin/HEAD (eliminates any Git EOF merge conflict!)
+        let fetch_out = run_git_with_token(&["fetch", "origin"], tok, Some(&orch_dir))?;
+        if !fetch_out.status.success() {
+            return Err(format!(
+                "拉取云端更新失败，已中止清理以防丢失新记忆：\n{}",
+                String::from_utf8_lossy(&fetch_out.stderr)
+            ));
+        }
+        let _ = Command::new("git")
+            .args(["-C", &orch_dir.to_string_lossy(), "reset", "--hard", "origin/HEAD"])
+            .output();
+
+        // 3) Semantically merge local events & decisions back in (conflict-free union!)
+        let _ = memory_store::semantic_merge_events(&orch_dir, &local_events)?;
+        let _ = memory_store::semantic_merge_decisions(&orch_dir, &local_decisions)?;
+
         let _ = Command::new("git")
             .args(["-C", &orch_dir.to_string_lossy(), "add", "memory/", "evolution/"])
             .output();
@@ -813,17 +853,10 @@ pub fn leave_guest(
                 &orch_dir.to_string_lossy(),
                 "commit",
                 "-m",
-                "chore(memory): guest session sync via OrchRoam",
+                "chore(memory): conflict-free sync via OrchRoam",
             ])
             .output();
 
-        let pull_out = run_git_with_token(&["pull", "--rebase", "origin", "HEAD"], tok, Some(&orch_dir))?;
-        if !pull_out.status.success() {
-            return Err(format!(
-                "拉取云端更新失败，已中止清理以防丢失新记忆：\n{}",
-                String::from_utf8_lossy(&pull_out.stderr)
-            ));
-        }
         let push_out = run_git_with_token(&["push", "origin", "HEAD"], tok, Some(&orch_dir))?;
         if !push_out.status.success() {
             return Err(format!(
@@ -871,7 +904,12 @@ pub fn leave_guest(
         if orch_dir.exists() {
             let canon = orch_dir.canonicalize().unwrap_or_else(|_| orch_dir.clone());
             if canon.starts_with(&temp_root) {
-                let _ = fs::remove_dir_all(&orch_dir);
+                for _ in 0..3 {
+                    if fs::remove_dir_all(&orch_dir).is_ok() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(400));
+                }
             }
         }
     }

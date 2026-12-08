@@ -251,3 +251,15 @@ input:focus { border-color: var(--green); }
 .toast { padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; font-weight: 500; }
 .toast-ok { background: var(--green-bg); color: var(--green); }
 .toast-err { background: var(--red-bg); color: var(--red); }
+
+.habits-list { display: flex; flex-direction: column; gap: 8px; max-height: 220px; overflow-y: auto; }
+.habit-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 10px; background: var(--surface-soft); border-radius: 9px; font-size: 12.5px;
+}
+.habit-main { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.habit-meta { font-size: 11px; color: var(--muted); }
+.btn-del {
+  border: none; background: var(--red-bg); color: var(--red);
+  border-radius: 6px; padding: 4px 8px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
