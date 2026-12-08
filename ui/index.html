@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OrchRoam — 随身个人 Agent</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">OR</div>
+        <div>
+          <div class="brand-name">OrchRoam</div>
+          <div class="brand-sub">随身个人 Agent · 零残留跨机漫游</div>
+        </div>
+      </div>
+      <div class="top-right">
+        <span id="statusPill" class="pill pill-idle">检测中...</span>
+      </div>
+    </header>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="roam">进场 / 退场</button>
+      <button class="tab" data-tab="guide">小白教程</button>
+      <button class="tab" data-tab="env">环境状态</button>
+    </nav>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- TAB 1: ROAM STATE MACHINE -->
+    <main id="tab-roam" class="panel">
+      <!-- UNMOUNTED VIEW: STEP 1 -->
+      <section id="view-unmounted" class="stack hidden">
+        <div class="card">
+          <div class="card-head">
+            <span class="step-badge">第 1 步</span>
+            <h2>输入云端私有库与专属 Token</h2>
+          </div>
+          <p class="muted">Token 仅暂存于当前程序内存，绝不写入磁盘、Git 配置或系统钥匙串。</p>
+
+          <label class="field">
+            <span>云端私有仓库地址</span>
+            <input id="repoUrl" type="text" placeholder="https://github.com/你的用户名/Orchestrator.git" autocomplete="off" />
+          </label>
+
+          <label class="field">
+            <div class="field-row">
+              <span>GitHub Fine-Grained Token（隐藏输入）</span>
+              <a href="#" id="linkCreateToken" class="inline-link">没有 Token？点此生成 →</a>
+            </div>
+            <input id="tokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
+          </label>
+
+          <div class="actions">
+            <button id="btnMount" class="btn btn-primary">一键拉取并无痕挂载</button>
+          </div>
+        </div>
+
+        <div class="card card-soft">
+          <h3>挂载后会发生什么？</h3>
+          <ol class="mini-steps">
+            <li>在临时隔离目录拉取你的私有灵魂库（绝不动对方电脑的 <code>CODEBUDDY.md</code> 或任何原有 MCP）。</li>
+            <li>自动注册唯一连接器 <code>my-orchestrator</code>（内置原生运行时，电脑没装 Python 也能用）。</li>
+            <li>自动把「访客隔离首句」复制进剪贴板，随后一键重启 WorkBuddy 即可开用。</li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- MOUNTED VIEW: STEPS 2-4 + STEP 5 EXIT -->
+      <section id="view-mounted" class="stack hidden">
+        <div class="card card-active">
+          <div class="card-head">
+            <span class="step-badge badge-green">已挂载运行中</span>
+            <h2>你的专属 Orchestrator 已就绪</h2>
+          </div>
+          <p class="muted">目录：<code id="mountedDir">-</code></p>
+
+          <div class="quick-grid">
+            <button id="btnRestartWb" class="btn btn-secondary">
+              <span class="btn-step">第 2 步</span>
+              <span>一键重启 WorkBuddy</span>
+            </button>
+            <button id="btnCopyPrompt" class="btn btn-secondary">
+              <span class="btn-step">第 3 步</span>
+              <span>复制访客隔离首句</span>
+            </button>
+            <button id="btnOpenFolder" class="btn btn-secondary">
+              <span class="btn-step">第 4 步</span>
+              <span>打开 Orchestrator 目录</span>
+            </button>
+          </div>
+
+          <div class="hint-box">
+            <strong>在 WorkBuddy 里的 2 个动作：</strong>
+            ① 打开「设置 → 安全中心 → 工具管控」信任并开启 <code>my-orchestrator</code>；
+            ② 新开空白对话，按 <code>⌘V</code> / <code>Ctrl+V</code> 粘贴隔离首句发送即可开始。
+          </div>
+        </div>
+
+        <div class="card card-danger-soft">
+          <div class="card-head">
+            <span class="step-badge badge-red">第 5 步</span>
+            <h2>用完安全退场（零残留）</h2>
+            <button id="btnRefreshDirty" class="btn-ghost">刷新记忆变更</button>
+          </div>
+
+          <div id="dirtySummary" class="dirty-box">正在检查本次新沉淀的记忆...</div>
+
+          <label id="pushToggleWrap" class="checkbox-row hidden">
+            <input id="chkPushCloud" type="checkbox" checked />
+            <span>将本次新学到的记忆安全推回云端私有仓库</span>
+          </label>
+
+          <label id="exitTokenWrap" class="field hidden">
+            <span>本次未保留内存 Token，请输入专属 Token 以推送回云端</span>
+            <input id="exitTokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
+          </label>
+
+          <div class="actions">
+            <button id="btnLeave" class="btn btn-danger">一键安全退场并销毁本地残留</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB 2: BEGINNER GUIDE -->
+    <main id="tab-guide" class="panel hidden">
+      <div class="stack">
+        <div class="card">
+          <div class="card-head">
+            <span class="step-badge">准备 1</span>
+            <h2>拥有你自己的云端灵魂库（1 分钟）</h2>
+          </div>
+          <p class="muted">打开公开模板仓库，点右上角绿色按钮 <strong>Use this template</strong>，建一个叫 <code>Orchestrator</code> 的 <strong>Private（私有）</strong> 仓库即可。</p>
+          <button id="btnOpenTemplate" class="btn btn-secondary">打开 GitHub 公开模板 →</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="step-badge">准备 2</span>
+            <h2>生成最小权限 Fine-Grained Token</h2>
+          </div>
+          <ol class="mini-steps">
+            <li>点下方按钮直达 GitHub Token 创建页，随便填个名字（如 <code>orchestrator-roam</code>）。</li>
+            <li><strong>Repository access</strong> 选 <em>Only select repositories</em> → 只勾选你的私有 <code>Orchestrator</code>。</li>
+            <li><strong>Repository permissions → Contents</strong> 选 <em>Read and write</em>，其余全保持 No access。</li>
+            <li>生成后把 <code>github_pat_...</code> 存进手机密码管理器，绝不要发进任何 AI 聊天框。</li>
+          </ol>
+          <button id="btnOpenTokenPage" class="btn btn-secondary">打开 GitHub Token 创建页 →</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="step-badge">日常</span>
+            <h2>怎么确认 Agent 在记住你的习惯？</h2>
+          </div>
+          <p class="muted">平时直接对 WorkBuddy 说「记住一个习惯：……」，它会自动通过 <code>orch_memory_add_habit</code> 写入你的记忆库。退场时本软件会提示把新习惯推回云端，换下一台电脑立即生效。</p>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 3: ENVIRONMENT -->
+    <main id="tab-env" class="panel hidden">
+      <div class="card">
+        <div class="card-head">
+          <h2>本机环境检测</h2>
+          <button id="btnRefreshEnv" class="btn-ghost">重新检测</button>
+        </div>
+        <div id="envList" class="env-list"></div>
+      </div>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

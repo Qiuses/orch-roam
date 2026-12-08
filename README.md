@@ -1,30 +1,31 @@
-# orch-roam（个人 Agent 无痕漫游启动器）
+# OrchRoam — 随身个人 Agent 跨平台客户端（macOS + Windows）
 
-> 本仓库仅包含**零隐私、零账号信息的通用启动器脚本**（`roam.sh` + `roam.py`），用于在任意电脑上临时、隔离、无痕地挂载你自己的私有 Orchestrator 仓库。
+> **一句话说明**：下载并双击打开 **OrchRoam**（不到 5 MB），零终端、零 Python 依赖，内置小白图文教程与 5 步可视化引导，让你在任意一台 Mac 或 Windows 电脑上无痕漫游自己的私有个人 Agent，用完一键退场零残留。
 >
-> 想创建你自己的个人 Orchestrator？请使用配套公开模板：[Qiuses/orchestrator-template](https://github.com/Qiuses/orchestrator-template)
+> 配套公开空白模板：[Qiuses/orchestrator-template](https://github.com/Qiuses/orchestrator-template)
 
 ---
 
-## 在任意电脑上 1 行启动（没装 Python 也能跑）
+## 方式一：下载桌面 App（推荐，纯小白 0 门槛）
 
-在终端运行（或者让对方电脑的 AI 帮你下载并在终端打开）：
+前往 [**Releases 页面**](https://github.com/Qiuses/orch-roam/releases/latest) 下载对应安装包（或直接让电脑上的 AI 帮你从该页面下载打开）：
+
+- **macOS (Apple Silicon M1–M4)**：`OrchRoam_*_aarch64.dmg`
+- **macOS (Intel)**：`OrchRoam_*_x64.dmg`
+- **Windows (64-bit)**：`OrchRoam_*_x64-setup.exe`
+
+### 打开 App 后的极简流程
+1. **自动识别状态**：未挂载显示进场页，已挂载自动跳到运行中 / 第 5 步退场页。
+2. **第 1 步（无痕拉取）**：输入你的私有仓库地址和隐藏 Token（仅存内存，绝不落盘、不进钥匙串），点「一键拉取并无痕挂载」。
+3. **第 2–4 步（一键按钮）**：点「一键重启 WorkBuddy」→ 在工具管控打开 `my-orchestrator` → 点「复制访客隔离首句」去新对话 `⌘V`/`Ctrl+V` 粘贴。
+4. **第 5 步（安全退场）**：用完勾选是否把新学到的记忆推回云端，点「一键安全退场并销毁本地残留」，对方电脑恢复原状。
+
+> 软件内自带 **「小白教程」** 标签页，含一键直达模板复制页与 GitHub Fine-Grained Token 创建页。
+
+---
+
+## 方式二：保留的轻量终端 1 行命令（macOS / Linux 备用）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Qiuses/orch-roam/main/roam.sh -o /tmp/roam.sh && bash /tmp/roam.sh
 ```
-
-> **安全提醒**：请**只在终端里**由你本人隐藏输入 GitHub Fine-Grained Token（不回显、不进历史、不进钥匙串），**切勿把 Token 发在任何 AI 聊天框里**。
-
----
-
-## 自动识别 5 步流
-
-- **尚未挂载 → 自动进入进场流程（第 1–4 步）**：
-  1. 隐藏输入你的私有仓库地址与专属 Token，通过一次性内存凭据拉取到 `0700` 权限临时目录，并仅在 `~/.workbuddy/mcp.json` 追加 `my-orchestrator`（不动对方任何原有配置）；
-  2. 自动重启 WorkBuddy；
-  3. 引导你在「工具管控」中开启 `my-orchestrator`，并在新对话按 `⌘V` 粘贴隔离首句（已自动复制到剪贴板）；
-  4. 自动在 WorkBuddy 中打开你的 Orchestrator 文件夹。
-- **已挂载（或在原窗口输入 `exit`）→ 直接跳第 5 步安全退场**：
-  - 检测本次新学到的记忆，询问是否推回你的云端私有仓库；
-  - 精准摘除 `my-orchestrator`，彻底删除 `/tmp` 临时目录与便携缓存——**对方电脑零残留**。
