@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod api_vault;
 mod github_api;
 mod harnesses;
 mod hosts;
@@ -7,6 +8,7 @@ mod mcp_server;
 mod memory_store;
 mod roam_ops;
 
+use api_vault::{ApiModelEntry, ApiModelPublic};
 use memory_store::ActiveHabit;
 use roam_ops::{ActionResult, AppStatus};
 use std::path::PathBuf;
@@ -161,6 +163,121 @@ fn open_url(url: String) -> Result<(), String> {
     roam_ops::open_external_url(&url)
 }
 
+#[derive(serde::Serialize)]
+struct VaultStatusResp {
+    exists: bool,
+    unlocked: bool,
+    models: Vec<ApiModelPublic>,
+}
+
+fn active_orch_dir() -> PathBuf {
+    hosts::get_mounted_orch_dir_any()
+        .or_else(|| roam_ops::get_mounted_orch_dir(&roam_ops::mcp_json_path()))
+        .unwrap_or_else(roam_ops::default_guest_dir)
+}
+
+#[tauri::command]
+fn api_vault_status() -> VaultStatusResp {
+    let dir = active_orch_dir();
+    let exists = api_vault::vault_exists(&dir);
+    if !exists {
+        return VaultStatusResp {
+            exists: false,
+            unlocked: true,
+            models: vec![],
+        };
+    }
+    if let Some(pass) = api_vault::load_ephemeral_passphrase() {
+        if let Ok(list) = api_vault::load_vault(&dir, &pass) {
+            return VaultStatusResp {
+                exists: true,
+                unlocked: true,
+                models: list.iter().map(api_vault::to_public).collect(),
+            };
+        }
+    }
+    VaultStatusResp {
+        exists: true,
+        unlocked: false,
+        models: vec![],
+    }
+}
+
+#[tauri::command]
+fn api_vault_unlock(passphrase: String) -> Result<Vec<ApiModelPublic>, String> {
+    let dir = active_orch_dir();
+    let list = api_vault::load_vault(&dir, &passphrase)?;
+    api_vault::store_ephemeral_passphrase(&passphrase)?;
+    Ok(list.iter().map(api_vault::to_public).collect())
+}
+
+#[tauri::command]
+fn api_vault_upsert(
+    passphrase: Option<String>,
+    entry: ApiModelEntry,
+) -> Result<Vec<ApiModelPublic>, String> {
+    let dir = active_orch_dir();
+    let pass = passphrase
+        .filter(|s| !s.trim().is_empty())
+        .or_else(api_vault::load_ephemeral_passphrase)
+        .ok_or_else(|| "首次保存 API 模型请设置一个保险箱加密口令（至少 4 位）".to_string())?;
+    let mut list = if api_vault::vault_exists(&dir) {
+        api_vault::load_vault(&dir, &pass)?
+    } else {
+        Vec::new()
+    };
+    if let Some(pos) = list.iter().position(|m| m.id == entry.id) {
+        list[pos] = entry;
+    } else {
+        list.push(entry);
+    }
+    api_vault::save_vault(&dir, &pass, &list)?;
+    api_vault::store_ephemeral_passphrase(&pass)?;
+    Ok(list.iter().map(api_vault::to_public).collect())
+}
+
+#[tauri::command]
+fn api_vault_toggle(id: String, enabled: bool) -> Result<Vec<ApiModelPublic>, String> {
+    let dir = active_orch_dir();
+    let pass = api_vault::load_ephemeral_passphrase()
+        .ok_or_else(|| "保险箱未解锁，请先输入口令解锁".to_string())?;
+    let mut list = api_vault::load_vault(&dir, &pass)?;
+    if let Some(m) = list.iter_mut().find(|x| x.id == id) {
+        m.enabled = enabled;
+    }
+    api_vault::save_vault(&dir, &pass, &list)?;
+    Ok(list.iter().map(api_vault::to_public).collect())
+}
+
+#[tauri::command]
+fn api_vault_delete(id: String) -> Result<Vec<ApiModelPublic>, String> {
+    let dir = active_orch_dir();
+    let pass = api_vault::load_ephemeral_passphrase()
+        .ok_or_else(|| "保险箱未解锁，请先输入口令解锁".to_string())?;
+    let mut list = api_vault::load_vault(&dir, &pass)?;
+    list.retain(|x| x.id != id);
+    api_vault::save_vault(&dir, &pass, &list)?;
+    Ok(list.iter().map(api_vault::to_public).collect())
+}
+
+#[tauri::command]
+async fn api_vault_test(id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = active_orch_dir();
+        let pass = api_vault::load_ephemeral_passphrase()
+            .ok_or_else(|| "保险箱未解锁".to_string())?;
+        let list = api_vault::load_vault(&dir, &pass)?;
+        let entry = list
+            .into_iter()
+            .find(|x| x.id == id)
+            .ok_or_else(|| format!("未找到模型 {}", id))?;
+        let reply = api_vault::call_openai_compatible(&entry, "Reply with exactly: OK", None)?;
+        Ok(format!("✅ 连通成功！返回：{}", reply.chars().take(80).collect::<String>()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn force_close_window(app: tauri::AppHandle, state: State<'_, AppState>) {
     state.allow_close.store(true, Ordering::SeqCst);
@@ -255,6 +372,12 @@ fn main() {
             copy_guest_prompt,
             open_guest_folder,
             open_url,
+            api_vault_status,
+            api_vault_unlock,
+            api_vault_upsert,
+            api_vault_toggle,
+            api_vault_delete,
+            api_vault_test,
             force_close_window,
             leave_guest
         ])

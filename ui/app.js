@@ -125,6 +125,7 @@ function renderFromStatus(st) {
 
     renderMountedHosts(st.hosts || []);
     renderSubHarnesses(st.sub_harnesses || []);
+    loadApiVault();
     loadHabitsList();
     return;
   }
@@ -574,6 +575,156 @@ $("btnConfirmLogout").addEventListener("click", async () => {
     btn.disabled = false;
     btn.textContent = "确认登出";
   }
+});
+
+// ==================== API VAULT MANAGER ====================
+let apiVaultState = { exists: false, unlocked: true, models: [] };
+let currentApiProvider = "custom";
+
+const API_PRESETS = {
+  openrouter: { provider: "openrouter", id: "or-sonnet", name: "OpenRouter Claude", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4", strengths: "跨家高质量编码与长文写作" },
+  deepseek: { provider: "deepseek", id: "deepseek-r1", name: "DeepSeek R1", url: "https://api.deepseek.com/v1", model: "deepseek-reasoner", strengths: "低成本深度推理与中文分析" },
+  openai: { provider: "openai", id: "gpt-4.1-mini", name: "OpenAI GPT-4.1 Mini", url: "https://api.openai.com/v1", model: "gpt-4.1-mini", strengths: "高速结构化提取与日常批处理" },
+  gemini: { provider: "gemini", id: "gemini-flash", name: "Gemini 2.5 Flash", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", strengths: "超长上下文检索与快速总结" },
+  ollama: { provider: "ollama", id: "ollama-local", name: "本地 Ollama", url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:14b", strengths: "完全离线本地推理，零隐私外泄" },
+};
+
+async function loadApiVault() {
+  if (!invoke) return;
+  try {
+    apiVaultState = await invoke("api_vault_status");
+    renderApiVault();
+  } catch (e) {
+    $("apiModelsList").textContent = String(e);
+  }
+}
+
+function renderApiVault() {
+  const lockedEl = $("apiVaultLocked");
+  const listEl = $("apiModelsList");
+  const addBtn = $("btnOpenAddApi");
+
+  if (apiVaultState.exists && !apiVaultState.unlocked) {
+    lockedEl.classList.remove("hidden");
+    listEl.classList.add("hidden");
+    addBtn.classList.add("hidden");
+    return;
+  }
+  lockedEl.classList.add("hidden");
+  listEl.classList.remove("hidden");
+  addBtn.classList.remove("hidden");
+
+  const models = apiVaultState.models || [];
+  if (models.length === 0) {
+    listEl.innerHTML = `<div class="muted" style="margin:0;">尚未添加 API 子模型。点击右上角「+ 添加 API 模型」，配置将以 AES-256-GCM 加密存入云端。</div>`;
+    return;
+  }
+  listEl.innerHTML = models
+    .map(
+      (m) => `<div class="habit-row">
+        <div class="habit-main">
+          <span><strong>${escapeHtml(m.display_name)}</strong> <code>${escapeHtml(m.id)}</code></span>
+          <span class="habit-meta">${escapeHtml(m.provider)} · ${escapeHtml(m.model_id)} · Key: ${escapeHtml(m.key_masked)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <label class="switch-wrap">
+            <input type="checkbox" data-api-toggle="${escapeHtml(m.id)}" ${m.enabled ? "checked" : ""} />
+          </label>
+          <button class="btn-mini" data-api-test="${escapeHtml(m.id)}">测试</button>
+          <button class="btn-del" data-api-del="${escapeHtml(m.id)}">删除</button>
+        </div>
+      </div>`
+    )
+    .join("");
+
+  listEl.querySelectorAll("[data-api-toggle]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      try {
+        apiVaultState.models = await invoke("api_vault_toggle", { id: chk.dataset.apiToggle, enabled: chk.checked });
+        showToast(`已${chk.checked ? "启用" : "停用"} API 模型：${chk.dataset.apiToggle}`);
+        renderApiVault();
+      } catch (e) { showToast(String(e), true); }
+    });
+  });
+  listEl.querySelectorAll("[data-api-test]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "测试中...";
+      try {
+        const msg = await invoke("api_vault_test", { id: btn.dataset.apiTest });
+        showToast(msg);
+      } catch (e) { showToast(String(e), true); }
+      finally { btn.disabled = false; btn.textContent = "测试"; }
+    });
+  });
+  listEl.querySelectorAll("[data-api-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        apiVaultState.models = await invoke("api_vault_delete", { id: btn.dataset.apiDel });
+        showToast(`已删除 API 模型：${btn.dataset.apiDel}`);
+        renderApiVault();
+      } catch (e) { showToast(String(e), true); }
+    });
+  });
+}
+
+$("btnUnlockVault").addEventListener("click", async () => {
+  const pass = $("vaultUnlockPass").value.trim();
+  if (!pass) { showToast("请输入保险箱口令", true); return; }
+  try {
+    const models = await invoke("api_vault_unlock", { passphrase: pass });
+    $("vaultUnlockPass").value = "";
+    apiVaultState = { exists: true, unlocked: true, models };
+    showToast("保险箱已解锁（仅存内存，登出自动擦除）！");
+    renderApiVault();
+  } catch (e) { showToast(String(e), true); }
+});
+
+$("btnOpenAddApi").addEventListener("click", () => {
+  $("apiNewPassWrap").classList.toggle("hidden", apiVaultState.exists);
+  $("addApiModal").classList.remove("hidden");
+});
+$("btnCloseAddApi").addEventListener("click", () => $("addApiModal").classList.add("hidden"));
+$("btnCancelAddApi").addEventListener("click", () => $("addApiModal").classList.add("hidden"));
+
+document.querySelectorAll("[data-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const p = API_PRESETS[btn.dataset.preset];
+    if (!p) return;
+    currentApiProvider = p.provider;
+    $("apiId").value = p.id;
+    $("apiDisplayName").value = p.name;
+    $("apiBaseUrl").value = p.url;
+    $("apiModelId").value = p.model;
+    $("apiStrengths").value = p.strengths;
+  });
+});
+
+$("btnSaveApiModel").addEventListener("click", async () => {
+  const entry = {
+    id: $("apiId").value.trim(),
+    display_name: $("apiDisplayName").value.trim() || $("apiId").value.trim(),
+    provider: currentApiProvider,
+    base_url: $("apiBaseUrl").value.trim(),
+    model_id: $("apiModelId").value.trim(),
+    api_key: $("apiKey").value.trim(),
+    strengths: $("apiStrengths").value.trim(),
+    enabled: true,
+  };
+  if (!entry.id || !entry.base_url || !entry.model_id) {
+    showToast("请填写模型短 ID、Base URL 和 Model ID", true);
+    return;
+  }
+  const passphrase = $("apiNewPass").value.trim() || null;
+  try {
+    const models = await invoke("api_vault_upsert", { passphrase, entry });
+    apiVaultState = { exists: true, unlocked: true, models };
+    ["apiId", "apiDisplayName", "apiBaseUrl", "apiModelId", "apiKey", "apiStrengths", "apiNewPass"].forEach((k) => ($(k).value = ""));
+    $("addApiModal").classList.add("hidden");
+    showToast("已用 AES-256-GCM 加密保存 API 模型（登出时将密文同步回云端）！");
+    renderApiVault();
+    await refreshStatus();
+  } catch (e) { showToast(String(e), true); }
 });
 
 // Close-window guard when still mounted

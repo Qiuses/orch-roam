@@ -286,3 +286,5 @@ input:focus { border-color: var(--green); }
   font-size: 12px; padding: 4px 10px; border-radius: 999px;
   background: var(--green-bg); color: var(--green); font-weight: 600;
 }
+.preset-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }

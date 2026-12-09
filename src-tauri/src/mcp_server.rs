@@ -1,3 +1,4 @@
+use crate::api_vault;
 use crate::harnesses::{
     delegate_to_sub_harness, discover_sub_harnesses, format_sub_harnesses_summary,
     list_models_for_harness, normalize_host,
@@ -236,6 +237,24 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
             }
         }),
         json!({
+            "name": "orch_list_api_models",
+            "description": format!("{} 列出用户加密保险箱中已解锁且启用的 API 子模型（不含任何明文 API Key）。", tag),
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "orch_call_api_model",
+            "description": format!("{} 调用加密保险箱中已启用的 OpenAI 兼容 API 子模型（支持 OpenRouter / DeepSeek / OpenAI / Gemini / Ollama 等）。", tag),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "API 模型 ID（先通过 orch_list_api_models 查询）" },
+                    "prompt": { "type": "string", "description": "发送给 API 子模型的任务内容" },
+                    "system_prompt": { "type": "string", "description": "可选系统提示词" }
+                },
+                "required": ["id", "prompt"]
+            }
+        }),
+        json!({
             "name": "orch_memory_search",
             "description": format!("{} 跨 profile / habits / decisions / events 检索关键词。", tag),
             "inputSchema": {
@@ -404,6 +423,46 @@ fn handle_tool_call(
             let readonly = args.get("readonly").and_then(|v| v.as_bool()).unwrap_or(true);
             match delegate_to_sub_harness(orch_home, current_host, harness, prompt, model, cwd, readonly) {
                 Ok(out) => text_ok(out),
+                Err(e) => text_err(e),
+            }
+        }
+        "orch_list_api_models" => {
+            if !api_vault::vault_exists(orch_home) {
+                return text_ok("当前未配置任何 API 子模型（可在 OrchRoam 客户端添加）。".to_string());
+            }
+            let Some(pass) = api_vault::load_ephemeral_passphrase() else {
+                return text_err("API 模型保险箱已锁定，请在 OrchRoam 客户端输入保险箱口令解锁。".to_string());
+            };
+            match api_vault::load_vault(orch_home, &pass) {
+                Ok(models) => {
+                    let pub_list: Vec<_> = models
+                        .iter()
+                        .filter(|m| m.enabled)
+                        .map(api_vault::to_public)
+                        .collect();
+                    text_ok(serde_json::to_string_pretty(&pub_list).unwrap_or_default())
+                }
+                Err(e) => text_err(e),
+            }
+        }
+        "orch_call_api_model" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let sys = args.get("system_prompt").and_then(|v| v.as_str());
+            let Some(pass) = api_vault::load_ephemeral_passphrase() else {
+                return text_err("API 模型保险箱未解锁，请先在 OrchRoam 客户端解锁。".to_string());
+            };
+            match api_vault::load_vault(orch_home, &pass) {
+                Ok(models) => {
+                    if let Some(entry) = models.iter().find(|m| m.id == id && m.enabled) {
+                        match api_vault::call_openai_compatible(entry, prompt, sys) {
+                            Ok(reply) => text_ok(reply),
+                            Err(e) => text_err(e),
+                        }
+                    } else {
+                        text_err(format!("未找到已启用的 API 子模型 '{}'，请先调用 orch_list_api_models 查询。", id))
+                    }
+                }
                 Err(e) => text_err(e),
             }
         }

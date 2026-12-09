@@ -1,3 +1,4 @@
+use crate::api_vault;
 use crate::github_api;
 use crate::harnesses::{discover_sub_harnesses, SubHarnessInfo};
 use crate::hosts::{self, HostInfo};
@@ -261,7 +262,7 @@ pub fn get_dirty_memory_files(orch_dir: &Path) -> Vec<String> {
         if orch_dir.join(".orchroam-api-sync.json").is_file() {
             let started = read_session_meta().map(|m| m.started_at_ms).unwrap_or(0);
             let mut changed = Vec::new();
-            for rel in ["memory/events.jsonl", "memory/habits.md", "memory/decisions.jsonl"] {
+            for rel in ["memory/events.jsonl", "memory/habits.md", "memory/decisions.jsonl", "memory/api_vault.enc"] {
                 let p = orch_dir.join(rel);
                 if let Ok(meta) = p.metadata() {
                     let mod_ms = meta
@@ -843,6 +844,9 @@ pub fn leave_guest(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "需要输入你的专属 Token 才能把新记忆推回云端（或取消勾选推送直接登出）。".to_string())?;
 
+        // Preserve local encrypted API vault across git reset
+        let local_vault_raw = fs::read_to_string(orch_dir.join("memory/api_vault.enc")).ok();
+
         if orch_dir.join(".orchroam-api-sync.json").is_file() && !orch_dir.join(".git").is_dir() {
             // Zero-Git API semantic merge & push
             let _ = github_api::push_memory_via_api(&orch_dir, tok)?;
@@ -871,6 +875,9 @@ pub fn leave_guest(
 
             let _ = memory_store::semantic_merge_events(&orch_dir, &local_events)?;
             let _ = memory_store::semantic_merge_decisions(&orch_dir, &local_decisions)?;
+            if let Some(ref vr) = local_vault_raw {
+                let _ = fs::write(orch_dir.join("memory/api_vault.enc"), vr);
+            }
 
             let _ = Command::new("git")
                 .args(["-C", &orch_dir.to_string_lossy(), "add", "memory/", "evolution/"])
@@ -921,6 +928,9 @@ pub fn leave_guest(
             hosts::unmount_host(h);
         }
     }
+
+    // Always wipe ephemeral API vault passphrase on logout!
+    api_vault::wipe_ephemeral_passphrase();
 
     let backup_path = std::env::temp_dir().join("orch-roam-mcp-backup.json");
     if backup_path.is_file() {

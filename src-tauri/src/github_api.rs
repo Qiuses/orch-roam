@@ -209,6 +209,7 @@ pub fn push_memory_via_api(orch_dir: &Path, token: &str) -> Result<usize, String
         "memory/events.jsonl",
         "memory/habits.md",
         "memory/decisions.jsonl",
+        "memory/api_vault.enc",
         "evolution/changelog.md",
     ] {
         let local_p = orch_dir.join(rel);

@@ -1,0 +1,33 @@
+# Changelog
+
+## v2.4.0 (2026-12-09)
+- **阶段 4：API 子模型二次加密保险箱**：新增 `api_vault.rs`（PBKDF2-HMAC-SHA256 10 万次迭代 + AES-256-GCM 认证加密），GitHub 私有库仅保存密文 `memory/api_vault.enc`（不触发 Secret Scanning、无法直接读取明文 Key）。
+- **API 模型管理界面**：已登录面板新增「API 子模型」卡片，支持一键解锁、OpenRouter / DeepSeek / OpenAI / Gemini / 本地 Ollama 预设、连通测试、启停开关与删除；登出时自动零覆写擦除临时口令并将密文同步回云端。
+- **MCP 原生 API 调度**：`my-orchestrator` 新增 `orch_list_api_models`（绝不向主模型暴露明文 Key）与 `orch_call_api_model`（标准 OpenAI-Compatible 直调）。
+- **发版说明自动化**：GitHub Actions 每次发版自动提取本文件对应版本的更新内容并展示在 Release 顶部。
+
+## v2.3.0 (2026-12-09)
+- **阶段 3：纯裸机免装 Git 兜底**：内置轻量 GitHub REST API 客户端（`github_api.rs`），在未安装 Python、Node 甚至 Git 的办公电脑上依然可完成检测、拉取与无冲突推送。
+- **防忘登出关窗拦截**：已登录状态下点击关闭窗口时自动弹窗提醒，避免在他人电脑遗留配置。
+- **跨平台体验与文档**：补充 `.gitattributes` 解决 Windows CRLF 误报，完善 GitHub 首页与 Release 小白上手指南及未签名软件绕过说明。
+
+## v2.2.1 (2026-12-09)
+- **根治 Antigravity MCP 递归炸弹与第 3 步卡死**：登录态探测全面改为 `< 10ms` 零子进程文件检测，加入 `ORCH_ROAM_NO_RECURSION=1` 硬防递归锁、轻量 `check_mcp_approval` 与后台异步 `spawn_blocking` 命令。
+
+## v2.2.0 (2026-12-09)
+- **阶段 2：4 大桌面主控支持**：新增 `hosts.rs`，支持自由勾选挂载 **WorkBuddy / Antigravity / ChatGPT（工作模式 Codex）/ Claude Desktop**，自动适配 JSON/TOML 隔离块、Skill/MCP Prompt 触发与按宿主登出清理。
+
+## v2.1.2 (2026-12-09)
+- **修复 macOS `.app` 双击环境 `PATH` 缺失**：为所有子进程注入完整 `PATH`，解决 Node/Python 类 CLI（如 `codex`）在 Finder 启动时误报未登录的问题。
+
+## v2.1.1 (2026-12-09)
+- **子 Harness 控制中心**：补齐未安装官方下载跳转、已安装未登录一键终端登录、已登录实时启停开关与切换账号按钮。
+
+## v2.1.0 (2026-12-09)
+- **阶段 1：多子 Harness + 实时并发记忆底座**：新增 `harnesses.rs`（自动探测 `agy`/`codex`/`claude`/`opencode`/`gemini` 及防递归自屏蔽）与 `memory_store.rs`（`fs2` 跨进程锁 + `events.jsonl` 事件流 + 版本号搭车实时同步 + 语义无冲突推送 + 记忆一键撤销）。
+
+## v2.0.0 (2026-12-09)
+- **三段式产品交互升级**：首次打开引导（含风险确认后解锁 AI 建密钥提示词）→ 未登录与全屏分步登录向导（含仓库实时检测、明/密文切换、自动监听 MCP 信任）→ 已登录面板与三档本地对话清理登出弹窗。
+
+## v1.0.0 (2026-12-09)
+- **首个跨平台桌面客户端发布**：Tauri v2 单二进制双形态（GUI + 内置 `--mcp-stdio`），彻底摆脱 Python/Node 依赖，支持 macOS & Windows 自动构建。

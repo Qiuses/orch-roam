@@ -12,7 +12,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="ver">v2.3</span></div>
+          <div class="brand-name">OrchRoam <span class="ver">v2.4</span></div>
           <div class="brand-sub">随身个人 Agent · 零残留跨机漫游</div>
         </div>
       </div>
@@ -281,6 +281,21 @@
 
       <div class="card">
         <div class="card-head">
+          <h2>API 子模型（AES-256-GCM 加密保险箱）</h2>
+          <button id="btnOpenAddApi" class="btn-mini btn-mini-accent">+ 添加 API 模型</button>
+        </div>
+        <div id="apiVaultLocked" class="hidden">
+          <p class="muted">检测到云端加密模型库 <code>memory/api_vault.enc</code>，输入保险箱口令即可仅在内存中解锁：</p>
+          <div class="input-group">
+            <input id="vaultUnlockPass" type="password" placeholder="输入保险箱解密口令..." autocomplete="off" />
+            <button id="btnUnlockVault" class="btn btn-primary btn-inline">解锁保险箱</button>
+          </div>
+        </div>
+        <div id="apiModelsList" class="habits-list">加载中...</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <h2>当前记忆清单（支持一键撤销误记）</h2>
           <button id="btnRefreshHabits" class="btn-ghost">刷新记忆</button>
         </div>
@@ -337,6 +352,70 @@
         <div class="row-between" style="margin-top:16px;">
           <button id="btnCancelLogout" class="btn btn-secondary">取消</button>
           <button id="btnConfirmLogout" class="btn btn-danger">确认登出</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== ADD API MODEL MODAL ==================== -->
+    <div id="addApiModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="card-head">
+          <span class="badge badge-blue">AES-256-GCM 加密保存</span>
+          <h2>添加 API 子模型</h2>
+          <button id="btnCloseAddApi" class="btn-ghost">✕</button>
+        </div>
+
+        <div class="field">
+          <label>快捷厂商预设（一键填充地址）</label>
+          <div class="preset-row">
+            <button type="button" class="btn-mini" data-preset="openrouter">OpenRouter</button>
+            <button type="button" class="btn-mini" data-preset="deepseek">DeepSeek</button>
+            <button type="button" class="btn-mini" data-preset="openai">OpenAI</button>
+            <button type="button" class="btn-mini" data-preset="gemini">Gemini</button>
+            <button type="button" class="btn-mini" data-preset="ollama">本地 Ollama</button>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="field">
+            <label for="apiId">模型短 ID（给 AI 调用用）</label>
+            <input id="apiId" type="text" placeholder="如 deepseek-r1" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="apiDisplayName">显示名称</label>
+            <input id="apiDisplayName" type="text" placeholder="如 DeepSeek R1" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="apiBaseUrl">Base URL（OpenAI 兼容接口地址）</label>
+          <input id="apiBaseUrl" type="text" placeholder="https://api.deepseek.com/v1" autocomplete="off" />
+        </div>
+
+        <div class="two-col">
+          <div class="field">
+            <label for="apiModelId">Model ID（服务端模型名）</label>
+            <input id="apiModelId" type="text" placeholder="如 deepseek-reasoner" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="apiKey">API Key（加密存储，Ollama 可留空）</label>
+            <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="apiStrengths">擅长场景描述（帮助主控自动分诊）</label>
+          <input id="apiStrengths" type="text" placeholder="如 低成本深度推理、中文写作与代码审查" autocomplete="off" />
+        </div>
+
+        <div id="apiNewPassWrap" class="field hidden">
+          <label for="apiNewPass">首次创建保险箱：请设置加密口令（至少 4 位，GitHub 仅存密文）</label>
+          <input id="apiNewPass" type="password" placeholder="请牢记此口令，换电脑解锁时需输入" autocomplete="off" />
+        </div>
+
+        <div class="row-between" style="margin-top:12px;">
+          <button id="btnCancelAddApi" class="btn btn-secondary">取消</button>
+          <button id="btnSaveApiModel" class="btn btn-primary">加密保存模型</button>
         </div>
       </div>
     </div>
