@@ -1,3 +1,4 @@
+use crate::github_api;
 use crate::harnesses::{discover_sub_harnesses, SubHarnessInfo};
 use crate::hosts::{self, HostInfo};
 use crate::memory_store;
@@ -256,6 +257,26 @@ pub fn is_mcp_approved_since(since_ms: i64) -> bool {
 
 pub fn get_dirty_memory_files(orch_dir: &Path) -> Vec<String> {
     if !orch_dir.join(".git").is_dir() {
+        // Zero-Git API mode: check if memory files were modified after session start
+        if orch_dir.join(".orchroam-api-sync.json").is_file() {
+            let started = read_session_meta().map(|m| m.started_at_ms).unwrap_or(0);
+            let mut changed = Vec::new();
+            for rel in ["memory/events.jsonl", "memory/habits.md", "memory/decisions.jsonl"] {
+                let p = orch_dir.join(rel);
+                if let Ok(meta) = p.metadata() {
+                    let mod_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    if mod_ms > started + 2000 {
+                        changed.push(format!("M {}", rel));
+                    }
+                }
+            }
+            return changed;
+        }
         return vec![];
     }
     let out = Command::new("git")
@@ -422,6 +443,19 @@ pub fn check_repo(repo_url: &str, token: Option<&str>) -> Result<ActionResult, S
         return Err("仓库地址格式不正确，应以 https://github.com/... 开头".to_string());
     }
     let tok = token.unwrap_or("").trim();
+
+    // Zero-Git fallback: use GitHub REST API directly if git is not installed
+    if find_cli("git").is_none() {
+        return match github_api::check_repo_via_api(url, if tok.is_empty() { None } else { Some(tok) }) {
+            Ok((name, branch)) => Ok(ActionResult {
+                ok: true,
+                message: format!("✅ 仓库 {} 检测通过（免 Git API 直连模式，默认分支 {}）！", name, branch),
+                detail: name,
+            }),
+            Err(e) => Err(e),
+        };
+    }
+
     let out = if !tok.is_empty() {
         run_git_with_token(&["ls-remote", "--heads", url], tok, None)?
     } else {
@@ -484,23 +518,31 @@ pub fn mount_guest(
         let _ = fs::set_permissions(&guest_dir, fs::Permissions::from_mode(0o700));
     }
 
-    let out = run_git_with_token(
-        &[
-            "-c",
-            "core.autocrlf=false",
-            "clone",
-            "--depth",
-            "1",
-            repo_url,
-            &guest_dir.to_string_lossy(),
-        ],
-        token,
-        None,
-    )?;
-    if !out.status.success() {
-        let _ = fs::remove_dir_all(&guest_dir);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("拉取仓库失败（请核对仓库地址拼写与 Token 权限）：\n{}", stderr));
+    if find_cli("git").is_some() {
+        let out = run_git_with_token(
+            &[
+                "-c",
+                "core.autocrlf=false",
+                "clone",
+                "--depth",
+                "1",
+                repo_url,
+                &guest_dir.to_string_lossy(),
+            ],
+            token,
+            None,
+        )?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&guest_dir);
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("拉取仓库失败（请核对仓库地址拼写与 Token 权限）：\n{}", stderr));
+        }
+    } else {
+        // Zero-Git fallback via GitHub REST API
+        if let Err(e) = github_api::download_repo_via_api(repo_url, token, &guest_dir) {
+            let _ = fs::remove_dir_all(&guest_dir);
+            return Err(e);
+        }
     }
 
     let exe_path = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {}", e))?;
@@ -801,54 +843,57 @@ pub fn leave_guest(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "需要输入你的专属 Token 才能把新记忆推回云端（或取消勾选推送直接登出）。".to_string())?;
 
-        // Conflict-free semantic merge before pushing:
-        // 1) Snapshot local memory events & decisions in RAM
-        let local_events = memory_store::read_events_raw(&orch_dir.join("memory/events.jsonl"))
-            .unwrap_or_default();
-        let local_decisions: Vec<String> = fs::read_to_string(orch_dir.join("memory/decisions.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect();
+        if orch_dir.join(".orchroam-api-sync.json").is_file() && !orch_dir.join(".git").is_dir() {
+            // Zero-Git API semantic merge & push
+            let _ = github_api::push_memory_via_api(&orch_dir, tok)?;
+            pushed = true;
+        } else {
+            // Git conflict-free semantic merge & push
+            let local_events = memory_store::read_events_raw(&orch_dir.join("memory/events.jsonl"))
+                .unwrap_or_default();
+            let local_decisions: Vec<String> = fs::read_to_string(orch_dir.join("memory/decisions.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
 
-        // 2) Fetch & reset to latest origin/HEAD (eliminates any Git EOF merge conflict!)
-        let fetch_out = run_git_with_token(&["fetch", "origin"], tok, Some(&orch_dir))?;
-        if !fetch_out.status.success() {
-            return Err(format!(
-                "拉取云端更新失败，已中止清理以防丢失新记忆：\n{}",
-                String::from_utf8_lossy(&fetch_out.stderr)
-            ));
+            let fetch_out = run_git_with_token(&["fetch", "origin"], tok, Some(&orch_dir))?;
+            if !fetch_out.status.success() {
+                return Err(format!(
+                    "拉取云端更新失败，已中止清理以防丢失新记忆：\n{}",
+                    String::from_utf8_lossy(&fetch_out.stderr)
+                ));
+            }
+            let _ = Command::new("git")
+                .args(["-C", &orch_dir.to_string_lossy(), "reset", "--hard", "origin/HEAD"])
+                .output();
+
+            let _ = memory_store::semantic_merge_events(&orch_dir, &local_events)?;
+            let _ = memory_store::semantic_merge_decisions(&orch_dir, &local_decisions)?;
+
+            let _ = Command::new("git")
+                .args(["-C", &orch_dir.to_string_lossy(), "add", "memory/", "evolution/"])
+                .output();
+            let _ = Command::new("git")
+                .args([
+                    "-C",
+                    &orch_dir.to_string_lossy(),
+                    "commit",
+                    "-m",
+                    "chore(memory): conflict-free sync via OrchRoam",
+                ])
+                .output();
+
+            let push_out = run_git_with_token(&["push", "origin", "HEAD"], tok, Some(&orch_dir))?;
+            if !push_out.status.success() {
+                return Err(format!(
+                    "推送云端失败，已中止清理以防丢失新记忆：\n{}",
+                    String::from_utf8_lossy(&push_out.stderr)
+                ));
+            }
+            pushed = true;
         }
-        let _ = Command::new("git")
-            .args(["-C", &orch_dir.to_string_lossy(), "reset", "--hard", "origin/HEAD"])
-            .output();
-
-        // 3) Semantically merge local events & decisions back in (conflict-free union!)
-        let _ = memory_store::semantic_merge_events(&orch_dir, &local_events)?;
-        let _ = memory_store::semantic_merge_decisions(&orch_dir, &local_decisions)?;
-
-        let _ = Command::new("git")
-            .args(["-C", &orch_dir.to_string_lossy(), "add", "memory/", "evolution/"])
-            .output();
-        let _ = Command::new("git")
-            .args([
-                "-C",
-                &orch_dir.to_string_lossy(),
-                "commit",
-                "-m",
-                "chore(memory): conflict-free sync via OrchRoam",
-            ])
-            .output();
-
-        let push_out = run_git_with_token(&["push", "origin", "HEAD"], tok, Some(&orch_dir))?;
-        if !push_out.status.success() {
-            return Err(format!(
-                "推送云端失败，已中止清理以防丢失新记忆：\n{}",
-                String::from_utf8_lossy(&push_out.stderr)
-            ));
-        }
-        pushed = true;
     }
 
     let mounted_hosts: Vec<String> = hosts::discover_hosts()

@@ -52,16 +52,35 @@ jobs:
           tagName: v__VERSION__
           releaseName: "OrchRoam v__VERSION__"
           releaseBody: |
-            ## OrchRoam 跨平台桌面客户端（macOS + Windows）
+            ## OrchRoam v__VERSION__ — 随身个人 Agent 跨平台客户端（macOS + Windows）
 
-            - **零 Python / 零 Node 依赖**：单一原生程序同时内置图形引导界面与 `--mcp-stdio` MCP 服务。
-            - **自动识别进场 / 退场**：未挂载自动走 1→4 步进场，已挂载直达第 5 步安全退场与云端记忆同步。
-            - **内置小白教程**：打开软件点「小白教程」即可一步步完成模板复制与 Token 创建。
+            ### 这套系统是什么？
+            **OrchRoam** 让你把个人 Agent 的**画像、长期记忆、编排规则与多模型调度能力**存进你自己的 GitHub 私有仓库，在任意 Mac 或 Windows 电脑上几十秒无痕挂载到 **WorkBuddy / Antigravity / ChatGPT（工作模式 Codex）/ Claude Desktop**，用完一键登出零残留。
+            - **彻底零依赖**：单文件原生程序内置图形界面与 `--mcp-stdio` 引擎，目标电脑**没装 Python、没装 Node、甚至没装 Git** 也能直接运行！
+            - **4 大桌面主控实时共享记忆**：跨进程文件锁 + 版本号增量搭车同步，无 Git 合并冲突。
+            - **多子 Harness 控制中心**：自动识别 `agy`/`codex`/`claude`/`opencode`/`gemini`，内置下载引导、终端登录/切号、实时开关启停与防递归保护。
+            - **安全与零残留**：Token 仅存内存不落盘、关闭窗口防忘登出提醒、登出支持三档水印对话清理。
+
+            ---
 
             ### 下载对应安装包
-            - **macOS (Apple Silicon M1/M2/M3/M4)**：`OrchRoam_*_aarch64.dmg`
+            - **macOS (Apple Silicon M1–M4)**：`OrchRoam_*_aarch64.dmg`
             - **macOS (Intel)**：`OrchRoam_*_x64.dmg`
             - **Windows (64-bit)**：`OrchRoam_*_x64-setup.exe` 或 `.msi`
+
+            > **首次打开未签名软件提示说明**：
+            > - **macOS**：拖入「应用程序」后若提示“已损坏 / 无法验证开发者”，在终端执行一行 `xattr -cr /Applications/OrchRoam.app` 即可打开。
+            > - **Windows**：SmartScreen 弹蓝框时点 **「更多信息」→「仍要运行」**。
+
+            ---
+
+            ### 3 分钟快速上手
+            1. 首次使用请先从公开模板 [**Qiuses/orchestrator-template**](https://github.com/Qiuses/orchestrator-template) 点 **Use this template** 创建你的私有 `Orchestrator` 仓库，并在软件内置引导页生成仅限该仓库可读写的 Fine-Grained Token。
+            2. 打开 OrchRoam → 填入私有仓库地址与密钥 → 勾选要挂载的桌面主控 → 点 **「一键登录」** 跟着自动引导完成。
+            3. 在 WorkBuddy / Antigravity 输入 **`/my-orch`**（Codex 输入 **`$my-orch`**，Claude Desktop 点 `+` 选 `my-orch`）即可确认已接入你的专属系统。
+            4. 用完点 **「登出」**，勾选同步新记忆与对话清理选项即可无痕离开。
+
+            完整说明见仓库首页：[Qiuses/orch-roam](https://github.com/Qiuses/orch-roam#readme)
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

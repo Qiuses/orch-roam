@@ -12,7 +12,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="ver">v2.2</span></div>
+          <div class="brand-name">OrchRoam <span class="ver">v2.3</span></div>
           <div class="brand-sub">随身个人 Agent · 零残留跨机漫游</div>
         </div>
       </div>
@@ -337,6 +337,24 @@
         <div class="row-between" style="margin-top:16px;">
           <button id="btnCancelLogout" class="btn btn-secondary">取消</button>
           <button id="btnConfirmLogout" class="btn btn-danger">确认登出</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== CLOSE-GUARD MODAL ==================== -->
+    <div id="closeGuardModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="card-head">
+          <span class="badge badge-red">防忘登出提醒</span>
+          <h2>当前仍处于已登录状态</h2>
+        </div>
+        <p class="muted">如果在他人电脑上直接关闭软件，<code>my-orchestrator</code> 连接器仍会留在对方软件里。建议先安全登出并清理；如果是在自己主力电脑上，可直接关闭窗口保持后台运行。</p>
+        <div class="row-between" style="margin-top:16px;">
+          <button id="btnCloseGuardCancel" class="btn btn-secondary">取消</button>
+          <div style="display:flex;gap:8px;">
+            <button id="btnCloseGuardForce" class="btn btn-secondary">仅关窗口（保持登录）</button>
+            <button id="btnCloseGuardLogout" class="btn btn-danger">去安全登出</button>
+          </div>
         </div>
       </div>
     </div>

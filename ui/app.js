@@ -576,4 +576,17 @@ $("btnConfirmLogout").addEventListener("click", async () => {
   }
 });
 
+// Close-window guard when still mounted
+if (window.__TAURI__?.event?.listen) {
+  window.__TAURI__.event.listen("close-requested-while-mounted", () => {
+    $("closeGuardModal").classList.remove("hidden");
+  });
+}
+$("btnCloseGuardCancel").addEventListener("click", () => $("closeGuardModal").classList.add("hidden"));
+$("btnCloseGuardForce").addEventListener("click", () => invoke("force_close_window"));
+$("btnCloseGuardLogout").addEventListener("click", () => {
+  $("closeGuardModal").classList.add("hidden");
+  $("btnOpenLogout").click();
+});
+
 refreshStatus();

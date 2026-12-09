@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod github_api;
 mod harnesses;
 mod hosts;
 mod mcp_server;
@@ -9,11 +10,13 @@ mod roam_ops;
 use memory_store::ActiveHabit;
 use roam_ops::{ActionResult, AppStatus};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tauri::State;
+use tauri::{Emitter, Manager, State, WindowEvent};
 
 struct AppState {
     token: Mutex<Option<String>>,
+    allow_close: AtomicBool,
 }
 
 #[tauri::command]
@@ -159,6 +162,14 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn force_close_window(app: tauri::AppHandle, state: State<'_, AppState>) {
+    state.allow_close.store(true, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
 async fn leave_guest(
     push_to_cloud: bool,
     keep_mcp_and_skill: bool,
@@ -213,6 +224,19 @@ fn main() {
     tauri::Builder::default()
         .manage(AppState {
             token: Mutex::new(None),
+            allow_close: AtomicBool::new(false),
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if !state.allow_close.load(Ordering::SeqCst) {
+                    let any_mounted = hosts::discover_hosts().iter().any(|h| h.mounted);
+                    if any_mounted {
+                        api.prevent_close();
+                        let _ = window.emit("close-requested-while-mounted", ());
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
@@ -231,6 +255,7 @@ fn main() {
             copy_guest_prompt,
             open_guest_folder,
             open_url,
+            force_close_window,
             leave_guest
         ])
         .run(tauri::generate_context!())
