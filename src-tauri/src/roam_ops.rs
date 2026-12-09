@@ -17,6 +17,33 @@ pub const SERVER_KEY: &str = "my-orchestrator";
 pub const SKILL_NAME: &str = "my-orch";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapsuleRecord {
+    pub slug: String,
+    pub skill: String,
+    pub repo_name: String,
+    pub repo_url: String,
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapsulesRegistry {
+    pub default_slug: String,
+    pub capsules: Vec<CapsuleRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapsuleView {
+    pub slug: String,
+    pub skill_command: String,
+    pub repo_name: String,
+    pub repo_url: String,
+    pub dir: String,
+    pub size_human: String,
+    pub dirty_count: usize,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub repo_url: String,
     pub repo_name: String,
@@ -26,6 +53,8 @@ pub struct SessionMeta {
     pub login_completed: bool,
     #[serde(default)]
     pub mounted_hosts: Vec<String>,
+    #[serde(default)]
+    pub github_user: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,8 +62,10 @@ pub struct AppStatus {
     pub onboarded: bool,
     pub mounted: bool,
     pub login_completed: bool,
+    pub github_user: String,
     pub hosts: Vec<HostInfo>,
     pub mounted_hosts: Vec<String>,
+    pub capsules: Vec<CapsuleView>,
     pub needs_workbuddy_approval: bool,
     pub repo_name: String,
     pub repo_url: String,
@@ -87,6 +118,35 @@ pub fn skill_dir_path() -> PathBuf {
 
 pub fn default_guest_dir() -> PathBuf {
     std::env::temp_dir().join("my-orch-guest")
+}
+
+pub fn capsules_file_path() -> PathBuf {
+    default_guest_dir().join("capsules.json")
+}
+
+pub fn read_capsules_registry(path: &Path) -> Option<CapsulesRegistry> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn write_capsules_registry(reg: &CapsulesRegistry) -> Result<(), String> {
+    let p = capsules_file_path();
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = serde_json::to_string_pretty(reg).map_err(|e| e.to_string())? + "\n";
+    fs::write(&p, body).map_err(|e| e.to_string())
+}
+
+pub fn active_default_capsule_dir() -> PathBuf {
+    if let Some(reg) = read_capsules_registry(&capsules_file_path()) {
+        if let Some(c) = reg.capsules.iter().find(|x| x.slug == reg.default_slug).or_else(|| reg.capsules.first()) {
+            return PathBuf::from(&c.dir);
+        }
+    }
+    hosts::get_mounted_orch_dir_any()
+        .or_else(|| get_mounted_orch_dir(&mcp_json_path()))
+        .unwrap_or_else(default_guest_dir)
 }
 
 pub fn session_meta_path() -> PathBuf {
@@ -322,20 +382,50 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
         .map(|h| h.id.clone())
         .collect();
     let mounted = !mounted_hosts.is_empty();
-    let guest_dir = hosts::get_mounted_orch_dir_any()
-        .or_else(|| get_mounted_orch_dir(&mcp_path))
-        .unwrap_or_else(default_guest_dir);
+    let guest_dir = active_default_capsule_dir();
     let meta = read_session_meta();
+    let reg = read_capsules_registry(&capsules_file_path());
 
-    let repo_url = meta
+    let mut capsule_views = Vec::new();
+    let mut all_dirty = Vec::new();
+    let mut total_size = 0u64;
+
+    if let Some(ref r) = reg {
+        for c in &r.capsules {
+            let p = PathBuf::from(&c.dir);
+            let sz = if p.exists() { dir_size_bytes(&p) } else { 0 };
+            total_size = total_size.saturating_add(sz);
+            let d = if mounted && p.exists() { get_dirty_memory_files(&p) } else { vec![] };
+            for f in &d {
+                all_dirty.push(format!("[{}] {}", c.repo_name, f));
+            }
+            capsule_views.push(CapsuleView {
+                slug: c.slug.clone(),
+                skill_command: format!("/{}", c.skill),
+                repo_name: c.repo_name.clone(),
+                repo_url: c.repo_url.clone(),
+                dir: c.dir.clone(),
+                size_human: format_bytes(sz),
+                dirty_count: d.len(),
+                is_default: c.slug == r.default_slug,
+            });
+        }
+    } else if mounted && guest_dir.exists() {
+        total_size = dir_size_bytes(&guest_dir);
+        all_dirty = get_dirty_memory_files(&guest_dir);
+    }
+
+    let default_cap = reg
         .as_ref()
-        .map(|m| m.repo_url.clone())
-        .filter(|s| !s.is_empty())
+        .and_then(|r| r.capsules.iter().find(|c| c.slug == r.default_slug).or_else(|| r.capsules.first()));
+
+    let repo_url = default_cap
+        .map(|c| c.repo_url.clone())
+        .or_else(|| meta.as_ref().map(|m| m.repo_url.clone()).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| detect_repo_url_from_git(&guest_dir));
-    let repo_name = meta
-        .as_ref()
-        .map(|m| m.repo_name.clone())
-        .filter(|s| !s.is_empty())
+    let repo_name = default_cap
+        .map(|c| c.repo_name.clone())
+        .or_else(|| meta.as_ref().map(|m| m.repo_name.clone()).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| {
             if repo_url.is_empty() {
                 "Local Orchestrator".to_string()
@@ -345,20 +435,13 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
         });
     let started_at_ms = meta.as_ref().map(|m| m.started_at_ms).unwrap_or(0);
     let started_at_iso = meta.as_ref().map(|m| m.started_at_iso.clone()).unwrap_or_default();
+    let github_user = meta.as_ref().map(|m| m.github_user.clone()).unwrap_or_default();
     let login_completed = mounted && meta.as_ref().map(|m| m.login_completed).unwrap_or(true);
     let needs_workbuddy_approval = mounted_hosts.iter().any(|h| h == "workbuddy");
     let mcp_approved = mounted && (!needs_workbuddy_approval || is_mcp_approved_since(started_at_ms));
 
-    let size_bytes = if mounted && guest_dir.exists() {
-        dir_size_bytes(&guest_dir)
-    } else {
-        0
-    };
-    let dirty_files = if mounted {
-        get_dirty_memory_files(&guest_dir)
-    } else {
-        vec![]
-    };
+    let size_bytes = total_size;
+    let dirty_files = all_dirty;
     let wb = detect_workbuddy_app();
     let primary_host = mounted_hosts
         .first()
@@ -369,8 +452,10 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
         onboarded: is_onboarded() || mounted,
         mounted,
         login_completed,
+        github_user,
         hosts: all_hosts,
         mounted_hosts,
+        capsules: capsule_views,
         needs_workbuddy_approval,
         repo_name,
         repo_url,
@@ -488,18 +573,18 @@ pub fn check_repo(repo_url: &str, token: Option<&str>) -> Result<ActionResult, S
     }
 }
 
-pub fn mount_guest(
-    repo_url: &str,
+pub fn mount_capsules(
+    repo_urls: &[String],
     token: &str,
     selected_hosts: &[String],
+    github_user: &str,
 ) -> Result<ActionResult, String> {
-    let repo_url = repo_url.trim();
     let token = token.trim();
-    if repo_url.is_empty() {
-        return Err("请填写你的私有 Git 仓库地址".to_string());
+    if repo_urls.is_empty() {
+        return Err("请至少选择或填写一个私有 Orchestrator 仓库".to_string());
     }
     if token.is_empty() {
-        return Err("请填写你的 GitHub Fine-Grained Token".to_string());
+        return Err("缺少 GitHub 授权 Token".to_string());
     }
     let targets: Vec<String> = if selected_hosts.is_empty() {
         vec!["workbuddy".to_string()]
@@ -507,76 +592,185 @@ pub fn mount_guest(
         selected_hosts.to_vec()
     };
 
-    let guest_dir = default_guest_dir();
-    if guest_dir.exists() {
-        fs::remove_dir_all(&guest_dir).map_err(|e| format!("清理旧临时目录失败: {}", e))?;
+    let root_guest = default_guest_dir();
+    if root_guest.exists() {
+        fs::remove_dir_all(&root_guest).map_err(|e| format!("清理旧临时目录失败: {}", e))?;
     }
-    fs::create_dir_all(&guest_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
+    fs::create_dir_all(&root_guest).map_err(|e| format!("创建临时目录失败: {}", e))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&guest_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&root_guest, fs::Permissions::from_mode(0o700));
     }
 
-    if find_cli("git").is_some() {
-        let out = run_git_with_token(
-            &[
-                "-c",
-                "core.autocrlf=false",
-                "clone",
-                "--depth",
-                "1",
-                repo_url,
-                &guest_dir.to_string_lossy(),
-            ],
-            token,
-            None,
-        )?;
-        if !out.status.success() {
-            let _ = fs::remove_dir_all(&guest_dir);
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("拉取仓库失败（请核对仓库地址拼写与 Token 权限）：\n{}", stderr));
+    let has_git = find_cli("git").is_some();
+    let mut records: Vec<CapsuleRecord> = Vec::new();
+    let mut used_slugs = std::collections::HashSet::new();
+
+    for (idx, raw_url) in repo_urls.iter().enumerate() {
+        let url = raw_url.trim();
+        if url.is_empty() {
+            continue;
         }
-    } else {
-        // Zero-Git fallback via GitHub REST API
-        if let Err(e) = github_api::download_repo_via_api(repo_url, token, &guest_dir) {
-            let _ = fs::remove_dir_all(&guest_dir);
-            return Err(e);
+        let repo_name = parse_repo_name(url);
+        let short_name = repo_name.split('/').last().unwrap_or("main");
+        let mut slug = github_api::derive_capsule_slug(short_name);
+        if used_slugs.contains(&slug) {
+            slug = format!("{}-{}", slug, idx + 1);
         }
+        used_slugs.insert(slug.clone());
+
+        let cap_dir = root_guest.join(&slug);
+        fs::create_dir_all(&cap_dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&cap_dir, fs::Permissions::from_mode(0o700));
+        }
+
+        if has_git {
+            let out = run_git_with_token(
+                &[
+                    "-c",
+                    "core.autocrlf=false",
+                    "clone",
+                    "--depth",
+                    "1",
+                    url,
+                    &cap_dir.to_string_lossy(),
+                ],
+                token,
+                None,
+            )?;
+            if !out.status.success() {
+                let _ = fs::remove_dir_all(&root_guest);
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("拉取仓库 {} 失败：\n{}", repo_name, stderr));
+            }
+        } else if let Err(e) = github_api::download_repo_via_api(url, token, &cap_dir) {
+            let _ = fs::remove_dir_all(&root_guest);
+            return Err(format!("通过 API 拉取 {} 失败：{}", repo_name, e));
+        }
+
+        let skill = if idx == 0 {
+            SKILL_NAME.to_string()
+        } else {
+            format!("orch-{}", slug)
+        };
+        records.push(CapsuleRecord {
+            slug,
+            skill,
+            repo_name,
+            repo_url: url.to_string(),
+            dir: cap_dir.to_string_lossy().to_string(),
+        });
     }
+
+    if records.is_empty() {
+        return Err("没有有效的仓库地址".to_string());
+    }
+
+    let default_slug = records[0].slug.clone();
+    let default_dir = PathBuf::from(&records[0].dir);
+    let reg = CapsulesRegistry {
+        default_slug: default_slug.clone(),
+        capsules: records.clone(),
+    };
+    write_capsules_registry(&reg)?;
 
     let exe_path = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {}", e))?;
-    let repo_name = parse_repo_name(repo_url);
+    let cap_tuples: Vec<(String, String, String, PathBuf)> = records
+        .iter()
+        .map(|c| (c.slug.clone(), c.skill.clone(), c.repo_name.clone(), PathBuf::from(&c.dir)))
+        .collect();
 
     for h in &targets {
-        hosts::mount_host(h, &exe_path, &guest_dir, &repo_name)?;
+        hosts::mount_host_with_capsules(h, &exe_path, &default_dir, &capsules_file_path(), &cap_tuples)?;
     }
 
     let now_local: DateTime<Local> = Local::now();
     let meta = SessionMeta {
-        repo_url: repo_url.to_string(),
-        repo_name: repo_name.clone(),
-        guest_dir: guest_dir.to_string_lossy().to_string(),
+        repo_url: records[0].repo_url.clone(),
+        repo_name: records[0].repo_name.clone(),
+        guest_dir: default_dir.to_string_lossy().to_string(),
         started_at_ms: Utc::now().timestamp_millis(),
         started_at_iso: now_local.format("%Y-%m-%d %H:%M:%S").to_string(),
         login_completed: false,
         mounted_hosts: targets.clone(),
+        github_user: github_user.to_string(),
     };
     write_session_meta(&meta)?;
     let _ = mark_onboarded(true);
-    let _ = copy_guest_prompt(&guest_dir);
+    let _ = copy_guest_prompt(&default_dir);
 
     Ok(ActionResult {
         ok: true,
         message: format!(
-            "已拉取 {} 并挂载到 {} 个主控（{}）！",
-            repo_name,
+            "已连接 {} 个灵魂仓库并挂载到 {} 个主控（{}）！",
+            records.len(),
             targets.len(),
             targets.join(", ")
         ),
-        detail: guest_dir.to_string_lossy().to_string(),
+        detail: default_dir.to_string_lossy().to_string(),
     })
+}
+
+pub fn switch_default_capsule(slug: &str) -> Result<ActionResult, String> {
+    let mut reg = read_capsules_registry(&capsules_file_path())
+        .ok_or_else(|| "当前未找到多胶囊注册表".to_string())?;
+    if !reg.capsules.iter().any(|c| c.slug == slug) {
+        return Err(format!("未找到胶囊 '{}'", slug));
+    }
+    reg.default_slug = slug.to_string();
+    for c in &mut reg.capsules {
+        if c.slug == slug {
+            c.skill = SKILL_NAME.to_string();
+        } else {
+            c.skill = format!("orch-{}", c.slug);
+        }
+    }
+    write_capsules_registry(&reg)?;
+
+    // Refresh skills in mounted hosts so /my-orch points to the new default immediately
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let default_cap = reg.capsules.iter().find(|c| c.slug == slug).unwrap();
+    let default_dir = PathBuf::from(&default_cap.dir);
+    let cap_tuples: Vec<(String, String, String, PathBuf)> = reg
+        .capsules
+        .iter()
+        .map(|c| (c.slug.clone(), c.skill.clone(), c.repo_name.clone(), PathBuf::from(&c.dir)))
+        .collect();
+    for h in hosts::discover_hosts().into_iter().filter(|x| x.mounted) {
+        let _ = hosts::mount_host_with_capsules(
+            &h.id,
+            &exe_path,
+            &default_dir,
+            &capsules_file_path(),
+            &cap_tuples,
+        );
+    }
+
+    if let Some(mut meta) = read_session_meta() {
+        meta.repo_name = default_cap.repo_name.clone();
+        meta.repo_url = default_cap.repo_url.clone();
+        meta.guest_dir = default_cap.dir.clone();
+        let _ = write_session_meta(&meta);
+    }
+
+    Ok(ActionResult {
+        ok: true,
+        message: format!("已实时切换默认仓库为 {}（所有已打开主控免重启立即生效）！", default_cap.repo_name),
+        detail: default_cap.repo_name.clone(),
+    })
+}
+
+pub fn mount_guest(
+    repo_url: &str,
+    token: &str,
+    selected_hosts: &[String],
+) -> Result<ActionResult, String> {
+    mount_capsules(&[repo_url.to_string()], token, selected_hosts, "")
 }
 
 pub fn complete_login() -> Result<(), String> {
@@ -832,76 +1026,87 @@ pub fn leave_guest(
     clean_chat_mode: &str,
     token: Option<&str>,
 ) -> Result<ActionResult, String> {
-    let mcp_path = mcp_json_path();
     let meta = read_session_meta();
-    let orch_dir = get_mounted_orch_dir(&mcp_path).unwrap_or_else(default_guest_dir);
-    let dirty = get_dirty_memory_files(&orch_dir);
-    let mut pushed = false;
+    let root_guest = default_guest_dir();
+    let reg = read_capsules_registry(&capsules_file_path());
+    let all_capsule_dirs: Vec<PathBuf> = if let Some(ref r) = reg {
+        r.capsules.iter().map(|c| PathBuf::from(&c.dir)).collect()
+    } else {
+        vec![active_default_capsule_dir()]
+    };
 
-    if push_to_cloud && !dirty.is_empty() {
-        let tok = token
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "需要输入你的专属 Token 才能把新记忆推回云端（或取消勾选推送直接登出）。".to_string())?;
+    let mut pushed_count = 0usize;
+    if push_to_cloud {
+        let dirty_dirs: Vec<PathBuf> = all_capsule_dirs
+            .iter()
+            .filter(|d| !get_dirty_memory_files(d).is_empty())
+            .cloned()
+            .collect();
+        if !dirty_dirs.is_empty() {
+            let tok = token
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "需要授权 Token 才能把新记忆推回云端（或取消勾选推送直接登出）。".to_string())?;
 
-        // Preserve local encrypted API vault across git reset
-        let local_vault_raw = fs::read_to_string(orch_dir.join("memory/api_vault.enc")).ok();
+            for orch_dir in &dirty_dirs {
+                let local_vault_raw = fs::read_to_string(orch_dir.join("memory/api_vault.enc")).ok();
+                if orch_dir.join(".orchroam-api-sync.json").is_file() && !orch_dir.join(".git").is_dir() {
+                    let _ = github_api::push_memory_via_api(orch_dir, tok)?;
+                    pushed_count += 1;
+                } else {
+                    let local_events = memory_store::read_events_raw(&orch_dir.join("memory/events.jsonl"))
+                        .unwrap_or_default();
+                    let local_decisions: Vec<String> = fs::read_to_string(orch_dir.join("memory/decisions.jsonl"))
+                        .unwrap_or_default()
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect();
 
-        if orch_dir.join(".orchroam-api-sync.json").is_file() && !orch_dir.join(".git").is_dir() {
-            // Zero-Git API semantic merge & push
-            let _ = github_api::push_memory_via_api(&orch_dir, tok)?;
-            pushed = true;
-        } else {
-            // Git conflict-free semantic merge & push
-            let local_events = memory_store::read_events_raw(&orch_dir.join("memory/events.jsonl"))
-                .unwrap_or_default();
-            let local_decisions: Vec<String> = fs::read_to_string(orch_dir.join("memory/decisions.jsonl"))
-                .unwrap_or_default()
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
+                    let fetch_out = run_git_with_token(&["fetch", "origin"], tok, Some(orch_dir))?;
+                    if !fetch_out.status.success() {
+                        return Err(format!(
+                            "拉取云端更新失败，已中止清理以防丢失新记忆：\n{}",
+                            String::from_utf8_lossy(&fetch_out.stderr)
+                        ));
+                    }
+                    let _ = Command::new("git")
+                        .args(["-C", &orch_dir.to_string_lossy(), "reset", "--hard", "origin/HEAD"])
+                        .output();
 
-            let fetch_out = run_git_with_token(&["fetch", "origin"], tok, Some(&orch_dir))?;
-            if !fetch_out.status.success() {
-                return Err(format!(
-                    "拉取云端更新失败，已中止清理以防丢失新记忆：\n{}",
-                    String::from_utf8_lossy(&fetch_out.stderr)
-                ));
+                    let _ = memory_store::semantic_merge_events(orch_dir, &local_events)?;
+                    let _ = memory_store::semantic_merge_decisions(orch_dir, &local_decisions)?;
+                    if let Some(ref vr) = local_vault_raw {
+                        let _ = fs::write(orch_dir.join("memory/api_vault.enc"), vr);
+                    }
+
+                    let _ = Command::new("git")
+                        .args(["-C", &orch_dir.to_string_lossy(), "add", "memory/", "evolution/"])
+                        .output();
+                    let _ = Command::new("git")
+                        .args([
+                            "-C",
+                            &orch_dir.to_string_lossy(),
+                            "commit",
+                            "-m",
+                            "chore(memory): conflict-free sync via OrchRoam",
+                        ])
+                        .output();
+
+                    let push_out = run_git_with_token(&["push", "origin", "HEAD"], tok, Some(orch_dir))?;
+                    if !push_out.status.success() {
+                        return Err(format!(
+                            "推送云端失败，已中止清理以防丢失新记忆：\n{}",
+                            String::from_utf8_lossy(&push_out.stderr)
+                        ));
+                    }
+                    pushed_count += 1;
+                }
             }
-            let _ = Command::new("git")
-                .args(["-C", &orch_dir.to_string_lossy(), "reset", "--hard", "origin/HEAD"])
-                .output();
-
-            let _ = memory_store::semantic_merge_events(&orch_dir, &local_events)?;
-            let _ = memory_store::semantic_merge_decisions(&orch_dir, &local_decisions)?;
-            if let Some(ref vr) = local_vault_raw {
-                let _ = fs::write(orch_dir.join("memory/api_vault.enc"), vr);
-            }
-
-            let _ = Command::new("git")
-                .args(["-C", &orch_dir.to_string_lossy(), "add", "memory/", "evolution/"])
-                .output();
-            let _ = Command::new("git")
-                .args([
-                    "-C",
-                    &orch_dir.to_string_lossy(),
-                    "commit",
-                    "-m",
-                    "chore(memory): conflict-free sync via OrchRoam",
-                ])
-                .output();
-
-            let push_out = run_git_with_token(&["push", "origin", "HEAD"], tok, Some(&orch_dir))?;
-            if !push_out.status.success() {
-                return Err(format!(
-                    "推送云端失败，已中止清理以防丢失新记忆：\n{}",
-                    String::from_utf8_lossy(&push_out.stderr)
-                ));
-            }
-            pushed = true;
         }
     }
+    let pushed = pushed_count > 0;
+    let orch_dir = root_guest;
 
     let mounted_hosts: Vec<String> = hosts::discover_hosts()
         .into_iter()

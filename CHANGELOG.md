@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.0.0 (2026-12-09)
+- **GitHub 一键授权登录（OAuth Device Flow）**：彻底告别繁琐的手动生成 Fine-Grained Token！在 App 内点击「使用 GitHub 一键登录」，复制 8 位授权码并在浏览器点击 Authorize 即可自动完成安全登录（传统手动 Token 方式保留在折叠区「高级 / 手动 Token 登录」中）。
+- **自动扫描全部灵魂库 + 一键从模板新建私有库**：登录 GitHub 后自动扫描你账号下所有 Orchestrator 仓库（自动识别含 `PROFILE.md` / `memory/habits.md` 或命名匹配 `orch` / `orchestrator` 的仓库），支持多选一键挂载，并可在 App 内直接一键基于 `Qiuses/orchestrator-template` 创建新的场景私有库。
+- **单 MCP 多灵魂库路由与专属 Skill**：无论挂载多少个个人仓库（例如工作、写作、开源），桌面端始终只注册 1 个 `my-orchestrator` MCP；同时自动为默认库生成 `/my-orch`、为每个扩展库生成专属 Skill（`/orch-<slug>`，如 `/orch-writing`）及 Claude Desktop 原生 MCP Prompt，让不同场景记忆完全物理隔离、互不污染。
+- **免重启热切换默认灵魂库 + 统一无冲突推送**：在已登录面板「已挂载的灵魂库」卡片中一键「设为默认」即时生效，无需重启任何主控软件；登出时自动遍历所有已挂载仓库并分别执行语义无冲突推送。
+
 ## v2.4.0 (2026-12-09)
 - **阶段 4：API 子模型二次加密保险箱**：新增 `api_vault.rs`（PBKDF2-HMAC-SHA256 10 万次迭代 + AES-256-GCM 认证加密），GitHub 私有库仅保存密文 `memory/api_vault.enc`（不触发 Secret Scanning、无法直接读取明文 Key）。
 - **API 模型管理界面**：已登录面板新增「API 子模型」卡片，支持一键解锁、OpenRouter / DeepSeek / OpenAI / Gemini / 本地 Ollama 预设、连通测试、启停开关与删除；登出时自动零覆写擦除临时口令并将密文同步回云端。

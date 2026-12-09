@@ -9,6 +9,7 @@ mod memory_store;
 mod roam_ops;
 
 use api_vault::{ApiModelEntry, ApiModelPublic};
+use github_api::{DeviceFlowPoll, DeviceFlowStart, DiscoveredRepo};
 use memory_store::ActiveHabit;
 use roam_ops::{ActionResult, AppStatus};
 use std::path::PathBuf;
@@ -35,6 +36,101 @@ fn check_mcp_approval() -> bool {
         .map(|m| m.started_at_ms)
         .unwrap_or(0);
     roam_ops::is_mcp_approved_since(since)
+}
+
+#[derive(serde::Serialize)]
+struct GitHubReposResp {
+    username: String,
+    repos: Vec<DiscoveredRepo>,
+}
+
+#[tauri::command]
+async fn github_device_start() -> Result<DeviceFlowStart, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let start = github_api::start_device_flow()?;
+        let _ = roam_ops::copy_text(&start.user_code);
+        let _ = roam_ops::open_external_url(&start.verification_uri);
+        Ok(start)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn github_device_poll(
+    device_code: String,
+    state: State<'_, AppState>,
+) -> Result<DeviceFlowPoll, String> {
+    let poll = tauri::async_runtime::spawn_blocking(move || github_api::poll_device_flow(&device_code))
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Some(ref tok) = poll.access_token {
+        if let Ok(mut guard) = state.token.lock() {
+            *guard = Some(tok.clone());
+        }
+    }
+    Ok(poll)
+}
+
+#[tauri::command]
+async fn github_discover_repos(state: State<'_, AppState>) -> Result<GitHubReposResp, String> {
+    let tok = state
+        .token
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "尚未完成 GitHub 授权，请先点击 GitHub 登录".to_string())?;
+    let (username, repos) =
+        tauri::async_runtime::spawn_blocking(move || github_api::list_user_orchestrator_repos(&tok))
+            .await
+            .map_err(|e| e.to_string())??;
+    Ok(GitHubReposResp { username, repos })
+}
+
+#[tauri::command]
+async fn github_create_repo(
+    repo_name: String,
+    state: State<'_, AppState>,
+) -> Result<DiscoveredRepo, String> {
+    let tok = state
+        .token
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "尚未完成 GitHub 授权".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        github_api::create_capsule_from_template(&tok, &repo_name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mount_capsules(
+    repo_urls: Vec<String>,
+    selected_hosts: Vec<String>,
+    github_user: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ActionResult, String> {
+    let tok = state
+        .token
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "缺少内存 GitHub 授权 Token，请重新登录".to_string())?;
+    let user = github_user.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        roam_ops::mount_capsules(&repo_urls, &tok, &selected_hosts, &user)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn switch_default_capsule(slug: String) -> Result<ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || roam_ops::switch_default_capsule(&slug))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -171,9 +267,7 @@ struct VaultStatusResp {
 }
 
 fn active_orch_dir() -> PathBuf {
-    hosts::get_mounted_orch_dir_any()
-        .or_else(|| roam_ops::get_mounted_orch_dir(&roam_ops::mcp_json_path()))
-        .unwrap_or_else(roam_ops::default_guest_dir)
+    roam_ops::active_default_capsule_dir()
 }
 
 #[tauri::command]
@@ -323,6 +417,7 @@ fn main() {
         }
         let mut orch_home = roam_ops::default_guest_dir();
         let mut host = "workbuddy".to_string();
+        let mut capsules_file: Option<PathBuf> = None;
         for i in 0..args.len() {
             if args[i] == "--orch-home" {
                 if let Some(p) = args.get(i + 1) {
@@ -332,9 +427,13 @@ fn main() {
                 if let Some(h) = args.get(i + 1) {
                     host = h.clone();
                 }
+            } else if args[i] == "--capsules-file" {
+                if let Some(cf) = args.get(i + 1) {
+                    capsules_file = Some(PathBuf::from(cf));
+                }
             }
         }
-        mcp_server::run_stdio(orch_home, host);
+        mcp_server::run_stdio(orch_home, host, capsules_file);
         return;
     }
 
@@ -358,6 +457,12 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_status,
             check_mcp_approval,
+            github_device_start,
+            github_device_poll,
+            github_discover_repos,
+            github_create_repo,
+            mount_capsules,
+            switch_default_capsule,
             set_onboarded,
             check_repo,
             mount_guest,

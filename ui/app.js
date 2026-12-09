@@ -124,6 +124,7 @@ function renderFromStatus(st) {
     startDurationTicker(st.started_at_ms);
 
     renderMountedHosts(st.hosts || []);
+    renderDashboardCapsules(st.capsules || []);
     renderSubHarnesses(st.sub_harnesses || []);
     loadApiVault();
     loadHabitsList();
@@ -135,7 +136,8 @@ function renderFromStatus(st) {
   clearInterval(durationTimer);
   pill.textContent = "未登录";
   pill.className = "pill pill-idle";
-  renderHostSelector(st.hosts || []);
+  renderHostSelector(st.hosts || [], "hostSelectorGrid", "hostSelect");
+  renderHostSelector(st.hosts || [], "manualHostGrid", "manualHostSelect");
   showPhase("login");
 }
 
@@ -267,18 +269,25 @@ $("btnStartLogin").addEventListener("click", async () => {
     showToast("请填写私有仓库地址与专属密钥", true);
     return;
   }
-  const selectedHosts = Array.from(document.querySelectorAll('input[name="hostSelect"]:checked')).map(
+  const selectedHosts = Array.from(document.querySelectorAll('input[name="manualHostSelect"]:checked')).map(
     (el) => el.value
   );
   if (selectedHosts.length === 0) {
     showToast("请至少勾选一个要挂载的桌面主控", true);
     return;
   }
+  await runMountWizard(
+    () => invoke("mount_guest", { repoUrl, token, selectedHosts }),
+    selectedHosts
+  );
+  $("tokenInput").value = "";
+});
+
+async function runMountWizard(mountFn, selectedHosts) {
   const needsWbApproval = selectedHosts.includes("workbuddy");
   enterWizardStep(1);
   try {
-    await invoke("mount_guest", { repoUrl, token, selectedHosts });
-    $("tokenInput").value = "";
+    await mountFn();
     enterWizardStep(2);
     try {
       const r = await invoke("restart_workbuddy");
@@ -299,6 +308,146 @@ $("btnStartLogin").addEventListener("click", async () => {
     showToast(String(e), true);
     await refreshStatus();
   }
+}
+
+// ==================== GITHUB OAUTH DEVICE FLOW ====================
+let oauthPollTimer = null;
+let oauthState = { deviceCode: "", userCode: "", url: "", username: "", repos: [] };
+
+function stopOAuthPoll() {
+  if (oauthPollTimer) {
+    clearInterval(oauthPollTimer);
+    oauthPollTimer = null;
+  }
+}
+
+$("btnGithubOAuth").addEventListener("click", async () => {
+  const btn = $("btnGithubOAuth");
+  btn.disabled = true;
+  btn.textContent = "正在请求 GitHub 配对码...";
+  try {
+    const start = await invoke("github_device_start");
+    oauthState.deviceCode = start.device_code;
+    oauthState.userCode = start.user_code;
+    oauthState.url = start.verification_uri;
+    $("oauthUserCode").textContent = start.user_code;
+    $("oauthIdleWrap").classList.add("hidden");
+    $("oauthPendingWrap").classList.remove("hidden");
+    showToast("已复制配对码并打开 GitHub，粘贴授权即可！");
+
+    const intervalMs = Math.max(5, start.interval || 5) * 1000;
+    stopOAuthPoll();
+    let busy = false;
+    oauthPollTimer = setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const poll = await invoke("github_device_poll", { deviceCode: oauthState.deviceCode });
+        $("oauthPollStatus").textContent = poll.message;
+        if (poll.status === "authorized") {
+          stopOAuthPoll();
+          $("oauthPendingWrap").classList.add("hidden");
+          $("oauthReposWrap").classList.remove("hidden");
+          await loadOAuthRepos();
+        } else if (poll.status === "expired" || poll.status === "denied") {
+          stopOAuthPoll();
+          showToast(poll.message, true);
+          $("oauthPendingWrap").classList.add("hidden");
+          $("oauthIdleWrap").classList.remove("hidden");
+        }
+      } catch (e) {
+        stopOAuthPoll();
+        showToast(String(e), true);
+      } finally {
+        busy = false;
+      }
+    }, intervalMs);
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "使用 GitHub 账号一键登录 →";
+  }
+});
+
+$("btnCopyOAuthCode").addEventListener("click", () => copyText(oauthState.userCode, "已复制配对码：" + oauthState.userCode));
+$("btnOpenOAuthUrl").addEventListener("click", () => openUrl(oauthState.url || "https://github.com/login/device"));
+$("btnCancelOAuth").addEventListener("click", () => {
+  stopOAuthPoll();
+  $("oauthPendingWrap").classList.add("hidden");
+  $("oauthIdleWrap").classList.remove("hidden");
+});
+
+async function loadOAuthRepos() {
+  const el = $("oauthReposList");
+  el.textContent = "正在扫描你的个人 Orchestrator 仓库...";
+  try {
+    const resp = await invoke("github_discover_repos");
+    oauthState.username = resp.username;
+    oauthState.repos = resp.repos || [];
+    $("oauthUserBadge").textContent = `✅ 已授权 GitHub 账号：@${resp.username}（自动发现 ${oauthState.repos.length} 个灵魂仓库）`;
+    renderOAuthRepos();
+  } catch (e) {
+    el.textContent = String(e);
+  }
+}
+
+function renderOAuthRepos() {
+  const el = $("oauthReposList");
+  if (!oauthState.repos.length) {
+    el.innerHTML = `<div class="muted" style="margin:0;">尚未发现名称含 Orchestrator 的仓库。直接在下方输入名称（如 <code>Orchestrator</code>）点「+ 从模板一键建私有库」即可秒建！</div>`;
+    return;
+  }
+  el.innerHTML = oauthState.repos
+    .map(
+      (r, idx) => `<label class="habit-row" style="cursor:pointer;">
+        <div style="display:flex;align-items:center;gap:8px;flex:1;">
+          <input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" checked />
+          <div class="habit-main">
+            <span><strong>${escapeHtml(r.full_name)}</strong> ${r.private ? '<span class="badge">Private</span>' : ''}</span>
+            <span class="habit-meta">自动映射 Skill：<code>${idx === 0 ? "/my-orch" : "/orch-" + escapeHtml(r.slug)}</code></span>
+          </div>
+        </div>
+      </label>`
+    )
+    .join("");
+}
+
+$("btnRefreshOAuthRepos").addEventListener("click", loadOAuthRepos);
+
+$("btnCreateRepoFromTpl").addEventListener("click", async () => {
+  const name = $("newRepoNameInput").value.trim() || "Orchestrator";
+  const btn = $("btnCreateRepoFromTpl");
+  btn.disabled = true;
+  btn.textContent = "创建中...";
+  try {
+    const created = await invoke("github_create_repo", { repoName: name });
+    $("newRepoNameInput").value = "";
+    showToast(`已从公开模板新建私有仓库：${created.full_name}！`);
+    await loadOAuthRepos();
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "+ 从模板一键建私有库";
+  }
+});
+
+$("btnMountOAuthCapsules").addEventListener("click", async () => {
+  const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked')).map((el) => el.value);
+  const selectedHosts = Array.from(document.querySelectorAll('input[name="hostSelect"]:checked')).map((el) => el.value);
+  if (!repoUrls.length) {
+    showToast("请至少勾选一个灵魂仓库（或先点一键建私有库）", true);
+    return;
+  }
+  if (!selectedHosts.length) {
+    showToast("请至少勾选一个要挂载的桌面主控", true);
+    return;
+  }
+  await runMountWizard(
+    () => invoke("mount_capsules", { repoUrls, selectedHosts, githubUser: oauthState.username }),
+    selectedHosts
+  );
 });
 
 $("btnWizRestart").addEventListener("click", async () => {
@@ -368,8 +517,8 @@ $("btnCopyGuestPrompt").addEventListener("click", async () => {
 $("btnRefreshDash").addEventListener("click", refreshStatus);
 $("btnRefreshHabits").addEventListener("click", loadHabitsList);
 
-function renderHostSelector(hosts) {
-  const grid = $("hostSelectorGrid");
+function renderHostSelector(hosts, gridId, inputName) {
+  const grid = $(gridId);
   if (!grid || grid.dataset.rendered === "1") return;
   grid.dataset.rendered = "1";
   grid.innerHTML = hosts
@@ -377,7 +526,7 @@ function renderHostSelector(hosts) {
       const checked = h.detected && (h.id === "workbuddy" || h.id === "antigravity") ? "checked" : "";
       const tag = h.detected ? `<span class="ok-text" style="font-size:11px;">已检测</span>` : `<span class="off-text" style="font-size:11px;">未检测到</span>`;
       return `<label class="host-opt">
-        <input type="checkbox" name="hostSelect" value="${escapeHtml(h.id)}" ${checked} />
+        <input type="checkbox" name="${inputName}" value="${escapeHtml(h.id)}" ${checked} />
         <div class="host-opt-body">
           <div class="host-opt-title"><span>${escapeHtml(h.display_name)}</span>${tag}</div>
           <span class="host-opt-sub">触发：<code>${escapeHtml(h.trigger_hint)}</code></span>
@@ -385,6 +534,44 @@ function renderHostSelector(hosts) {
       </label>`;
     })
     .join("");
+}
+
+function renderDashboardCapsules(capsules) {
+  const el = $("dashCapsulesList");
+  if (!el) return;
+  if (!capsules || capsules.length === 0) {
+    el.innerHTML = `<div class="muted" style="margin:0;">当前运行在单仓库模式。</div>`;
+    return;
+  }
+  el.innerHTML = capsules
+    .map(
+      (c) => `<div class="habit-row">
+        <div class="habit-main">
+          <span><strong>${escapeHtml(c.repo_name)}</strong> ${c.is_default ? '<span class="badge badge-green">默认主库</span>' : ''}</span>
+          <span class="habit-meta">Skill：<code>${escapeHtml(c.skill_command)}</code> · 体积 ${escapeHtml(c.size_human)} · 待同步 ${c.dirty_count} 项</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button class="btn-mini" data-cap-copy="${escapeHtml(c.skill_command)}">复制口令</button>
+          ${c.is_default ? "" : `<button class="btn-mini btn-mini-accent" data-cap-default="${escapeHtml(c.slug)}">设为默认</button>`}
+        </div>
+      </div>`
+    )
+    .join("");
+
+  el.querySelectorAll("[data-cap-copy]").forEach((btn) => {
+    btn.addEventListener("click", () => copyText(btn.dataset.capCopy, `已复制 ${btn.dataset.capCopy}`));
+  });
+  el.querySelectorAll("[data-cap-default]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await invoke("switch_default_capsule", { slug: btn.dataset.capDefault });
+        showToast(res.message);
+        await refreshStatus();
+      } catch (e) {
+        showToast(String(e), true);
+      }
+    });
+  });
 }
 
 function renderMountedHosts(hosts) {

@@ -288,3 +288,8 @@ input:focus { border-color: var(--green); }
 }
 .preset-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.manual-summary { cursor: pointer; font-weight: 600; font-size: 13.5px; color: var(--muted); list-style: none; }
+.manual-summary:hover { color: var(--text); }
+.code-banner { background: var(--surface-soft); border-radius: 12px; padding: 14px; }
+.big-code-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+.big-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 24px; letter-spacing: 3px; color: var(--green); }

@@ -9,10 +9,11 @@
 
 ## 核心特性
 
-1. **4 大桌面主控实时共享同一个大脑**：同时勾选挂载 WorkBuddy、Antigravity、ChatGPT（工作模式 / Codex）、Claude Desktop，任意一个软件里新教的习惯会在毫秒级通过版本号增量实时同步给其他主控。
-2. **多子 Harness 控制中心（防递归）**：自动识别本机 `agy` / `codex` / `claude` / `opencode` / `gemini`，支持未安装一键跳官网、未登录一键拉起终端登录、已登录实时开关启停与切号，并自动屏蔽当前宿主自身以杜绝递归套娃。
-3. **绝对隐私与零残留退场**：GitHub Token 仅暂存于进程内存（绝不落盘、不进钥匙串），登出支持「是否推回云端记忆」「是否保留 MCP/Skill」与「三档本地水印对话清理」，关闭窗口时自动防忘登出拦截。
-4. **纯裸机免 Git 兜底**：本机没装 `git` 时自动无缝切换为纯 Rust GitHub REST API 直连拉取与无冲突推送。
+1. **GitHub 一键登录 + 多灵魂库自由隔离**：App 内直接通过 GitHub OAuth Device Flow 授权登录，自动扫描账号下全部 Orchestrator 仓库，也可一键从公开模板新建场景私有库（如工作、写作、研究）。只注册 1 个 `my-orchestrator` MCP，同时生成 `/my-orch`（默认库）与 `/orch-<场景名>` 专属 Skill，并支持在面板里**免重启热切换默认库**。
+2. **4 大桌面主控实时共享同一个大脑**：同时勾选挂载 WorkBuddy、Antigravity、ChatGPT（工作模式 / Codex）、Claude Desktop，任意一个软件里新教的习惯会在毫秒级通过版本号增量实时同步给其他主控。
+3. **多子 Harness + 加密 API 子模型控制中心**：自动识别本机 `agy` / `codex` / `claude` / `opencode` / `gemini`（防递归自屏蔽），并内置 AES-256-GCM 二次加密 API 保险箱（OpenRouter / DeepSeek / OpenAI / Gemini / Ollama），密文随私有库漫游。
+4. **绝对隐私与零残留退场**：GitHub Token 仅暂存于进程内存（绝不落盘、不进钥匙串），登出自动遍历所有已挂载仓库执行语义无冲突推送，并支持「是否保留 MCP/Skill」与「三档本地水印对话清理」，关闭窗口时自动防忘登出拦截。
+5. **纯裸机免 Git 兜底**：本机没装 `git` 时自动无缝切换为纯 Rust GitHub REST API 直连拉取与无冲突推送。
 
 ---
 
@@ -29,28 +30,26 @@
 > - **macOS**：将 `OrchRoam.app` 拖入「应用程序」后，若提示“已损坏”或“无法验证开发者”，在终端运行一行 `xattr -cr /Applications/OrchRoam.app` 即可正常打开（或右键点击 App → 打开）。
 > - **Windows**：弹出 SmartScreen 蓝色提示框时，点 **「更多信息」→「仍要运行」** 即可。
 
-### 第 2 步：准备你的私有灵魂库与最小权限 Token（仅首次）
-打开 OrchRoam 后会进入内置 **首次引导向导**（含所有网址一键跳转与一键复制）：
-1. 打开公开空白模板 [**Qiuses/orchestrator-template**](https://github.com/Qiuses/orchestrator-template) → 点右上角绿色按钮 **Use this template** → 建一个叫 `Orchestrator` 的 **Private（私有）** 仓库。
-2. 打开 [**GitHub Fine-Grained Token 创建页**](https://github.com/settings/personal-access-tokens/new)：
-   - **Repository access** 选 *Only select repositories* → 只勾选你的私有 `Orchestrator`；
-   - **Repository permissions → Contents** 选 *Read and write*（其余全部保持 No access）；
-   - 生成后将 `github_pat_...` 存在手机密码管理器里（**切勿把密钥发进任何 AI 对话框**）。
+### 第 2 步：一键登录 GitHub 并自动挂载灵魂库（推荐，30 秒搞定）
+1. 打开 OrchRoam，在主界面直接点击 **「使用 GitHub 一键登录」**。
+2. 界面会弹出一个 8 位授权码并自动打开 GitHub 授权页；粘贴授权码并点 **Authorize**，App 会自动识别登录成功并扫描你账号下的全部 Orchestrator 私有仓库。
+3. **如果你还没有任何灵魂库**：直接在 App 内输入名称（如 `Orchestrator` 或 `orch-writing`），点击 **「从模板一键新建私有库」** 即可自动基于公开模板 [Qiuses/orchestrator-template](https://github.com/Qiuses/orchestrator-template) 创建。
+4. 勾选要挂载的一个或多个灵魂库（可同时挂载多个场景），勾选要挂载的桌面软件，点击 **「一键挂载所选仓库」**。
+   > 如需极简单库权限，也可展开下方的 **「高级：手动填写单个仓库与 Fine-Grained Token」**（Token 仅需单库 `Contents: Read and write` 权限）。
 
-### 第 3 步：一键登录与自动引导
-1. 在 OrchRoam 填写你的私有仓库地址（可点旁边的「检测仓库」核验）与专属密钥（默认密文，可切换明文），勾选你要挂载的桌面软件，点 **「一键登录」**。
-2. 软件会自动拉取记忆库、安装唯一聚合 MCP（`my-orchestrator`）与专用 Skill（`/my-orch`）、重启桌面软件，并在勾选 WorkBuddy 时自动监测信任状态、完成后自动跳进「已登录」面板。
-
-### 第 4 步：在任意已挂载软件里触发使用
-- **WorkBuddy / Antigravity**：新对话直接输入 **`/my-orch`**（或在 OrchRoam 点一键复制）即可确认已激活你的专属系统。
-- **ChatGPT（工作模式 / Codex）**：新对话输入 **`$my-orch`**。
-- **Claude Desktop**：点击输入框左下角 `+` 号，选择原生 MCP Prompt **`my-orch`**。
+### 第 3 步：在任意已挂载软件里触发使用（支持多库专属 Skill）
+- **WorkBuddy / Antigravity**：
+  - 输入 **`/my-orch`** 触发当前默认灵魂库；
+  - 若挂载了多个场景库，输入 **`/orch-<slug>`**（例如 `/orch-writing`，在已登录面板可一键复制）即可精准唤醒对应场景库，记忆互不污染。
+- **ChatGPT（工作模式 / Codex）**：新对话输入 **`$my-orch`** 或 **`$orch-<slug>`**。
+- **Claude Desktop**：点击输入框左下角 `+` 号，选择原生 MCP Prompt **`my-orch`** 或 **`orch-<slug>`**。
+- **免重启热切换默认库**：在 OrchRoam 已登录面板的「已挂载的灵魂库」卡片里，点任意仓库旁的 **「设为默认」**，下一次 `/my-orch` 对话即刻生效，无需重启桌面软件。
 - 日常想让它记住新习惯，直接说「记住一个习惯：……」；如果 AI 记错了，在 OrchRoam 已登录面板的「记忆清单」里点一下 **「撤销」** 即可。
 
-### 第 5 步：用完安全登出（零残留）
+### 第 4 步：用完安全登出（零残留）
 点击右上角 **「登出」**，按需勾选：
-- 是否将本次新学到的记忆无冲突推回云端；
-- 是否保留专用 MCP 与 Skill（他人电脑保持不勾选即可零残留）；
+- 是否将所有已挂载仓库本次新学到的记忆统一无冲突推回云端；
+- 是否保留专用 MCP 与全部 Skill（他人电脑保持不勾选即可零残留）；
 - 本地 Orchestrator 对话记录选择（保留 / 清除此次 / 清除全部本账号对话）。
 
 ---

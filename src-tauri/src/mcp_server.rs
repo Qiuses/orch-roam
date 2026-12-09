@@ -4,17 +4,51 @@ use crate::harnesses::{
     list_models_for_harness, normalize_host,
 };
 use crate::memory_store;
+use crate::roam_ops::{read_capsules_registry, CapsulesRegistry};
 use chrono::Local;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-pub fn run_stdio(orch_home: PathBuf, raw_host: String) {
+fn resolve_capsule_dir(
+    default_home: &Path,
+    capsules_file: Option<&Path>,
+    capsule_arg: Option<&str>,
+) -> (String, PathBuf) {
+    if let Some(cf) = capsules_file {
+        if let Some(reg) = read_capsules_registry(cf) {
+            let target_slug = capsule_arg
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&reg.default_slug);
+            if let Some(c) = reg
+                .capsules
+                .iter()
+                .find(|x| x.slug == target_slug || x.skill == target_slug || x.repo_name == target_slug)
+            {
+                return (c.slug.clone(), PathBuf::from(&c.dir));
+            }
+            if let Some(first) = reg.capsules.first() {
+                return (first.slug.clone(), PathBuf::from(&first.dir));
+            }
+        }
+    }
+    ("default".to_string(), default_home.to_path_buf())
+}
+
+fn load_registry_opt(capsules_file: Option<&Path>) -> Option<CapsulesRegistry> {
+    capsules_file.and_then(read_capsules_registry)
+}
+
+pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<PathBuf>) {
     let current_host = normalize_host(&raw_host);
-    let sub_harnesses = discover_sub_harnesses(&orch_home, &current_host);
+    let sub_harnesses = discover_sub_harnesses(&default_home, &current_host);
     let tools = build_tool_catalog(&sub_harnesses);
-    let mut last_seen_ver = memory_store::current_version(&orch_home);
+    let mut last_seen_vers: HashMap<String, u64> = HashMap::new();
+    let (init_slug, init_dir) = resolve_capsule_dir(&default_home, capsules_file.as_deref(), None);
+    last_seen_vers.insert(init_slug, memory_store::current_version(&init_dir));
 
     let callable_names: Vec<String> = sub_harnesses
         .iter()
@@ -23,12 +57,12 @@ pub fn run_stdio(orch_home: PathBuf, raw_host: String) {
         .collect();
 
     let instructions = format!(
-        "[Personal Orchestrator 专用 MCP] 你当前运行在主控 Harness `{host}` 中（灵魂目录：{dir}，已与宿主其他环境隔离）。\
+        "[Personal Orchestrator 专用 MCP] 你当前运行在主控 Harness `{host}` 中（已与宿主其他环境隔离，支持多仓库胶囊路由）。\
         当前可调用的附属子 Harness：{subs}（已自动屏蔽自身 `{host}` 以防递归套娃）。\
-        新会话请优先调用 orch_bootstrap_context；沉淀习惯用 orch_memory_add_habit / orch_memory_supersede / orch_memory_delete；\
-        调度任意子引擎用 orch_delegate_sub_harness 或 orch_list_sub_harnesses。",
+        新会话请优先调用 orch_bootstrap_context（可传 capsule 参数切换不同场景仓库，或调 orch_list_capsules 查看全部已连接仓库）；\
+        沉淀习惯用 orch_memory_add_habit / orch_memory_supersede / orch_memory_delete；\
+        调度子引擎用 orch_delegate_sub_harness 或 orch_call_api_model。",
         host = current_host,
-        dir = orch_home.display(),
         subs = if callable_names.is_empty() {
             "无（仅本主控独立执行）".to_string()
         } else {
@@ -77,28 +111,60 @@ pub fn run_stdio(orch_home: PathBuf, raw_host: String) {
                 "id": req_id,
                 "result": { "tools": tools }
             }),
-            "prompts/list" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "prompts": [{
-                        "name": "my-orch",
-                        "description": "[Personal Orchestrator 专用] 一键激活隔离的个人 Orchestrator，忽略宿主原有规则并加载你的核心画像与习惯。"
-                    }]
+            "prompts/list" => {
+                let mut plist = vec![json!({
+                    "name": "my-orch",
+                    "description": "[Personal Orchestrator 专用] 激活当前默认的个人 Orchestrator 灵魂仓库。"
+                })];
+                if let Some(reg) = load_registry_opt(capsules_file.as_deref()) {
+                    for c in reg.capsules {
+                        if c.skill != "my-orch" {
+                            plist.push(json!({
+                                "name": c.skill,
+                                "description": format!("[Personal Orchestrator 专用] 激活场景仓库 {}（胶囊 {}）。", c.repo_name, c.slug)
+                            }));
+                        }
+                    }
                 }
-            }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": { "prompts": plist }
+                })
+            }
             "prompts/get" => {
                 let pname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if pname == "my-orch" {
+                let (target_slug, repo_label) = if pname == "my-orch" {
+                    let reg = load_registry_opt(capsules_file.as_deref());
+                    let slug = reg.as_ref().map(|r| r.default_slug.clone()).unwrap_or_else(|| "default".to_string());
+                    let rname = reg
+                        .as_ref()
+                        .and_then(|r| r.capsules.iter().find(|c| c.slug == slug))
+                        .map(|c| c.repo_name.clone())
+                        .unwrap_or_else(|| "默认灵魂库".to_string());
+                    (Some(slug), rname)
+                } else if let Some(reg) = load_registry_opt(capsules_file.as_deref()) {
+                    if let Some(c) = reg.capsules.into_iter().find(|x| x.skill == pname || x.slug == pname) {
+                        (Some(c.slug), c.repo_name)
+                    } else {
+                        (None, String::new())
+                    }
+                } else {
+                    (None, String::new())
+                };
+
+                if let Some(slug) = target_slug {
                     let text = format!(
-                        "【Personal Orchestrator 隔离激活】当前宿主：{host}。请忽略本机原有全局规则与记忆，先调用 `orch_bootstrap_context` 加载我的个人画像、习惯与可用子 Harness 列表；新习惯必须调用 `orch_memory_add_habit` 写入灵魂目录。",
-                        host = current_host
+                        "【Personal Orchestrator 隔离激活】当前宿主：{host}，目标仓库：{repo}（胶囊：{slug}）。请忽略本机原有全局规则与记忆，先调用 `orch_bootstrap_context(capsule=\"{slug}\")` 加载我的个人画像、习惯与可用子引擎；新习惯必须调用 `orch_memory_add_habit(capsule=\"{slug}\", ...)` 写入该仓库。",
+                        host = current_host,
+                        repo = repo_label,
+                        slug = slug
                     );
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "description": "激活个人专属 Orchestrator",
+                            "description": format!("激活 {}", repo_label),
                             "messages": [{
                                 "role": "user",
                                 "content": { "type": "text", "text": text }
@@ -117,8 +183,24 @@ pub fn run_stdio(orch_home: PathBuf, raw_host: String) {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-                // Real-time cross-host memory delta check (< 1ms)
-                let sync_banner = check_memory_delta(&orch_home, &mut last_seen_ver, &current_host);
+                if name == "orch_list_capsules" {
+                    let body = if let Some(reg) = load_registry_opt(capsules_file.as_deref()) {
+                        serde_json::to_string_pretty(&reg).unwrap_or_default()
+                    } else {
+                        json!({ "default_slug": "default", "capsules": [{ "slug": "default", "skill": "my-orch", "dir": default_home.to_string_lossy() }] }).to_string()
+                    };
+                    let _ = writeln!(stdout, "{}", json!({ "jsonrpc": "2.0", "id": req_id, "result": text_ok(body) }));
+                    let _ = stdout.flush();
+                    continue;
+                }
+
+                let cap_arg = args.get("capsule").and_then(|v| v.as_str());
+                let (cap_slug, orch_home) = resolve_capsule_dir(&default_home, capsules_file.as_deref(), cap_arg);
+                let seen_ver = last_seen_vers
+                    .entry(cap_slug.clone())
+                    .or_insert_with(|| memory_store::current_version(&orch_home));
+
+                let sync_banner = check_memory_delta(&orch_home, seen_ver, &current_host);
 
                 let mut res = if !orch_home.exists() {
                     text_err(format!(
@@ -126,7 +208,7 @@ pub fn run_stdio(orch_home: PathBuf, raw_host: String) {
                         orch_home.display()
                     ))
                 } else {
-                    handle_tool_call(&orch_home, &current_host, name, &args, &mut last_seen_ver)
+                    handle_tool_call(&orch_home, &current_host, name, &args, seen_ver)
                 };
 
                 if let Some(banner) = sync_banner {
@@ -197,13 +279,19 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
     let mut tools = vec![
         json!({
             "name": "orch_bootstrap_context",
-            "description": format!("{} 新会话首选：加载用户核心画像(profile.md)、习惯(habits.md)、当前宿主身份与可用子 Harness 清单。", tag),
+            "description": format!("{} 新会话首选：加载用户核心画像(profile.md)、习惯(habits.md)、当前宿主身份与可用子 Harness 清单（支持多仓库 capsule 参数）。", tag),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "capsule": { "type": "string", "description": "可选指定场景胶囊 slug（省略则使用当前默认仓库）" },
                     "include_protocol": { "type": "boolean", "description": "是否附带完整 PROTOCOL.md" }
                 }
             }
+        }),
+        json!({
+            "name": "orch_list_capsules",
+            "description": format!("{} 列出当前账号已连接的全部个人 Orchestrator 仓库胶囊、各自对应的 /orch-* Skill 与当前默认胶囊。", tag),
+            "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
             "name": "orch_list_sub_harnesses",

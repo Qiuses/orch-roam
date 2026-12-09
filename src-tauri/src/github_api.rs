@@ -7,6 +7,36 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
+pub const GITHUB_CLIENT_ID: &str = "Ov23lipdus1D65SCGdHw";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceFlowStart {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceFlowPoll {
+    /// "pending" | "slow_down" | "authorized" | "expired" | "denied"
+    pub status: String,
+    pub access_token: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredRepo {
+    pub full_name: String,
+    pub name: String,
+    pub slug: String,
+    pub clone_url: String,
+    pub private: bool,
+    pub default_branch: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiSyncMeta {
     pub owner: String,
@@ -229,4 +259,182 @@ pub fn push_memory_via_api(orch_dir: &Path, token: &str) -> Result<usize, String
         uploaded += 1;
     }
     Ok(uploaded)
+}
+
+pub fn start_device_flow() -> Result<DeviceFlowStart, String> {
+    let resp = ureq::post("https://github.com/login/device/code")
+        .set("Accept", "application/json")
+        .set("User-Agent", "OrchRoam/3.0")
+        .send_form(&[("client_id", GITHUB_CLIENT_ID), ("scope", "repo")])
+        .map_err(friendly_http_err)?
+        .into_json::<Value>()
+        .map_err(|e| format!("解析 Device Flow 响应失败: {}", e))?;
+
+    if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
+        let desc = resp.get("error_description").and_then(|v| v.as_str()).unwrap_or(err);
+        return Err(format!("启动 GitHub 登录失败：{}", desc));
+    }
+
+    Ok(DeviceFlowStart {
+        device_code: resp["device_code"].as_str().unwrap_or("").to_string(),
+        user_code: resp["user_code"].as_str().unwrap_or("").to_string(),
+        verification_uri: resp["verification_uri"]
+            .as_str()
+            .unwrap_or("https://github.com/login/device")
+            .to_string(),
+        expires_in: resp["expires_in"].as_u64().unwrap_or(900),
+        interval: resp["interval"].as_u64().unwrap_or(5),
+    })
+}
+
+pub fn poll_device_flow(device_code: &str) -> Result<DeviceFlowPoll, String> {
+    let resp = ureq::post("https://github.com/login/oauth/access_token")
+        .set("Accept", "application/json")
+        .set("User-Agent", "OrchRoam/3.0")
+        .send_form(&[
+            ("client_id", GITHUB_CLIENT_ID),
+            ("device_code", device_code),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ])
+        .map_err(friendly_http_err)?
+        .into_json::<Value>()
+        .map_err(|e| format!("解析授权状态失败: {}", e))?;
+
+    if let Some(tok) = resp.get("access_token").and_then(|v| v.as_str()) {
+        return Ok(DeviceFlowPoll {
+            status: "authorized".to_string(),
+            access_token: Some(tok.to_string()),
+            message: "GitHub 授权成功！".to_string(),
+        });
+    }
+
+    let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("authorization_pending");
+    match err {
+        "authorization_pending" => Ok(DeviceFlowPoll {
+            status: "pending".to_string(),
+            access_token: None,
+            message: "等待浏览器确认授权...".to_string(),
+        }),
+        "slow_down" => Ok(DeviceFlowPoll {
+            status: "slow_down".to_string(),
+            access_token: None,
+            message: "等待授权中...".to_string(),
+        }),
+        "expired_token" => Ok(DeviceFlowPoll {
+            status: "expired".to_string(),
+            access_token: None,
+            message: "配对码已过期，请重新点击登录".to_string(),
+        }),
+        "access_denied" => Ok(DeviceFlowPoll {
+            status: "denied".to_string(),
+            access_token: None,
+            message: "已取消授权".to_string(),
+        }),
+        other => Err(format!("GitHub 登录返回错误：{}", other)),
+    }
+}
+
+pub fn fetch_github_username(token: &str) -> Result<String, String> {
+    let val = api_get_json("https://api.github.com/user", Some(token))?;
+    Ok(val
+        .get("login")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GitHub User")
+        .to_string())
+}
+
+pub fn derive_capsule_slug(repo_name: &str) -> String {
+    let lower = repo_name.trim().to_lowercase();
+    let stripped = lower
+        .strip_prefix("orchestrator-")
+        .or_else(|| lower.strip_prefix("orchestrator_"))
+        .or_else(|| lower.strip_prefix("orch-"))
+        .or_else(|| lower.strip_prefix("orch_"))
+        .unwrap_or(&lower);
+    let clean: String = stripped
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    let trimmed = clean.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "main".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn list_user_orchestrator_repos(token: &str) -> Result<(String, Vec<DiscoveredRepo>), String> {
+    let username = fetch_github_username(token)?;
+    let val = api_get_json(
+        "https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner",
+        Some(token),
+    )?;
+    let arr = val.as_array().ok_or_else(|| "无法读取仓库列表".to_string())?;
+    let mut out = Vec::new();
+    for item in arr {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let lower = name.to_lowercase();
+        // Exclude the public launcher and public blank template itself
+        if lower == "orch-roam" || lower == "orchestrator-template" {
+            continue;
+        }
+        let topics: Vec<String> = item
+            .get("topics")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect())
+            .unwrap_or_default();
+
+        let is_orch = lower == "orchestrator"
+            || lower.contains("orchestrator")
+            || lower.starts_with("orch-")
+            || lower.starts_with("orch_")
+            || topics.iter().any(|t| t == "orch-capsule" || t == "personal-orchestrator");
+
+        if !is_orch {
+            continue;
+        }
+        out.push(DiscoveredRepo {
+            full_name: item.get("full_name").and_then(|v| v.as_str()).unwrap_or(name).to_string(),
+            name: name.to_string(),
+            slug: derive_capsule_slug(name),
+            clone_url: item.get("clone_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            private: item.get("private").and_then(|v| v.as_bool()).unwrap_or(true),
+            default_branch: item.get("default_branch").and_then(|v| v.as_str()).unwrap_or("main").to_string(),
+            updated_at: item.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        });
+    }
+    Ok((username, out))
+}
+
+/// One-click create a brand-new private Orchestrator repo directly from Qiuses/orchestrator-template!
+pub fn create_capsule_from_template(token: &str, repo_name: &str) -> Result<DiscoveredRepo, String> {
+    let clean_name = repo_name.trim();
+    if clean_name.is_empty() {
+        return Err("仓库名称不能为空".to_string());
+    }
+    let body = json!({
+        "name": clean_name,
+        "description": "Private Personal Agent Orchestrator capsule created via OrchRoam",
+        "private": true,
+        "include_all_branches": false
+    });
+    let resp = ureq::post("https://api.github.com/repos/Qiuses/orchestrator-template/generate")
+        .set("User-Agent", "OrchRoam/3.0")
+        .set("Accept", "application/vnd.github+json")
+        .set("Authorization", &format!("Bearer {}", token.trim()))
+        .send_json(body)
+        .map_err(friendly_http_err)?
+        .into_json::<Value>()
+        .map_err(|e| format!("解析新建仓库响应失败: {}", e))?;
+
+    let name = resp.get("name").and_then(|v| v.as_str()).unwrap_or(clean_name).to_string();
+    Ok(DiscoveredRepo {
+        full_name: resp.get("full_name").and_then(|v| v.as_str()).unwrap_or(&name).to_string(),
+        slug: derive_capsule_slug(&name),
+        name,
+        clone_url: resp.get("clone_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        private: resp.get("private").and_then(|v| v.as_bool()).unwrap_or(true),
+        default_branch: resp.get("default_branch").and_then(|v| v.as_str()).unwrap_or("main").to_string(),
+        updated_at: resp.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    })
 }

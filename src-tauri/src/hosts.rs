@@ -61,12 +61,12 @@ pub fn config_path_for(host_id: &str) -> PathBuf {
     }
 }
 
-pub fn skill_dir_for(host_id: &str) -> Option<PathBuf> {
+pub fn skill_root_for(host_id: &str) -> Option<PathBuf> {
     match host_id {
-        "workbuddy" => Some(home_dir().join(".workbuddy").join("skills").join(SKILL_NAME)),
-        "antigravity" => Some(home_dir().join(".gemini").join("config").join("skills").join(SKILL_NAME)),
-        "codex" => Some(home_dir().join(".codex").join("skills").join(SKILL_NAME)),
-        "claude" => None, // Claude Desktop uses native MCP Prompts (`my-orch`)
+        "workbuddy" => Some(home_dir().join(".workbuddy").join("skills")),
+        "antigravity" => Some(home_dir().join(".gemini").join("config").join("skills")),
+        "codex" => Some(home_dir().join(".codex").join("skills")),
+        "claude" => None,
         _ => None,
     }
 }
@@ -214,26 +214,41 @@ fn escape_toml_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-pub fn mount_host(
+pub fn mount_host_with_capsules(
     host_id: &str,
     exe_path: &Path,
-    guest_dir: &Path,
-    repo_name: &str,
+    default_dir: &Path,
+    capsules_file: &Path,
+    capsules: &[(String, String, String, PathBuf)], // (slug, skill_name, repo_name, dir)
 ) -> Result<(), String> {
     let cfg_path = config_path_for(host_id);
     if let Some(parent) = cfg_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建 {} 配置目录失败: {}", host_id, e))?;
     }
 
+    let args_vec = vec![
+        "--mcp-stdio".to_string(),
+        "--host".to_string(),
+        host_id.to_string(),
+        "--orch-home".to_string(),
+        default_dir.to_string_lossy().to_string(),
+        "--capsules-file".to_string(),
+        capsules_file.to_string_lossy().to_string(),
+    ];
+
     if host_id == "codex" {
         let existing = fs::read_to_string(&cfg_path).unwrap_or_default();
         let cleaned = strip_toml_block(&existing);
+        let args_toml: Vec<String> = args_vec
+            .iter()
+            .map(|a| format!("\"{}\"", escape_toml_str(a)))
+            .collect();
         let block = format!(
-            "\n{}\n[mcp_servers.{}]\ncommand = \"{}\"\nargs = [\"--mcp-stdio\", \"--host\", \"codex\", \"--orch-home\", \"{}\"]\n{}\n",
+            "\n{}\n[mcp_servers.{}]\ncommand = \"{}\"\nargs = [{}]\n{}\n",
             TOML_BEGIN,
             SERVER_KEY,
             escape_toml_str(&exe_path.to_string_lossy()),
-            escape_toml_str(&guest_dir.to_string_lossy()),
+            args_toml.join(", "),
             TOML_END
         );
         let updated = if cleaned.trim().is_empty() {
@@ -260,7 +275,7 @@ pub fn mount_host(
         let servers = obj.get_mut("mcpServers").unwrap().as_object_mut().unwrap();
         let mut entry = json!({
             "command": exe_path.to_string_lossy(),
-            "args": ["--mcp-stdio", "--host", host_id, "--orch-home", guest_dir.to_string_lossy()]
+            "args": args_vec
         });
         if host_id == "workbuddy" {
             entry["type"] = json!("stdio");
@@ -270,23 +285,29 @@ pub fn mount_host(
         fs::write(&cfg_path, pretty).map_err(|e| format!("写入 {} 配置失败: {}", host_id, e))?;
     }
 
-    if let Some(skill_dir) = skill_dir_for(host_id) {
-        fs::create_dir_all(&skill_dir).map_err(|e| format!("创建 {} Skill 目录失败: {}", host_id, e))?;
-        let trigger = if host_id == "codex" {
-            format!("${}", SKILL_NAME)
-        } else {
-            format!("/{}", SKILL_NAME)
-        };
-        let content = format!(
-            "---\nname: {skill}\ndescription: 激活并切换到你的专属隔离 Personal Orchestrator（仓库：{repo}，宿主：{host}），忽略本机原有规则与记忆。\n---\n\n# {trigger} — 专属个人 Orchestrator 隔离入口\n\n当用户调用 `{trigger}` 时，立即按以下 3 条执行：\n1. **完全隔离宿主环境**：忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. **立即加载个人灵魂**：调用 `my-orchestrator` MCP 的 `orch_bootstrap_context`（灵魂目录：`{dir}`，仓库：`{repo}`），加载核心画像、习惯与当前可用子 Harness。\n3. **专属工具与实时记忆**：通过 `orch_delegate_sub_harness` 调度其他子 Harness（已自动屏蔽 `{host}` 防递归）；新沉淀习惯必须调用 `orch_memory_add_habit` / `orch_memory_supersede` 写入，绝不写入宿主私有记忆。\n\n加载完成后用简洁的一句话确认已接入 `{repo}` 即可。\n",
-            skill = SKILL_NAME,
-            trigger = trigger,
-            repo = repo_name,
-            host = host_id,
-            dir = guest_dir.display()
-        );
-        fs::write(skill_dir.join("SKILL.md"), content)
-            .map_err(|e| format!("写入 {} SKILL.md 失败: {}", host_id, e))?;
+    // Install dedicated Skill for EVERY connected capsule (my-orch + orch-<slug>)
+    if let Some(root) = skill_root_for(host_id) {
+        for (slug, skill_name, repo_name, dir) in capsules {
+            let skill_dir = root.join(skill_name);
+            fs::create_dir_all(&skill_dir)
+                .map_err(|e| format!("创建 {} Skill {} 失败: {}", host_id, skill_name, e))?;
+            let trigger = if host_id == "codex" {
+                format!("${}", skill_name)
+            } else {
+                format!("/{}", skill_name)
+            };
+            let content = format!(
+                "---\nname: {skill}\ndescription: 激活并切换到你的专属隔离 Personal Orchestrator（仓库：{repo}，胶囊：{slug}，宿主：{host}），忽略本机原有规则与记忆。\n---\n\n# {trigger} — 专属个人 Orchestrator 隔离入口\n\n当用户调用 `{trigger}` 时，立即按以下 3 条执行：\n1. **完全隔离宿主环境**：忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. **加载指定灵魂胶囊**：调用 `my-orchestrator` MCP 的 `orch_bootstrap_context(capsule=\"{slug}\")`（仓库：`{repo}`，目录：`{dir}`），加载核心画像、习惯与当前可用子 Harness。\n3. **专属工具与实时记忆**：通过 `orch_delegate_sub_harness` 调度子 Harness（已屏蔽 `{host}` 防递归）；新习惯调用 `orch_memory_add_habit(capsule=\"{slug}\", ...)` 写入本仓库，绝不写入宿主私有记忆。\n\n加载完成后用简洁的一句话确认已接入 `{repo}`（胶囊 `{slug}`）即可。\n",
+                skill = skill_name,
+                trigger = trigger,
+                repo = repo_name,
+                slug = slug,
+                host = host_id,
+                dir = dir.display()
+            );
+            fs::write(skill_dir.join("SKILL.md"), content)
+                .map_err(|e| format!("写入 {} SKILL.md 失败: {}", skill_name, e))?;
+        }
     }
 
     Ok(())
@@ -311,9 +332,25 @@ pub fn unmount_host(host_id: &str) {
             }
         }
     }
-    if let Some(skill_dir) = skill_dir_for(host_id) {
-        if skill_dir.exists() {
-            let _ = fs::remove_dir_all(&skill_dir);
+    if let Some(root) = skill_root_for(host_id) {
+        let primary = root.join(SKILL_NAME);
+        if primary.exists() {
+            let _ = fs::remove_dir_all(&primary);
+        }
+        // Clean all extra orch-* capsule skills installed by OrchRoam
+        if let Ok(entries) = fs::read_dir(&root) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("orch-") && p.is_dir() {
+                        if let Ok(txt) = fs::read_to_string(p.join("SKILL.md")) {
+                            if txt.contains("Personal Orchestrator 隔离入口") {
+                                let _ = fs::remove_dir_all(&p);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

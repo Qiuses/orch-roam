@@ -12,7 +12,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="ver">v2.4</span></div>
+          <div class="brand-name">OrchRoam <span class="ver">v3.0</span></div>
           <div class="brand-sub">随身个人 Agent · 零残留跨机漫游</div>
         </div>
       </div>
@@ -124,38 +124,87 @@
 
     <!-- ==================== PHASE 2A: LOGGED OUT (LOGIN FORM) ==================== -->
     <section id="phase-login" class="stack hidden">
-      <div class="card">
+      <!-- Primary: One-Click GitHub OAuth Device Flow -->
+      <div class="card card-active">
         <div class="card-head">
-          <h2>登录你的云端 Orchestrator</h2>
+          <span class="badge badge-green">推荐 · 10 秒登录</span>
+          <h2>使用 GitHub 一键登录（自动连接全部个人仓库）</h2>
         </div>
-        <p class="muted">密钥仅暂存于本程序内存，绝不写入磁盘或系统钥匙串。</p>
+        <p class="muted">无需手动生成 Token，授权凭据仅存当前进程内存、登出自动销毁，绝不写入钥匙串。</p>
 
-        <div class="field">
-          <label for="repoUrl">云端私有仓库地址</label>
-          <div class="input-group">
-            <input id="repoUrl" type="text" placeholder="https://github.com/你的用户名/Orchestrator.git" autocomplete="off" />
-            <button id="btnCheckRepo" class="btn btn-secondary btn-inline">检测仓库</button>
+        <div id="oauthIdleWrap">
+          <button id="btnGithubOAuth" class="btn btn-primary" style="width:100%;">使用 GitHub 账号一键登录 →</button>
+        </div>
+
+        <div id="oauthPendingWrap" class="hidden">
+          <div class="code-banner">
+            <span class="meta-label">已自动复制配对码并打开 GitHub 授权页，在浏览器粘贴确认即可：</span>
+            <div class="big-code-row">
+              <strong id="oauthUserCode" class="big-code">----</strong>
+              <button id="btnCopyOAuthCode" class="btn-mini">复制配对码</button>
+              <button id="btnOpenOAuthUrl" class="btn-mini btn-mini-accent">重新打开授权页</button>
+              <button id="btnCancelOAuth" class="btn-ghost danger-text">取消</button>
+            </div>
+            <div class="auto-detect-banner" style="margin:8px 0 0;">
+              <span class="pulse-dot"></span>
+              <span id="oauthPollStatus">正在等待你在浏览器点击 Authorize...</span>
+            </div>
           </div>
-          <div id="repoCheckMsg" class="inline-hint hidden"></div>
         </div>
 
-        <div class="field">
-          <label for="tokenInput">GitHub 专属密钥（Fine-Grained Token）</label>
-          <div class="input-group">
-            <input id="tokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
-            <button id="btnToggleToken" class="btn btn-secondary btn-inline" type="button">显示明文</button>
+        <div id="oauthReposWrap" class="hidden">
+          <div class="row-between" style="margin-bottom:10px;">
+            <strong class="ok-text" id="oauthUserBadge">已授权</strong>
+            <button id="btnRefreshOAuthRepos" class="btn-ghost">刷新仓库列表</button>
           </div>
-        </div>
-
-        <div class="field">
-          <label>选择要挂载的桌面主控（多选时实时共享同一份记忆）</label>
-          <div id="hostSelectorGrid" class="host-grid"></div>
-        </div>
-
-        <div class="actions">
-          <button id="btnStartLogin" class="btn btn-primary">一键登录并挂载选中主控</button>
+          <div class="field">
+            <label>自动发现的个人 Orchestrator 仓库（多选时各自生成独立 /orch-* Skill）</label>
+            <div id="oauthReposList" class="habits-list"></div>
+          </div>
+          <div class="input-group" style="margin-bottom:14px;">
+            <input id="newRepoNameInput" type="text" placeholder="想新建场景仓库？输入如 Orchestrator-Work" autocomplete="off" />
+            <button id="btnCreateRepoFromTpl" class="btn btn-secondary btn-inline">+ 从模板一键建私有库</button>
+          </div>
+          <div class="field">
+            <label>选择要挂载的桌面主控（多选时实时共享记忆）</label>
+            <div id="hostSelectorGrid" class="host-grid"></div>
+          </div>
+          <button id="btnMountOAuthCapsules" class="btn btn-primary" style="width:100%;">连接选中仓库并开始登录引导 →</button>
         </div>
       </div>
+
+      <!-- Secondary: Manual Single-Repo Fine-Grained Token -->
+      <details class="card">
+        <summary class="manual-summary">高级方式：手动填写单仓库地址与 Fine-Grained Token 登录</summary>
+        <div style="margin-top:14px;">
+          <p class="muted">适合仅愿授予单仓库最小权限的场景。密钥仅存内存，绝不落盘。</p>
+          <div class="field">
+            <label for="repoUrl">云端私有仓库地址</label>
+            <div class="input-group">
+              <input id="repoUrl" type="text" placeholder="https://github.com/你的用户名/Orchestrator.git" autocomplete="off" />
+              <button id="btnCheckRepo" class="btn btn-secondary btn-inline">检测仓库</button>
+            </div>
+            <div id="repoCheckMsg" class="inline-hint hidden"></div>
+          </div>
+
+          <div class="field">
+            <label for="tokenInput">GitHub 专属密钥（Fine-Grained Token）</label>
+            <div class="input-group">
+              <input id="tokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
+              <button id="btnToggleToken" class="btn btn-secondary btn-inline" type="button">显示明文</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>选择要挂载的桌面主控</label>
+            <div id="manualHostGrid" class="host-grid"></div>
+          </div>
+
+          <div class="actions">
+            <button id="btnStartLogin" class="btn btn-primary">使用单仓库密钥登录</button>
+          </div>
+        </div>
+      </details>
     </section>
 
     <!-- ==================== PHASE 2B: LOGGING-IN FULLSCREEN WIZARD ==================== -->
@@ -247,6 +296,13 @@
             <button id="btnOpenGuestDir" class="btn-mini btn-mini-accent">打开目录</button>
           </div>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>已连接的个人灵魂仓库（多场景胶囊 · 免重启切换）</h2>
+        </div>
+        <div id="dashCapsulesList" class="habits-list">加载中...</div>
       </div>
 
       <div class="card">
