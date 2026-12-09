@@ -95,23 +95,69 @@ fn load_custom_specs(orch_home: &Path) -> Vec<CustomHarnessSpec> {
     serde_json::from_str::<Vec<CustomHarnessSpec>>(&raw).unwrap_or_default()
 }
 
+fn enriched_path() -> String {
+    let mut parts: Vec<String> = Vec::new();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let h = home_dir();
+        for p in [
+            h.join(".local/bin").to_string_lossy().to_string(),
+            h.join(".cargo/bin").to_string_lossy().to_string(),
+            "/opt/homebrew/bin".to_string(),
+            "/usr/local/bin".to_string(),
+            "/usr/bin".to_string(),
+            "/bin".to_string(),
+        ] {
+            if !parts.contains(&p) {
+                parts.push(p);
+            }
+        }
+        if let Ok(cur) = std::env::var("PATH") {
+            for seg in cur.split(':') {
+                if !seg.is_empty() && !parts.iter().any(|p| p == seg) {
+                    parts.push(seg.to_string());
+                }
+            }
+        }
+        parts.join(":")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("PATH").unwrap_or_default()
+    }
+}
+
 /// Fast non-destructive login status probe for installed CLIs.
 fn check_logged_in(id: &str, bin: &Path) -> bool {
+    let path_env = enriched_path();
     match id {
-        "codex" => Command::new(bin)
-            .args(["login", "status"])
-            .output()
-            .map(|o| {
-                let combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-                .to_lowercase();
-                o.status.success() && combined.contains("logged in")
-            })
-            .unwrap_or(false),
+        "codex" => {
+            let cli_ok = Command::new(bin)
+                .env("PATH", &path_env)
+                .args(["login", "status"])
+                .output()
+                .map(|o| {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                    .to_lowercase();
+                    o.status.success() && combined.contains("logged in")
+                })
+                .unwrap_or(false);
+            if cli_ok {
+                return true;
+            }
+            // Fallback: check ~/.codex/auth.json non-empty
+            home_dir()
+                .join(".codex/auth.json")
+                .metadata()
+                .map(|m| m.len() > 20)
+                .unwrap_or(false)
+        }
         "antigravity" => Command::new(bin)
+            .env("PATH", &path_env)
             .arg("models")
             .output()
             .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
@@ -121,6 +167,7 @@ fn check_logged_in(id: &str, bin: &Path) -> bool {
                 return true;
             }
             Command::new(bin)
+                .env("PATH", &path_env)
                 .args(["auth", "status"])
                 .output()
                 .map(|o| o.status.success())
@@ -466,6 +513,7 @@ fn run_capture(bin: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, 
             cmd.current_dir(dir);
         }
     }
+    cmd.env("PATH", enriched_path());
     cmd.env("PYTHONUTF8", "1");
     let out = cmd
         .args(args)
