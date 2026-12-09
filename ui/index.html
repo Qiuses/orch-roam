@@ -12,7 +12,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="ver">v2.1</span></div>
+          <div class="brand-name">OrchRoam <span class="ver">v2.2</span></div>
           <div class="brand-sub">随身个人 Agent · 零残留跨机漫游</div>
         </div>
       </div>
@@ -147,8 +147,13 @@
           </div>
         </div>
 
+        <div class="field">
+          <label>选择要挂载的桌面主控（多选时实时共享同一份记忆）</label>
+          <div id="hostSelectorGrid" class="host-grid"></div>
+        </div>
+
         <div class="actions">
-          <button id="btnStartLogin" class="btn btn-primary">一键登录</button>
+          <button id="btnStartLogin" class="btn btn-primary">一键登录并挂载选中主控</button>
         </div>
       </div>
     </section>
@@ -230,6 +235,11 @@
         </div>
 
         <div class="path-bar">
+          <span class="meta-label">已挂载的桌面主控与触发方式</span>
+          <div id="dashMountedHosts" class="host-chips"></div>
+        </div>
+
+        <div class="path-bar" style="margin-top:10px;">
           <span class="meta-label">本地临时仓库地址</span>
           <div class="copy-bar">
             <code id="dashGuestDir">-</code>

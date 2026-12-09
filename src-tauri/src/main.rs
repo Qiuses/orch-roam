@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod harnesses;
+mod hosts;
 mod mcp_server;
 mod memory_store;
 mod roam_ops;
@@ -35,9 +36,11 @@ fn check_repo(repo_url: String, token: Option<String>) -> Result<ActionResult, S
 fn mount_guest(
     repo_url: String,
     token: String,
+    selected_hosts: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<ActionResult, String> {
-    let res = roam_ops::mount_guest(&repo_url, &token)?;
+    let list = selected_hosts.unwrap_or_else(|| vec!["workbuddy".to_string()]);
+    let res = roam_ops::mount_guest(&repo_url, &token, &list)?;
     if let Ok(mut guard) = state.token.lock() {
         *guard = Some(token);
     }
@@ -90,7 +93,20 @@ fn launch_harness_auth(harness_id: String, switch_account: bool) -> Result<Strin
 
 #[tauri::command]
 fn restart_workbuddy() -> Result<ActionResult, String> {
-    roam_ops::restart_workbuddy()
+    let mounted: Vec<String> = hosts::discover_hosts()
+        .into_iter()
+        .filter(|h| h.mounted)
+        .map(|h| h.id)
+        .collect();
+    let restarted = hosts::restart_hosts(&mounted);
+    if restarted.is_empty() {
+        return roam_ops::restart_workbuddy();
+    }
+    Ok(ActionResult {
+        ok: true,
+        message: format!("已重启已挂载主控：{}", restarted.join(", ")),
+        detail: restarted.join(","),
+    })
 }
 
 #[tauri::command]

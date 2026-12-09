@@ -123,6 +123,7 @@ function renderFromStatus(st) {
     $("dashGuestDir").textContent = st.guest_dir;
     startDurationTicker(st.started_at_ms);
 
+    renderMountedHosts(st.hosts || []);
     renderSubHarnesses(st.sub_harnesses || []);
     loadHabitsList();
     return;
@@ -133,6 +134,7 @@ function renderFromStatus(st) {
   clearInterval(durationTimer);
   pill.textContent = "未登录";
   pill.className = "pill pill-idle";
+  renderHostSelector(st.hosts || []);
   showPhase("login");
 }
 
@@ -258,19 +260,32 @@ $("btnStartLogin").addEventListener("click", async () => {
     showToast("请填写私有仓库地址与专属密钥", true);
     return;
   }
+  const selectedHosts = Array.from(document.querySelectorAll('input[name="hostSelect"]:checked')).map(
+    (el) => el.value
+  );
+  if (selectedHosts.length === 0) {
+    showToast("请至少勾选一个要挂载的桌面主控", true);
+    return;
+  }
+  const needsWbApproval = selectedHosts.includes("workbuddy");
   enterWizardStep(1);
   try {
-    await invoke("mount_guest", { repoUrl, token });
+    await invoke("mount_guest", { repoUrl, token, selectedHosts });
     $("tokenInput").value = "";
-    // Auto-advance to Step 2: restart WorkBuddy
     enterWizardStep(2);
     try {
       const r = await invoke("restart_workbuddy");
       showToast(r.message);
-      // Auto-advance to Step 3 if restart succeeded!
-      enterWizardStep(3);
+      if (needsWbApproval) {
+        enterWizardStep(3);
+      } else {
+        await invoke("complete_login");
+        wizardStep = 0;
+        showToast("所有已选主控已完成挂载，无需额外审批，直接进入主面板！");
+        await refreshStatus();
+      }
     } catch (e) {
-      $("wiz2Text").textContent = `${e}（重启完成后请点击下方按钮继续）`;
+      $("wiz2Text").textContent = `${e}（请手动重启已勾选的桌面软件后点击下一步）`;
     }
   } catch (e) {
     wizardStep = 0;
@@ -289,7 +304,16 @@ $("btnWizRestart").addEventListener("click", async () => {
   }
 });
 
-$("btnWizStep2Done").addEventListener("click", () => enterWizardStep(3));
+$("btnWizStep2Done").addEventListener("click", async () => {
+  const st = await invoke("get_status");
+  if (st.needs_workbuddy_approval) {
+    enterWizardStep(3);
+  } else {
+    await invoke("complete_login");
+    wizardStep = 0;
+    await refreshStatus();
+  }
+});
 
 $("btnWizStep3Done").addEventListener("click", async () => {
   stopApprovalPoll();
@@ -336,6 +360,34 @@ $("btnCopyGuestPrompt").addEventListener("click", async () => {
 });
 $("btnRefreshDash").addEventListener("click", refreshStatus);
 $("btnRefreshHabits").addEventListener("click", loadHabitsList);
+
+function renderHostSelector(hosts) {
+  const grid = $("hostSelectorGrid");
+  if (!grid || grid.dataset.rendered === "1") return;
+  grid.dataset.rendered = "1";
+  grid.innerHTML = hosts
+    .map((h) => {
+      const checked = h.detected && (h.id === "workbuddy" || h.id === "antigravity") ? "checked" : "";
+      const tag = h.detected ? `<span class="ok-text" style="font-size:11px;">已检测</span>` : `<span class="off-text" style="font-size:11px;">未检测到</span>`;
+      return `<label class="host-opt">
+        <input type="checkbox" name="hostSelect" value="${escapeHtml(h.id)}" ${checked} />
+        <div class="host-opt-body">
+          <div class="host-opt-title"><span>${escapeHtml(h.display_name)}</span>${tag}</div>
+          <span class="host-opt-sub">触发：<code>${escapeHtml(h.trigger_hint)}</code></span>
+        </div>
+      </label>`;
+    })
+    .join("");
+}
+
+function renderMountedHosts(hosts) {
+  const wrap = $("dashMountedHosts");
+  if (!wrap) return;
+  const active = hosts.filter((h) => h.mounted);
+  wrap.innerHTML = active
+    .map((h) => `<span class="host-chip">${escapeHtml(h.display_name)} · ${escapeHtml(h.trigger_hint)}</span>`)
+    .join("");
+}
 
 function renderSubHarnesses(list) {
   const grid = $("subHarnessGrid");

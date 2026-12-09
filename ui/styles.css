@@ -269,3 +269,20 @@ input:focus { border-color: var(--green); }
   border: none; background: var(--red-bg); color: var(--red);
   border-radius: 6px; padding: 4px 8px; font-size: 11.5px; font-weight: 600; cursor: pointer;
 }
+
+.host-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.host-opt {
+  display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px;
+  border-radius: 10px; border: 1px solid var(--border); background: var(--surface-soft);
+  cursor: pointer; transition: border-color 0.15s ease;
+}
+.host-opt:has(input:checked) { border-color: var(--green); background: var(--green-bg); }
+.host-opt input { margin-top: 3px; accent-color: var(--green); }
+.host-opt-body { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+.host-opt-title { font-size: 13px; font-weight: 650; display: flex; justify-content: space-between; align-items: center; }
+.host-opt-sub { font-size: 11px; color: var(--muted); }
+.host-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.host-chip {
+  font-size: 12px; padding: 4px 10px; border-radius: 999px;
+  background: var(--green-bg); color: var(--green); font-weight: 600;
+}

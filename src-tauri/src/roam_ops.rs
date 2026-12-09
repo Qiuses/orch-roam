@@ -1,9 +1,10 @@
 use crate::harnesses::{discover_sub_harnesses, SubHarnessInfo};
+use crate::hosts::{self, HostInfo};
 use crate::memory_store;
 use arboard::Clipboard;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -21,6 +22,8 @@ pub struct SessionMeta {
     pub started_at_ms: i64,
     pub started_at_iso: String,
     pub login_completed: bool,
+    #[serde(default)]
+    pub mounted_hosts: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -28,6 +31,9 @@ pub struct AppStatus {
     pub onboarded: bool,
     pub mounted: bool,
     pub login_completed: bool,
+    pub hosts: Vec<HostInfo>,
+    pub mounted_hosts: Vec<String>,
+    pub needs_workbuddy_approval: bool,
     pub repo_name: String,
     pub repo_url: String,
     pub repo_size_bytes: u64,
@@ -287,9 +293,16 @@ pub fn detect_repo_url_from_git(orch_dir: &Path) -> String {
 
 pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
     let mcp_path = mcp_json_path();
-    let mounted_dir = get_mounted_orch_dir(&mcp_path);
-    let mounted = mounted_dir.is_some();
-    let guest_dir = mounted_dir.unwrap_or_else(default_guest_dir);
+    let all_hosts = hosts::discover_hosts();
+    let mounted_hosts: Vec<String> = all_hosts
+        .iter()
+        .filter(|h| h.mounted)
+        .map(|h| h.id.clone())
+        .collect();
+    let mounted = !mounted_hosts.is_empty();
+    let guest_dir = hosts::get_mounted_orch_dir_any()
+        .or_else(|| get_mounted_orch_dir(&mcp_path))
+        .unwrap_or_else(default_guest_dir);
     let meta = read_session_meta();
 
     let repo_url = meta
@@ -311,7 +324,8 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
     let started_at_ms = meta.as_ref().map(|m| m.started_at_ms).unwrap_or(0);
     let started_at_iso = meta.as_ref().map(|m| m.started_at_iso.clone()).unwrap_or_default();
     let login_completed = mounted && meta.as_ref().map(|m| m.login_completed).unwrap_or(true);
-    let mcp_approved = mounted && is_mcp_approved_since(started_at_ms);
+    let needs_workbuddy_approval = mounted_hosts.iter().any(|h| h == "workbuddy");
+    let mcp_approved = mounted && (!needs_workbuddy_approval || is_mcp_approved_since(started_at_ms));
 
     let size_bytes = if mounted && guest_dir.exists() {
         dir_size_bytes(&guest_dir)
@@ -324,11 +338,18 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
         vec![]
     };
     let wb = detect_workbuddy_app();
+    let primary_host = mounted_hosts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "workbuddy".to_string());
 
     AppStatus {
         onboarded: is_onboarded() || mounted,
         mounted,
         login_completed,
+        hosts: all_hosts,
+        mounted_hosts,
+        needs_workbuddy_approval,
         repo_name,
         repo_url,
         repo_size_bytes: size_bytes,
@@ -345,7 +366,7 @@ pub fn collect_status(has_in_memory_token: bool) -> AppStatus {
         has_git: find_cli("git").is_some(),
         has_agy: find_cli("agy").is_some(),
         has_codex: find_cli("codex").is_some(),
-        sub_harnesses: discover_sub_harnesses(&guest_dir, "workbuddy"),
+        sub_harnesses: discover_sub_harnesses(&guest_dir, &primary_host),
         has_in_memory_token,
         dirty_files,
         platform: std::env::consts::OS.to_string(),
@@ -451,7 +472,11 @@ pub fn remove_dedicated_skill() {
     }
 }
 
-pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> {
+pub fn mount_guest(
+    repo_url: &str,
+    token: &str,
+    selected_hosts: &[String],
+) -> Result<ActionResult, String> {
     let repo_url = repo_url.trim();
     let token = token.trim();
     if repo_url.is_empty() {
@@ -460,6 +485,11 @@ pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> 
     if token.is_empty() {
         return Err("请填写你的 GitHub Fine-Grained Token".to_string());
     }
+    let targets: Vec<String> = if selected_hosts.is_empty() {
+        vec!["workbuddy".to_string()]
+    } else {
+        selected_hosts.to_vec()
+    };
 
     let guest_dir = default_guest_dir();
     if guest_dir.exists() {
@@ -492,45 +522,12 @@ pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> 
         return Err(format!("拉取仓库失败（请核对仓库地址拼写与 Token 权限）：\n{}", stderr));
     }
 
-    // Mount ONLY `my-orchestrator` pointing to this native binary with `--mcp-stdio`
-    let mcp_path = mcp_json_path();
-    if let Some(parent) = mcp_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建 ~/.workbuddy 目录失败: {}", e))?;
-    }
-    let backup_path = std::env::temp_dir().join("orch-roam-mcp-backup.json");
-    let mut data: Value = if mcp_path.is_file() {
-        if !backup_path.exists() {
-            let _ = fs::copy(&mcp_path, &backup_path);
-        }
-        let raw = fs::read_to_string(&mcp_path).map_err(|e| format!("读取 mcp.json 失败: {}", e))?;
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
-
     let exe_path = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {}", e))?;
-    if !data.is_object() {
-        data = json!({});
-    }
-    let obj = data.as_object_mut().unwrap();
-    if !obj.contains_key("mcpServers") || !obj["mcpServers"].is_object() {
-        obj.insert("mcpServers".to_string(), json!({}));
-    }
-    let servers = obj.get_mut("mcpServers").unwrap().as_object_mut().unwrap();
-    servers.insert(
-        SERVER_KEY.to_string(),
-        json!({
-            "type": "stdio",
-            "command": exe_path.to_string_lossy(),
-            "args": ["--mcp-stdio", "--host", "workbuddy", "--orch-home", guest_dir.to_string_lossy()]
-        }),
-    );
-
-    let pretty = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())? + "\n";
-    fs::write(&mcp_path, pretty).map_err(|e| format!("写入 mcp.json 失败: {}", e))?;
-
     let repo_name = parse_repo_name(repo_url);
-    install_dedicated_skill(&repo_name, &guest_dir)?;
+
+    for h in &targets {
+        hosts::mount_host(h, &exe_path, &guest_dir, &repo_name)?;
+    }
 
     let now_local: DateTime<Local> = Local::now();
     let meta = SessionMeta {
@@ -540,6 +537,7 @@ pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> 
         started_at_ms: Utc::now().timestamp_millis(),
         started_at_iso: now_local.format("%Y-%m-%d %H:%M:%S").to_string(),
         login_completed: false,
+        mounted_hosts: targets.clone(),
     };
     write_session_meta(&meta)?;
     let _ = mark_onboarded(true);
@@ -547,7 +545,12 @@ pub fn mount_guest(repo_url: &str, token: &str) -> Result<ActionResult, String> 
 
     Ok(ActionResult {
         ok: true,
-        message: format!("已拉取 {} 并安装专用 MCP 与 /{} Skill，进入引导步骤！", repo_name, SKILL_NAME),
+        message: format!(
+            "已拉取 {} 并挂载到 {} 个主控（{}）！",
+            repo_name,
+            targets.len(),
+            targets.join(", ")
+        ),
         detail: guest_dir.to_string_lossy().to_string(),
     })
 }
@@ -867,26 +870,30 @@ pub fn leave_guest(
         pushed = true;
     }
 
-    let cleaned_chats = clean_workbuddy_conversations(
+    let mounted_hosts: Vec<String> = hosts::discover_hosts()
+        .into_iter()
+        .filter(|h| h.mounted)
+        .map(|h| h.id)
+        .collect();
+    let started_ms = meta.as_ref().map(|m| m.started_at_ms).unwrap_or(0);
+    let repo_name_str = meta.as_ref().map(|m| m.repo_name.as_str()).unwrap_or("");
+
+    let mut cleaned_chats = 0usize;
+    if mounted_hosts.iter().any(|h| h == "workbuddy") {
+        cleaned_chats += clean_workbuddy_conversations(clean_chat_mode, started_ms, repo_name_str);
+    }
+    cleaned_chats += hosts::clean_extra_host_conversations(
+        &mounted_hosts,
         clean_chat_mode,
-        meta.as_ref().map(|m| m.started_at_ms).unwrap_or(0),
-        meta.as_ref().map(|m| m.repo_name.as_str()).unwrap_or(""),
+        started_ms,
+        repo_name_str,
     );
 
+    let had_claude = mounted_hosts.iter().any(|h| h == "claude");
     if !keep_mcp_and_skill {
-        if mcp_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&mcp_path) {
-                if let Ok(mut data) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(servers) = data.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-                        servers.remove(SERVER_KEY);
-                    }
-                    if let Ok(pretty) = serde_json::to_string_pretty(&data) {
-                        let _ = fs::write(&mcp_path, pretty + "\n");
-                    }
-                }
-            }
+        for h in hosts::all_host_ids() {
+            hosts::unmount_host(h);
         }
-        remove_dedicated_skill();
     }
 
     let backup_path = std::env::temp_dir().join("orch-roam-mcp-backup.json");
@@ -921,10 +928,13 @@ pub fn leave_guest(
     if cleaned_chats > 0 {
         summary.push(format!("已清理 {} 条本地 Orchestrator 对话记录", cleaned_chats));
     }
+    if had_claude && clean_chat_mode != "keep" {
+        summary.push("Claude Desktop 对话存在云端需手动删除".to_string());
+    }
     if keep_mcp_and_skill {
-        summary.push("已按要求保留专用 MCP 与 /my-orch Skill".to_string());
+        summary.push("已保留各主控专用 MCP 与 Skill".to_string());
     } else {
-        summary.push("已卸载专用 MCP、/my-orch Skill 并销毁本地临时目录".to_string());
+        summary.push("已从所有已挂载主控卸载 MCP 与 Skill 并销毁本地临时目录".to_string());
     }
 
     Ok(ActionResult {
