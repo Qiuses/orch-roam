@@ -17,9 +17,19 @@ struct AppState {
 }
 
 #[tauri::command]
-fn get_status(state: State<'_, AppState>) -> AppStatus {
+async fn get_status(state: State<'_, AppState>) -> Result<AppStatus, String> {
     let has_tok = state.token.lock().map(|g| g.is_some()).unwrap_or(false);
-    roam_ops::collect_status(has_tok)
+    tauri::async_runtime::spawn_blocking(move || roam_ops::collect_status(has_tok))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn check_mcp_approval() -> bool {
+    let since = roam_ops::read_session_meta()
+        .map(|m| m.started_at_ms)
+        .unwrap_or(0);
+    roam_ops::is_mcp_approved_since(since)
 }
 
 #[tauri::command]
@@ -28,19 +38,26 @@ fn set_onboarded(done: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn check_repo(repo_url: String, token: Option<String>) -> Result<ActionResult, String> {
-    roam_ops::check_repo(&repo_url, token.as_deref())
+async fn check_repo(repo_url: String, token: Option<String>) -> Result<ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || roam_ops::check_repo(&repo_url, token.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mount_guest(
+async fn mount_guest(
     repo_url: String,
     token: String,
     selected_hosts: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<ActionResult, String> {
     let list = selected_hosts.unwrap_or_else(|| vec!["workbuddy".to_string()]);
-    let res = roam_ops::mount_guest(&repo_url, &token, &list)?;
+    let tok_clone = token.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        roam_ops::mount_guest(&repo_url, &tok_clone, &list)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if let Ok(mut guard) = state.token.lock() {
         *guard = Some(token);
     }
@@ -53,8 +70,12 @@ fn complete_login() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn cancel_login(state: State<'_, AppState>) -> Result<ActionResult, String> {
-    let res = roam_ops::leave_guest(false, false, "keep", None)?;
+async fn cancel_login(state: State<'_, AppState>) -> Result<ActionResult, String> {
+    let res = tauri::async_runtime::spawn_blocking(|| {
+        roam_ops::leave_guest(false, false, "keep", None)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if let Ok(mut guard) = state.token.lock() {
         *guard = None;
     }
@@ -92,21 +113,25 @@ fn launch_harness_auth(harness_id: String, switch_account: bool) -> Result<Strin
 }
 
 #[tauri::command]
-fn restart_workbuddy() -> Result<ActionResult, String> {
-    let mounted: Vec<String> = hosts::discover_hosts()
-        .into_iter()
-        .filter(|h| h.mounted)
-        .map(|h| h.id)
-        .collect();
-    let restarted = hosts::restart_hosts(&mounted);
-    if restarted.is_empty() {
-        return roam_ops::restart_workbuddy();
-    }
-    Ok(ActionResult {
-        ok: true,
-        message: format!("已重启已挂载主控：{}", restarted.join(", ")),
-        detail: restarted.join(","),
+async fn restart_workbuddy() -> Result<ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mounted: Vec<String> = hosts::discover_hosts()
+            .into_iter()
+            .filter(|h| h.mounted)
+            .map(|h| h.id)
+            .collect();
+        let restarted = hosts::restart_hosts(&mounted);
+        if restarted.is_empty() {
+            return roam_ops::restart_workbuddy();
+        }
+        Ok(ActionResult {
+            ok: true,
+            message: format!("已重启已挂载主控：{}", restarted.join(", ")),
+            detail: restarted.join(","),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -134,7 +159,7 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn leave_guest(
+async fn leave_guest(
     push_to_cloud: bool,
     keep_mcp_and_skill: bool,
     clean_chat_mode: String,
@@ -145,12 +170,16 @@ fn leave_guest(
     let effective = token_override
         .filter(|s| !s.trim().is_empty())
         .or(stored);
-    let res = roam_ops::leave_guest(
-        push_to_cloud,
-        keep_mcp_and_skill,
-        &clean_chat_mode,
-        effective.as_deref(),
-    )?;
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        roam_ops::leave_guest(
+            push_to_cloud,
+            keep_mcp_and_skill,
+            &clean_chat_mode,
+            effective.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if let Ok(mut guard) = state.token.lock() {
         *guard = None;
     }
@@ -160,6 +189,10 @@ fn leave_guest(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--mcp-stdio") {
+        // Hard fork-bomb guard: if spawned recursively by a sub-CLI we invoked, exit immediately.
+        if std::env::var("ORCH_ROAM_NO_RECURSION").is_ok() {
+            return;
+        }
         let mut orch_home = roam_ops::default_guest_dir();
         let mut host = "workbuddy".to_string();
         for i in 0..args.len() {
@@ -183,6 +216,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            check_mcp_approval,
             set_onboarded,
             check_repo,
             mount_guest,

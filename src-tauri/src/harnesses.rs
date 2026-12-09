@@ -127,58 +127,33 @@ fn enriched_path() -> String {
     }
 }
 
-/// Fast non-destructive login status probe for installed CLIs.
-fn check_logged_in(id: &str, bin: &Path) -> bool {
-    let path_env = enriched_path();
+/// Fast zero-subprocess (file-based) login status probe — NEVER spawns CLIs that might
+/// re-load MCP configs and cause recursive fork bombs!
+fn check_logged_in(id: &str, _bin: &Path) -> bool {
+    let h = home_dir();
     match id {
         "codex" => {
-            let cli_ok = Command::new(bin)
-                .env("PATH", &path_env)
-                .args(["login", "status"])
-                .output()
-                .map(|o| {
-                    let combined = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&o.stdout),
-                        String::from_utf8_lossy(&o.stderr)
-                    )
-                    .to_lowercase();
-                    o.status.success() && combined.contains("logged in")
-                })
-                .unwrap_or(false);
-            if cli_ok {
-                return true;
-            }
-            // Fallback: check ~/.codex/auth.json non-empty
-            home_dir()
-                .join(".codex/auth.json")
+            h.join(".codex/auth.json")
                 .metadata()
                 .map(|m| m.len() > 20)
                 .unwrap_or(false)
+                || std::env::var("OPENAI_API_KEY").is_ok()
         }
-        "antigravity" => Command::new(bin)
-            .env("PATH", &path_env)
-            .arg("models")
-            .output()
-            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-            .unwrap_or(false),
+        "antigravity" => {
+            // Antigravity stores user state/config under ~/.gemini/antigravity or ~/.gemini/config
+            h.join(".gemini/antigravity").is_dir() || h.join(".gemini/config").is_dir()
+        }
         "claude" => {
-            if home_dir().join(".claude.json").is_file() || std::env::var("ANTHROPIC_API_KEY").is_ok() {
-                return true;
-            }
-            Command::new(bin)
-                .env("PATH", &path_env)
-                .args(["auth", "status"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+            h.join(".claude.json").is_file()
+                || h.join(".claude").is_dir()
+                || std::env::var("ANTHROPIC_API_KEY").is_ok()
         }
         "opencode" => {
-            home_dir().join(".local/share/opencode/auth.json").is_file()
-                || home_dir().join(".config/opencode/opencode.json").is_file()
+            h.join(".local/share/opencode/auth.json").is_file()
+                || h.join(".config/opencode/opencode.json").is_file()
         }
         "gemini" => {
-            home_dir().join(".gemini/oauth_creds.json").is_file()
+            h.join(".gemini/oauth_creds.json").is_file()
                 || std::env::var("GEMINI_API_KEY").is_ok()
         }
         _ => true,
@@ -515,6 +490,8 @@ fn run_capture(bin: &Path, args: &[&str], cwd: Option<&Path>) -> Result<String, 
     }
     cmd.env("PATH", enriched_path());
     cmd.env("PYTHONUTF8", "1");
+    cmd.env("ORCH_ROAM_NO_RECURSION", "1");
+    cmd.env("CODEX_MCP_IGNORE_USER_CONFIG", "1");
     let out = cmd
         .args(args)
         .output()

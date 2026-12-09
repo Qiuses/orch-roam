@@ -162,13 +162,16 @@ function enterWizardStep(step) {
   }
 }
 
+let approvalPollInFlight = false;
 function startApprovalPolling() {
   stopApprovalPoll();
+  approvalPollInFlight = false;
   approvalPollTimer = setInterval(async () => {
+    if (approvalPollInFlight) return;
+    approvalPollInFlight = true;
     try {
-      const st = await invoke("get_status");
-      statusData = st;
-      if (st.mcp_approved) {
+      const approved = await invoke("check_mcp_approval");
+      if (approved) {
         stopApprovalPoll();
         $("wiz3DetectText").textContent = "✅ 已自动检测到 WorkBuddy 信任 my-orchestrator！正在进入已登录界面...";
         await invoke("complete_login");
@@ -176,7 +179,10 @@ function startApprovalPolling() {
         showToast("已自动完成登录验证，欢迎使用你的专属 Orchestrator！");
         await refreshStatus();
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      approvalPollInFlight = false;
+    }
   }, 1500);
 }
 

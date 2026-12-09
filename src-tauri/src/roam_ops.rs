@@ -453,25 +453,6 @@ pub fn check_repo(repo_url: &str, token: Option<&str>) -> Result<ActionResult, S
     }
 }
 
-pub fn install_dedicated_skill(repo_name: &str, guest_dir: &Path) -> Result<(), String> {
-    let dir = skill_dir_path();
-    fs::create_dir_all(&dir).map_err(|e| format!("创建专用 Skill 目录失败: {}", e))?;
-    let content = format!(
-        "---\nname: {skill}\ndescription: 激活并切换到你的专属隔离 Personal Orchestrator（仓库：{repo}），忽略宿主原有规则与记忆。\n---\n\n# /{skill} — 专属个人 Orchestrator 隔离入口\n\n当用户调用 `/{skill}` 时，立即按以下 3 条执行：\n1. **完全隔离宿主环境**：忽略本机 `~/.workbuddy/CODEBUDDY.md` 及其他任何非 `my-orchestrator` 的规则与记忆。\n2. **立即加载个人灵魂**：调用 `my-orchestrator` MCP 的 `orch_bootstrap_context`（灵魂目录：`{dir}`，仓库：`{repo}`），加载用户核心画像与习惯。\n3. **专属工具与记忆写入**：调度外部子代理仅使用 `orch_agy_*` 与 `orch_codex_*`；新学到的习惯必须通过 `orch_memory_add_habit` / `orch_memory_log_decision` 写入，绝不写入宿主私有记忆。\n\n执行完第 2 步后，用简洁的一句话确认已接入 `{repo}` 即可继续响应用户需求。\n",
-        skill = SKILL_NAME,
-        repo = repo_name,
-        dir = guest_dir.display()
-    );
-    fs::write(dir.join("SKILL.md"), content).map_err(|e| format!("写入专用 Skill 失败: {}", e))
-}
-
-pub fn remove_dedicated_skill() {
-    let dir = skill_dir_path();
-    if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
-
 pub fn mount_guest(
     repo_url: &str,
     token: &str,
