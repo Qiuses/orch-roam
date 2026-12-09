@@ -24,6 +24,7 @@ pub struct DeviceFlowPoll {
     pub status: String,
     pub access_token: Option<String>,
     pub message: String,
+    pub retry_after: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +290,7 @@ pub fn start_device_flow() -> Result<DeviceFlowStart, String> {
 
 pub fn poll_device_flow(device_code: &str) -> Result<DeviceFlowPoll, String> {
     let resp = ureq::post("https://github.com/login/oauth/access_token")
+        .timeout(std::time::Duration::from_secs(15))
         .set("Accept", "application/json")
         .set("User-Agent", "OrchRoam/3.0")
         .send_form(&[
@@ -305,30 +307,39 @@ pub fn poll_device_flow(device_code: &str) -> Result<DeviceFlowPoll, String> {
             status: "authorized".to_string(),
             access_token: Some(tok.to_string()),
             message: "GitHub 授权成功！".to_string(),
+            retry_after: None,
         });
     }
 
     let err = resp.get("error").and_then(|v| v.as_str()).unwrap_or("authorization_pending");
+    let server_interval = resp.get("interval").and_then(|v| v.as_u64());
     match err {
         "authorization_pending" => Ok(DeviceFlowPoll {
             status: "pending".to_string(),
             access_token: None,
             message: "等待浏览器确认授权...".to_string(),
+            retry_after: server_interval,
         }),
-        "slow_down" => Ok(DeviceFlowPoll {
-            status: "slow_down".to_string(),
-            access_token: None,
-            message: "等待授权中...".to_string(),
-        }),
+        "slow_down" => {
+            let next_sec = server_interval.unwrap_or(10);
+            Ok(DeviceFlowPoll {
+                status: "slow_down".to_string(),
+                access_token: None,
+                message: format!("正在同步 GitHub 授权状态（{}秒后重试）...", next_sec + 1),
+                retry_after: Some(next_sec),
+            })
+        }
         "expired_token" => Ok(DeviceFlowPoll {
             status: "expired".to_string(),
             access_token: None,
             message: "配对码已过期，请重新点击登录".to_string(),
+            retry_after: None,
         }),
         "access_denied" => Ok(DeviceFlowPoll {
             status: "denied".to_string(),
             access_token: None,
             message: "已取消授权".to_string(),
+            retry_after: None,
         }),
         other => Err(format!("GitHub 登录返回错误：{}", other)),
     }

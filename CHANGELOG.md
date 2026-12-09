@@ -1,5 +1,9 @@
 # Changelog
 
+## v3.0.1 (2026-12-09)
+- **修复 GitHub 一键授权卡在「等待授权中...」**：遵循 RFC 8628 Device Flow 规范，将固定 5 秒 `setInterval` 改为带 `+1s` 防限频缓冲的动态递归 `setTimeout`，并在收到 GitHub `slow_down` 时自动按服务端返回的 `interval` 退避，彻底解决授权完成后收不到 Token 的问题。
+- **新增「我已授权，立即检测」按钮**与 15 秒 HTTP 超时保护，单次网络波动不再中断轮询。
+
 ## v3.0.0 (2026-12-09)
 - **GitHub 一键授权登录（OAuth Device Flow）**：彻底告别繁琐的手动生成 Fine-Grained Token！在 App 内点击「使用 GitHub 一键登录」，复制 8 位授权码并在浏览器点击 Authorize 即可自动完成安全登录（传统手动 Token 方式保留在折叠区「高级 / 手动 Token 登录」中）。
 - **自动扫描全部灵魂库 + 一键从模板新建私有库**：登录 GitHub 后自动扫描你账号下所有 Orchestrator 仓库（自动识别含 `PROFILE.md` / `memory/habits.md` 或命名匹配 `orch` / `orchestrator` 的仓库），支持多选一键挂载，并可在 App 内直接一键基于 `Qiuses/orchestrator-template` 创建新的场景私有库。

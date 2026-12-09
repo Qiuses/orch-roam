@@ -312,12 +312,53 @@ async function runMountWizard(mountFn, selectedHosts) {
 
 // ==================== GITHUB OAUTH DEVICE FLOW ====================
 let oauthPollTimer = null;
+let oauthPollBusy = false;
+let oauthIntervalSec = 6;
+let oauthSessionId = 0;
 let oauthState = { deviceCode: "", userCode: "", url: "", username: "", repos: [] };
 
 function stopOAuthPoll() {
+  oauthSessionId += 1;
   if (oauthPollTimer) {
-    clearInterval(oauthPollTimer);
+    clearTimeout(oauthPollTimer);
     oauthPollTimer = null;
+  }
+  oauthPollBusy = false;
+}
+
+async function runOAuthPollTick(sessionId) {
+  if (sessionId !== oauthSessionId || !oauthState.deviceCode) return;
+  if (oauthPollBusy) return;
+  oauthPollBusy = true;
+  try {
+    const poll = await invoke("github_device_poll", { deviceCode: oauthState.deviceCode });
+    if (sessionId !== oauthSessionId) return;
+    $("oauthPollStatus").textContent = poll.message;
+    if (poll.status === "authorized") {
+      stopOAuthPoll();
+      $("oauthPendingWrap").classList.add("hidden");
+      $("oauthReposWrap").classList.remove("hidden");
+      await loadOAuthRepos();
+      return;
+    } else if (poll.status === "expired" || poll.status === "denied") {
+      stopOAuthPoll();
+      showToast(poll.message, true);
+      $("oauthPendingWrap").classList.add("hidden");
+      $("oauthIdleWrap").classList.remove("hidden");
+      return;
+    } else if (poll.status === "slow_down") {
+      oauthIntervalSec = poll.retry_after ? poll.retry_after + 1 : oauthIntervalSec + 6;
+    } else if (poll.retry_after && poll.retry_after + 1 > oauthIntervalSec) {
+      oauthIntervalSec = poll.retry_after + 1;
+    }
+  } catch (e) {
+    if (sessionId !== oauthSessionId) return;
+    $("oauthPollStatus").textContent = `网络波动（${String(e)}），${oauthIntervalSec}秒后自动重试...`;
+  } finally {
+    oauthPollBusy = false;
+  }
+  if (sessionId === oauthSessionId) {
+    oauthPollTimer = setTimeout(() => runOAuthPollTick(sessionId), oauthIntervalSec * 1000);
   }
 }
 
@@ -327,41 +368,19 @@ $("btnGithubOAuth").addEventListener("click", async () => {
   btn.textContent = "正在请求 GitHub 配对码...";
   try {
     const start = await invoke("github_device_start");
+    stopOAuthPoll();
     oauthState.deviceCode = start.device_code;
     oauthState.userCode = start.user_code;
     oauthState.url = start.verification_uri;
+    oauthIntervalSec = Math.max(6, (start.interval || 5) + 1);
     $("oauthUserCode").textContent = start.user_code;
+    $("oauthPollStatus").textContent = "正在等待你在浏览器点击 Authorize...";
     $("oauthIdleWrap").classList.add("hidden");
     $("oauthPendingWrap").classList.remove("hidden");
     showToast("已复制配对码并打开 GitHub，粘贴授权即可！");
 
-    const intervalMs = Math.max(5, start.interval || 5) * 1000;
-    stopOAuthPoll();
-    let busy = false;
-    oauthPollTimer = setInterval(async () => {
-      if (busy) return;
-      busy = true;
-      try {
-        const poll = await invoke("github_device_poll", { deviceCode: oauthState.deviceCode });
-        $("oauthPollStatus").textContent = poll.message;
-        if (poll.status === "authorized") {
-          stopOAuthPoll();
-          $("oauthPendingWrap").classList.add("hidden");
-          $("oauthReposWrap").classList.remove("hidden");
-          await loadOAuthRepos();
-        } else if (poll.status === "expired" || poll.status === "denied") {
-          stopOAuthPoll();
-          showToast(poll.message, true);
-          $("oauthPendingWrap").classList.add("hidden");
-          $("oauthIdleWrap").classList.remove("hidden");
-        }
-      } catch (e) {
-        stopOAuthPoll();
-        showToast(String(e), true);
-      } finally {
-        busy = false;
-      }
-    }, intervalMs);
+    const sid = oauthSessionId;
+    oauthPollTimer = setTimeout(() => runOAuthPollTick(sid), oauthIntervalSec * 1000);
   } catch (e) {
     showToast(String(e), true);
   } finally {
@@ -372,6 +391,15 @@ $("btnGithubOAuth").addEventListener("click", async () => {
 
 $("btnCopyOAuthCode").addEventListener("click", () => copyText(oauthState.userCode, "已复制配对码：" + oauthState.userCode));
 $("btnOpenOAuthUrl").addEventListener("click", () => openUrl(oauthState.url || "https://github.com/login/device"));
+$("btnManualPollOAuth").addEventListener("click", () => {
+  if (!oauthState.deviceCode || oauthPollBusy) return;
+  if (oauthPollTimer) {
+    clearTimeout(oauthPollTimer);
+    oauthPollTimer = null;
+  }
+  $("oauthPollStatus").textContent = "正在立即向 GitHub 核验授权状态...";
+  runOAuthPollTick(oauthSessionId);
+});
 $("btnCancelOAuth").addEventListener("click", () => {
   stopOAuthPoll();
   $("oauthPendingWrap").classList.add("hidden");
