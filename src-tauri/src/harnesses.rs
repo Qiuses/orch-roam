@@ -255,15 +255,6 @@ pub fn discover_sub_harnesses(orch_home: &Path, current_host: &str) -> Vec<SubHa
             "https://opencode.ai",
             "https://opencode.ai",
         ),
-        (
-            "gemini",
-            "Gemini CLI",
-            "gemini",
-            false,
-            "大上下文资料分析与轻量命令行任务",
-            "https://github.com/google-gemini/gemini-cli",
-            "https://aistudio.google.com",
-        ),
     ];
 
     let mut out = Vec::new();

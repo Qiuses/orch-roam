@@ -237,6 +237,8 @@ pub fn push_memory_via_api(orch_dir: &Path, token: &str) -> Result<usize, String
 
     let mut uploaded = 0usize;
     for rel in [
+        "capsule.json",
+        "orchestration.json",
         "memory/events.jsonl",
         "memory/habits.md",
         "memory/decisions.jsonl",

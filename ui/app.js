@@ -1,49 +1,79 @@
 const invoke = window.__TAURI__?.core?.invoke;
+const listen = window.__TAURI__?.event?.listen;
 const $ = (id) => document.getElementById(id);
 
-const AI_REPO_PROMPT = `请帮我从公开模板 https://github.com/Qiuses/orchestrator-template 复制创建一个属于我自己的 GitHub 私有仓库（Private），仓库名建议叫 Orchestrator。请使用 gh CLI 或 GitHub 工具完成创建，不要把仓库设为公开，创建完成后把仓库的 HTTPS 地址（https://github.com/<我的用户名>/Orchestrator.git）发给我。`;
-
-const AI_TOKEN_PROMPT = `我已知晓风险。请指导我（或在授权下协助我）在 GitHub 创建一个最小权限 Fine-Grained Personal Access Token：名称为 orchestrator-roam，Repository access 仅限我的私有仓库 Orchestrator，Repository permissions 仅给 Contents: Read and write，其余权限全部保持 No access。请不要将生成后的 Token 明文写入任何本地文件或聊天记录。`;
-
 let statusData = null;
-let wizardStep = 0; // 0 = not in wizard, 1/2/3 = active wizard step
-let approvalPollTimer = null;
+let currentTab = "workbench";
 let durationTimer = null;
+let wbApprovalTimer = null;
+let toastTimer = null;
 
-function showToast(msg, isError = false) {
-  const el = $("toast");
-  el.textContent = msg;
-  el.className = `toast ${isError ? "toast-err" : "toast-ok"}`;
-  clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.add("hidden"), 5500);
+// OAuth state (shared helper for both Login view and Add-Account modal)
+let loginOAuth = { timer: null, busy: false, intervalSec: 6, sid: 0, deviceCode: "", userCode: "", url: "", username: "", repos: [] };
+let addOAuth = { timer: null, busy: false, intervalSec: 6, sid: 0, deviceCode: "", userCode: "", url: "", username: "", repos: [] };
+
+// Pending conflict resolution state
+let pendingAppendCtx = null; // { mode: 'oauth' | 'pat', repoUrls, username, patUrl, patToken, conflicts }
+
+// Orchestration & Memory state
+let currentOrchSlug = "";
+let currentOrchCfg = null;
+let currentMemSlug = "";
+let allHabitsCache = [];
+let apiVaultState = { exists: false, unlocked: true, models: [] };
+let currentApiProvider = "custom";
+
+const API_PRESETS = {
+  openrouter: { provider: "openrouter", id: "or-sonnet", name: "OpenRouter Claude", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4", strengths: "跨家高质量编码与长文写作" },
+  deepseek: { provider: "deepseek", id: "deepseek-r1", name: "DeepSeek R1", url: "https://api.deepseek.com/v1", model: "deepseek-reasoner", strengths: "低成本深度推理与中文分析" },
+  openai: { provider: "openai", id: "gpt-4.1-mini", name: "OpenAI GPT-4.1 Mini", url: "https://api.openai.com/v1", model: "gpt-4.1-mini", strengths: "高速结构化提取与日常批处理" },
+  gemini: { provider: "gemini", id: "gemini-flash", name: "Gemini 2.5 Flash", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", strengths: "超长上下文检索与快速总结" },
+  ollama: { provider: "ollama", id: "ollama-local", name: "本地 Ollama", url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:14b", strengths: "完全离线本地推理，零隐私外泄" },
+};
+
+// ==================== HELPERS ====================
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
-async function copyText(text, label = "已复制到剪贴板") {
+function showToast(msg, isErr = false) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.className = isErr ? "toast toast-err" : "toast";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 3400);
+}
+
+async function copyText(text, btnEl = null, customToast = null) {
   try {
-    if (invoke) {
-      await invoke("copy_text", { text });
-    } else if (navigator.clipboard) {
-      await navigator.clipboard.writeText(text);
+    if (invoke) await invoke("copy_text", { text });
+    else await navigator.clipboard.writeText(text);
+    if (btnEl) {
+      const orig = btnEl.textContent;
+      btnEl.classList.add("copied");
+      btnEl.textContent = "✓ 已复制";
+      setTimeout(() => {
+        btnEl.classList.remove("copied");
+        btnEl.textContent = orig;
+      }, 1500);
     }
-    showToast(label);
+    if (customToast) showToast(customToast);
   } catch (e) {
-    showToast(String(e), true);
+    showToast("复制失败：" + e, true);
   }
 }
 
 async function openUrl(url) {
   try {
-    await invoke("open_url", { url });
+    if (invoke) await invoke("open_url", { url });
+    else window.open(url, "_blank");
   } catch (e) {
-    showToast(String(e), true);
+    showToast("打开链接失败：" + e, true);
   }
-}
-
-function showPhase(name) {
-  ["onboarding", "login", "wizard", "dashboard"].forEach((p) => {
-    $(`phase-${p}`).classList.toggle("hidden", p !== name);
-  });
-  $("btnOpenGuideTop").classList.toggle("hidden", name === "onboarding" || name === "wizard");
 }
 
 function formatDuration(ms) {
@@ -56,543 +86,435 @@ function formatDuration(ms) {
 }
 
 function startDurationTicker(startedAtMs) {
-  clearInterval(durationTimer);
-  if (!startedAtMs) {
-    $("dashDuration").textContent = "--:--:--";
-    return;
-  }
+  if (durationTimer) clearInterval(durationTimer);
   const tick = () => {
-    $("dashDuration").textContent = formatDuration(Date.now() - startedAtMs);
+    $("dashDuration").textContent = startedAtMs ? formatDuration(Date.now() - startedAtMs) : "00:00:00";
   };
   tick();
   durationTimer = setInterval(tick, 1000);
 }
 
-function stopApprovalPoll() {
-  if (approvalPollTimer) {
-    clearInterval(approvalPollTimer);
-    approvalPollTimer = null;
+function stopWbApprovalWatcher() {
+  if (wbApprovalTimer) {
+    clearInterval(wbApprovalTimer);
+    wbApprovalTimer = null;
   }
 }
 
-async function refreshStatus() {
-  if (!invoke) return;
-  try {
-    statusData = await invoke("get_status");
-    renderFromStatus(statusData);
-  } catch (e) {
-    showToast(String(e), true);
-  }
-}
-
-function renderFromStatus(st) {
-  const pill = $("statusPill");
-
-  if (wizardStep > 0) {
-    pill.textContent = "登录引导中...";
-    pill.className = "pill pill-busy";
-    showPhase("wizard");
+function syncWbApprovalWatcher(hosts) {
+  const wbNeeds = (hosts || []).some((h) => h.id === "workbuddy" && h.status_code === "needs_mcp_approval");
+  if (!wbNeeds) {
+    stopWbApprovalWatcher();
     return;
   }
-
-  if (!st.onboarded && !st.mounted) {
-    pill.textContent = "首次引导";
-    pill.className = "pill pill-idle";
-    showPhase("onboarding");
-    $("ob-welcome").classList.remove("hidden");
-    $("ob-setup").classList.add("hidden");
-    return;
-  }
-
-  if (st.mounted && !st.login_completed) {
-    // Resume wizard at step 3 if user closed mid-login
-    enterWizardStep(3);
-    return;
-  }
-
-  if (st.mounted && st.login_completed) {
-    stopApprovalPoll();
-    pill.textContent = "已登录 · 运行中";
-    pill.className = "pill pill-on";
-    showPhase("dashboard");
-
-    $("dashRepoName").textContent = st.repo_name || "Personal Orchestrator";
-    $("dashSize").textContent = st.repo_size_human || "-";
-    $("dashStartTime").textContent = st.started_at_iso || "已连接";
-    $("dashDirtyCount").textContent = `${(st.dirty_files || []).length} 项`;
-    $("dashGuestDir").textContent = st.guest_dir;
-    startDurationTicker(st.started_at_ms);
-
-    renderMountedHosts(st.hosts || []);
-    renderDashboardCapsules(st.capsules || []);
-    renderSubHarnesses(st.sub_harnesses || []);
-    loadApiVault();
-    loadHabitsList();
-    return;
-  }
-
-  // Unmounted & onboarded -> Login screen
-  stopApprovalPoll();
-  clearInterval(durationTimer);
-  pill.textContent = "未登录";
-  pill.className = "pill pill-idle";
-  renderHostSelector(st.hosts || [], "hostSelectorGrid", "hostSelect");
-  renderHostSelector(st.hosts || [], "manualHostGrid", "manualHostSelect");
-  showPhase("login");
-}
-
-function enterWizardStep(step) {
-  wizardStep = step;
-  $("statusPill").textContent = `登录中 (${step}/3)`;
-  $("statusPill").className = "pill pill-busy";
-  showPhase("wizard");
-
-  [1, 2, 3].forEach((n) => {
-    const el = $(`st-${n}`);
-    el.classList.remove("active", "done");
-    if (n < step) el.classList.add("done");
-    if (n === step) el.classList.add("active");
-    $(`wiz-step-${n}`).classList.toggle("hidden", n !== step);
-  });
-
-  if (step === 1) $("wizTitle").textContent = "第 1 步：拉取私有库并安装专用 MCP 与 Skill";
-  if (step === 2) $("wizTitle").textContent = "第 2 步：重启 WorkBuddy";
-  if (step === 3) {
-    $("wizTitle").textContent = "第 3 步：在 WorkBuddy 信任 my-orchestrator";
-    startApprovalPolling();
-  } else {
-    stopApprovalPoll();
-  }
-}
-
-let approvalPollInFlight = false;
-function startApprovalPolling() {
-  stopApprovalPoll();
-  approvalPollInFlight = false;
-  approvalPollTimer = setInterval(async () => {
-    if (approvalPollInFlight) return;
-    approvalPollInFlight = true;
+  if (wbApprovalTimer) return;
+  let busy = false;
+  wbApprovalTimer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
     try {
-      const approved = await invoke("check_mcp_approval");
-      if (approved) {
-        stopApprovalPoll();
-        $("wiz3DetectText").textContent = "✅ 已自动检测到 WorkBuddy 信任 my-orchestrator！正在进入已登录界面...";
-        await invoke("complete_login");
-        wizardStep = 0;
-        showToast("已自动完成登录验证，欢迎使用你的专属 Orchestrator！");
+      const ok = await invoke("check_mcp_approval");
+      if (ok) {
+        stopWbApprovalWatcher();
+        showToast("已自动检测到 WorkBuddy 信任 my-orchestrator！");
         await refreshStatus();
       }
     } catch (_) {
     } finally {
-      approvalPollInFlight = false;
+      busy = false;
     }
-  }, 1500);
+  }, 2000);
 }
 
-// ==================== PHASE 1 EVENTS ====================
-$("btnObHasBoth").addEventListener("click", async () => {
-  await invoke("set_onboarded", { done: true });
-  await refreshStatus();
-});
-$("btnObNeedSetup").addEventListener("click", () => {
-  $("ob-welcome").classList.add("hidden");
-  $("ob-setup").classList.remove("hidden");
-});
-$("btnObBack").addEventListener("click", () => {
-  $("ob-setup").classList.add("hidden");
-  $("ob-welcome").classList.remove("hidden");
-});
-$("btnObDone").addEventListener("click", async () => {
-  await invoke("set_onboarded", { done: true });
-  await refreshStatus();
-});
-$("btnOpenGuideTop").addEventListener("click", () => {
-  showPhase("onboarding");
-  $("ob-welcome").classList.add("hidden");
-  $("ob-setup").classList.remove("hidden");
+// ==================== NAVIGATION & MODALS ====================
+function switchTab(tab) {
+  currentTab = tab;
+  document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tab);
+  });
+  ["workbench", "repos", "orchestration", "engines", "memory"].forEach((t) => {
+    $(`panel-${t}`).classList.toggle("hidden", t !== tab);
+  });
+  if (tab === "orchestration") loadOrchestrationPanel();
+  if (tab === "engines") loadApiVault();
+  if (tab === "memory") loadHabits();
+}
+
+document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
-document.querySelectorAll("[data-copy]").forEach((btn) => {
-  btn.addEventListener("click", () => copyText(btn.dataset.copy, "已复制：" + btn.dataset.copy));
+document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const id = btn.dataset.closeModal;
+    $(id).classList.add("hidden");
+    if (id === "addAccountModal") stopOAuthFlow(addOAuth);
+  });
 });
+
 document.querySelectorAll("[data-open]").forEach((btn) => {
   btn.addEventListener("click", () => openUrl(btn.dataset.open));
 });
 
-$("btnCopyAiRepoPrompt").addEventListener("click", () =>
-  copyText(AI_REPO_PROMPT, "已复制 AI 建库提示词，可直接发给 AI 执行！")
-);
-$("chkAcceptTokenRisk").addEventListener("change", (e) => {
-  $("aiTokenPromptWrap").classList.toggle("hidden", !e.target.checked);
-});
-$("btnCopyAiTokenPrompt").addEventListener("click", () =>
-  copyText(AI_TOKEN_PROMPT, "已复制 AI 协助创建密钥提示词（请务必注意隐私安全）")
-);
+$("btnOpenGuideLogin").addEventListener("click", () => $("guideModal").classList.remove("hidden"));
+$("btnOpenGuideSide").addEventListener("click", () => $("guideModal").classList.remove("hidden"));
 
-// ==================== PHASE 2 EVENTS ====================
-$("btnToggleToken").addEventListener("click", () => {
-  const inp = $("tokenInput");
-  const isPwd = inp.type === "password";
-  inp.type = isPwd ? "text" : "password";
-  $("btnToggleToken").textContent = isPwd ? "隐藏密文" : "显示明文";
-});
-
-$("btnCheckRepo").addEventListener("click", async () => {
-  const repoUrl = $("repoUrl").value.trim();
-  const token = $("tokenInput").value.trim() || null;
-  const msgEl = $("repoCheckMsg");
-  if (!repoUrl) {
-    msgEl.textContent = "请先填写仓库地址";
-    msgEl.className = "inline-hint hint-err";
-    return;
-  }
-  const btn = $("btnCheckRepo");
-  btn.disabled = true;
-  btn.textContent = "检测中...";
+// ==================== MAIN STATUS REFRESH ====================
+async function refreshStatus() {
+  if (!invoke) return;
   try {
-    const res = await invoke("check_repo", { repoUrl, token });
-    msgEl.textContent = res.message;
-    msgEl.className = "inline-hint hint-ok";
+    statusData = await invoke("get_status");
+    renderAll();
   } catch (e) {
-    msgEl.textContent = String(e);
-    msgEl.className = "inline-hint hint-err";
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "检测仓库";
+    showToast("获取状态失败：" + e, true);
   }
-});
+}
 
-$("btnStartLogin").addEventListener("click", async () => {
-  const repoUrl = $("repoUrl").value.trim();
-  const token = $("tokenInput").value.trim();
-  if (!repoUrl || !token) {
-    showToast("请填写私有仓库地址与专属密钥", true);
+function renderAll() {
+  const s = statusData;
+  if (!s) return;
+
+  if (!s.mounted) {
+    $("view-login").classList.remove("hidden");
+    $("view-app").classList.add("hidden");
+    if (durationTimer) clearInterval(durationTimer);
+    stopWbApprovalWatcher();
+    renderLoginHostCheckboxes(s.hosts || []);
     return;
   }
-  const selectedHosts = Array.from(document.querySelectorAll('input[name="manualHostSelect"]:checked')).map(
-    (el) => el.value
-  );
-  if (selectedHosts.length === 0) {
-    showToast("请至少勾选一个要挂载的桌面主控", true);
-    return;
-  }
-  await runMountWizard(
-    () => invoke("mount_guest", { repoUrl, token, selectedHosts }),
-    selectedHosts
-  );
-  $("tokenInput").value = "";
-});
 
-async function runMountWizard(mountFn, selectedHosts) {
-  const needsWbApproval = selectedHosts.includes("workbuddy");
-  enterWizardStep(1);
-  try {
-    await mountFn();
-    enterWizardStep(2);
-    try {
-      const r = await invoke("restart_workbuddy");
-      showToast(r.message);
-      if (needsWbApproval) {
-        enterWizardStep(3);
-      } else {
-        await invoke("complete_login");
-        wizardStep = 0;
-        showToast("所有已选主控已完成挂载，无需额外审批，直接进入主面板！");
-        await refreshStatus();
+  $("view-login").classList.add("hidden");
+  $("view-app").classList.remove("hidden");
+  startDurationTicker(s.started_at_ms);
+  syncWbApprovalWatcher(s.hosts || []);
+
+  const caps = s.capsules || [];
+  const hosts = s.hosts || [];
+  const mountedHosts = hosts.filter((h) => h.mounted);
+  const readyHosts = mountedHosts.filter((h) => h.ready);
+  const attentionHosts = mountedHosts.filter((h) => !h.ready);
+  const dirtyCount = (s.dirty_files || []).length;
+
+  // Sidebar summary & badges
+  $("sidebarStatusText").textContent = `已连接 ${caps.length} 仓库 · ${Math.max(1, (s.accounts || []).length)} 账号`;
+  $("navBadgeRepos").textContent = String(caps.length);
+  $("navBadgeWorkbench").classList.toggle("hidden", attentionHosts.length === 0);
+  $("navBadgeWorkbench").textContent = String(attentionHosts.length);
+  $("logoutDirtyDot").classList.toggle("hidden", dirtyCount === 0);
+
+  // Workbench health strip
+  $("dashCapsuleCount").textContent = `${caps.length} 个`;
+  $("dashReadyHosts").textContent = `${readyHosts.length} / ${mountedHosts.length}`;
+  $("dashDirtyCount").textContent = dirtyCount > 0 ? `${dirtyCount} 项待同步` : "0 项";
+
+  // Sync capsule selectors in Orchestration & Memory tabs
+  syncCapsuleSelectors(caps);
+
+  // Render panels
+  renderHostCenter(hosts, caps);
+  renderAccountsAndCapsules(s.accounts || [], caps);
+  renderSubHarnesses(s.sub_harnesses || []);
+
+  if (currentTab === "orchestration") loadOrchestrationPanel();
+  if (currentTab === "engines") loadApiVault();
+  if (currentTab === "memory") loadHabits();
+}
+
+function syncCapsuleSelectors(caps) {
+  const opts = caps
+    .map((c) => `<option value="${escapeHtml(c.slug)}">${escapeHtml(c.repo_name)}${c.is_default ? "（默认）" : ""}</option>`)
+    .join("");
+  if (!currentOrchSlug || !caps.some((c) => c.slug === currentOrchSlug)) {
+    currentOrchSlug = (caps.find((c) => c.is_default) || caps[0])?.slug || "";
+  }
+  if (!currentMemSlug || !caps.some((c) => c.slug === currentMemSlug)) {
+    currentMemSlug = (caps.find((c) => c.is_default) || caps[0])?.slug || "";
+  }
+  $("orchCapsuleSelect").innerHTML = opts;
+  $("orchCapsuleSelect").value = currentOrchSlug;
+  $("memCapsuleSelect").innerHTML = opts;
+  $("memCapsuleSelect").value = currentMemSlug;
+}
+
+// ==================== LOGIN VIEW: HOST CHECKBOXES ====================
+function renderLoginHostCheckboxes(hosts) {
+  const renderInto = (elId, inputName) => {
+    const el = $(elId);
+    if (!el || el.children.length > 0) return;
+    el.innerHTML = hosts
+      .map((h) => {
+        const checked = h.detected && (h.id === "workbuddy" || h.id === "antigravity") ? "checked" : "";
+        return `<label class="host-check-tile">
+          <input type="checkbox" name="${inputName}" value="${escapeHtml(h.id)}" ${checked} />
+          <span><strong>${escapeHtml(h.display_name)}</strong>${h.detected ? "" : " <span class='muted'>(未检测到)</span>"}</span>
+        </label>`;
+      })
+      .join("");
+  };
+  renderInto("oauthHostsList", "oauthHostSelect");
+  renderInto("manualHostsList", "manualHostSelect");
+}
+
+// ==================== PANEL 1: WORKBENCH HOST READINESS CENTER ====================
+function renderHostCenter(hosts, caps) {
+  const el = $("hostCenterList");
+  el.innerHTML = hosts
+    .map((h) => {
+      const dotCls =
+        h.status_code === "ready"
+          ? "dot-green"
+          : h.status_code === "not_mounted"
+          ? "dot-gray"
+          : "dot-amber";
+      const badgeCls =
+        h.status_code === "ready"
+          ? "badge-green"
+          : h.status_code === "not_mounted"
+          ? ""
+          : "badge-amber";
+      const cardCls = h.ready ? "host-card ready" : h.mounted ? "host-card needs-action" : "host-card";
+
+      let bodyHtml = "";
+      if (h.mounted && !h.ready) {
+        const stepsHtml = (h.guidance_steps || []).map((s) => `<li>${escapeHtml(s)}</li>`).join("");
+        let actionBtns = "";
+        if (h.status_code === "needs_skills") {
+          actionBtns = `<button class="btn btn-primary btn-sm" data-host-sync-skills="${escapeHtml(h.id)}">一键添加缺失 Skill</button>`;
+        } else {
+          const restartLabel = h.running ? `单独重启 ${h.display_name}` : `启动 ${h.display_name}`;
+          actionBtns = `
+            <button class="btn btn-primary btn-sm" data-host-restart="${escapeHtml(h.id)}">${escapeHtml(restartLabel)}</button>
+            <button class="btn btn-secondary btn-sm" data-host-reloaded="${escapeHtml(h.id)}">我已手动重载</button>
+            <button class="btn btn-ghost btn-sm" data-host-recheck="${escapeHtml(h.id)}">重新检测</button>
+          `;
+        }
+        bodyHtml = `<div class="host-guidance">
+          <ol>${stepsHtml}</ol>
+          <div class="host-actions">${actionBtns}</div>
+        </div>`;
+      } else if (h.ready) {
+        const defaultCap = caps.find((c) => c.is_default) || caps[0];
+        let chips = "";
+        if (h.id === "claude") {
+          const names = ["my-orch", ...caps.map((c) => c.skill_name)].filter((v, i, a) => a.indexOf(v) === i);
+          chips = `<span class="muted">在 Claude 输入框点左下角 <code>+</code> 选 Prompt：</span>` +
+            names.map((n) => `<button class="skill-chip-btn" data-copy-raw="${escapeHtml(n)}">${escapeHtml(n)}</button>`).join("");
+        } else {
+          const prefix = h.trigger_prefix || "/";
+          chips = `<button class="skill-chip-btn primary-chip" data-copy-raw="${escapeHtml(prefix + "my-orch")}">${escapeHtml(prefix + "my-orch")}（默认库）</button>`;
+          for (const c of caps) {
+            const cmd = prefix + c.skill_name;
+            chips += `<button class="skill-chip-btn" data-copy-raw="${escapeHtml(cmd)}" title="${escapeHtml(c.repo_name)}">${escapeHtml(cmd)}</button>`;
+          }
+        }
+        bodyHtml = `<div class="host-ready-bar">
+          <div class="skill-copy-row">
+            ${chips}
+            <button class="btn btn-secondary btn-sm" style="margin-left:auto;" data-copy-guest-host="${escapeHtml(h.id)}" data-copy-guest-slug="${escapeHtml(defaultCap?.slug || "")}">复制访客隔离首句</button>
+          </div>
+        </div>`;
       }
-    } catch (e) {
-      $("wiz2Text").textContent = `${e}（请手动重启已勾选的桌面软件后点击下一步）`;
-    }
-  } catch (e) {
-    wizardStep = 0;
-    showToast(String(e), true);
-    await refreshStatus();
-  }
-}
 
-// ==================== GITHUB OAUTH DEVICE FLOW ====================
-let oauthPollTimer = null;
-let oauthPollBusy = false;
-let oauthIntervalSec = 6;
-let oauthSessionId = 0;
-let oauthState = { deviceCode: "", userCode: "", url: "", username: "", repos: [] };
-
-function stopOAuthPoll() {
-  oauthSessionId += 1;
-  if (oauthPollTimer) {
-    clearTimeout(oauthPollTimer);
-    oauthPollTimer = null;
-  }
-  oauthPollBusy = false;
-}
-
-async function runOAuthPollTick(sessionId) {
-  if (sessionId !== oauthSessionId || !oauthState.deviceCode) return;
-  if (oauthPollBusy) return;
-  oauthPollBusy = true;
-  try {
-    const poll = await invoke("github_device_poll", { deviceCode: oauthState.deviceCode });
-    if (sessionId !== oauthSessionId) return;
-    $("oauthPollStatus").textContent = poll.message;
-    if (poll.status === "authorized") {
-      stopOAuthPoll();
-      $("oauthPendingWrap").classList.add("hidden");
-      $("oauthReposWrap").classList.remove("hidden");
-      await loadOAuthRepos();
-      return;
-    } else if (poll.status === "expired" || poll.status === "denied") {
-      stopOAuthPoll();
-      showToast(poll.message, true);
-      $("oauthPendingWrap").classList.add("hidden");
-      $("oauthIdleWrap").classList.remove("hidden");
-      return;
-    } else if (poll.status === "slow_down") {
-      oauthIntervalSec = poll.retry_after ? poll.retry_after + 1 : oauthIntervalSec + 6;
-    } else if (poll.retry_after && poll.retry_after + 1 > oauthIntervalSec) {
-      oauthIntervalSec = poll.retry_after + 1;
-    }
-  } catch (e) {
-    if (sessionId !== oauthSessionId) return;
-    $("oauthPollStatus").textContent = `网络波动（${String(e)}），${oauthIntervalSec}秒后自动重试...`;
-  } finally {
-    oauthPollBusy = false;
-  }
-  if (sessionId === oauthSessionId) {
-    oauthPollTimer = setTimeout(() => runOAuthPollTick(sessionId), oauthIntervalSec * 1000);
-  }
-}
-
-$("btnGithubOAuth").addEventListener("click", async () => {
-  const btn = $("btnGithubOAuth");
-  btn.disabled = true;
-  btn.textContent = "正在请求 GitHub 配对码...";
-  try {
-    const start = await invoke("github_device_start");
-    stopOAuthPoll();
-    oauthState.deviceCode = start.device_code;
-    oauthState.userCode = start.user_code;
-    oauthState.url = start.verification_uri;
-    oauthIntervalSec = Math.max(6, (start.interval || 5) + 1);
-    $("oauthUserCode").textContent = start.user_code;
-    $("oauthPollStatus").textContent = "正在等待你在浏览器点击 Authorize...";
-    $("oauthIdleWrap").classList.add("hidden");
-    $("oauthPendingWrap").classList.remove("hidden");
-    showToast("已复制配对码并打开 GitHub，粘贴授权即可！");
-
-    const sid = oauthSessionId;
-    oauthPollTimer = setTimeout(() => runOAuthPollTick(sid), oauthIntervalSec * 1000);
-  } catch (e) {
-    showToast(String(e), true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "使用 GitHub 账号一键登录 →";
-  }
-});
-
-$("btnCopyOAuthCode").addEventListener("click", () => copyText(oauthState.userCode, "已复制配对码：" + oauthState.userCode));
-$("btnOpenOAuthUrl").addEventListener("click", () => openUrl(oauthState.url || "https://github.com/login/device"));
-$("btnManualPollOAuth").addEventListener("click", () => {
-  if (!oauthState.deviceCode || oauthPollBusy) return;
-  if (oauthPollTimer) {
-    clearTimeout(oauthPollTimer);
-    oauthPollTimer = null;
-  }
-  $("oauthPollStatus").textContent = "正在立即向 GitHub 核验授权状态...";
-  runOAuthPollTick(oauthSessionId);
-});
-$("btnCancelOAuth").addEventListener("click", () => {
-  stopOAuthPoll();
-  $("oauthPendingWrap").classList.add("hidden");
-  $("oauthIdleWrap").classList.remove("hidden");
-});
-
-async function loadOAuthRepos() {
-  const el = $("oauthReposList");
-  el.textContent = "正在扫描你的个人 Orchestrator 仓库...";
-  try {
-    const resp = await invoke("github_discover_repos");
-    oauthState.username = resp.username;
-    oauthState.repos = resp.repos || [];
-    $("oauthUserBadge").textContent = `✅ 已授权 GitHub 账号：@${resp.username}（自动发现 ${oauthState.repos.length} 个灵魂仓库）`;
-    renderOAuthRepos();
-  } catch (e) {
-    el.textContent = String(e);
-  }
-}
-
-function renderOAuthRepos() {
-  const el = $("oauthReposList");
-  if (!oauthState.repos.length) {
-    el.innerHTML = `<div class="muted" style="margin:0;">尚未发现名称含 Orchestrator 的仓库。直接在下方输入名称（如 <code>Orchestrator</code>）点「+ 从模板一键建私有库」即可秒建！</div>`;
-    return;
-  }
-  el.innerHTML = oauthState.repos
-    .map(
-      (r, idx) => `<label class="habit-row" style="cursor:pointer;">
-        <div style="display:flex;align-items:center;gap:8px;flex:1;">
-          <input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" checked />
-          <div class="habit-main">
-            <span><strong>${escapeHtml(r.full_name)}</strong> ${r.private ? '<span class="badge">Private</span>' : ''}</span>
-            <span class="habit-meta">自动映射 Skill：<code>${idx === 0 ? "/my-orch" : "/orch-" + escapeHtml(r.slug)}</code></span>
+      return `<div class="${cardCls}">
+        <div class="host-card-head">
+          <div class="host-identity">
+            <span class="dot ${dotCls}"></span>
+            <div>
+              <div class="host-name">
+                ${escapeHtml(h.display_name)}
+                <span class="badge ${badgeCls}" style="margin-left:6px;">${escapeHtml(h.status_label)}</span>
+                ${h.running ? '<span class="badge badge-blue" style="margin-left:4px;">运行中</span>' : ""}
+              </div>
+              <div class="host-sub">${escapeHtml(h.note)}</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            ${h.ready && h.running ? `<button class="btn btn-ghost btn-sm" data-host-restart="${escapeHtml(h.id)}">重启</button>` : ""}
+            <label class="toggle" title="${h.mounted ? "停用此主控" : "启用此主控"}">
+              <input type="checkbox" data-host-toggle="${escapeHtml(h.id)}" ${h.mounted ? "checked" : ""} />
+              <span class="toggle-slider"></span>
+            </label>
           </div>
         </div>
-      </label>`
-    )
-    .join("");
-}
-
-$("btnRefreshOAuthRepos").addEventListener("click", loadOAuthRepos);
-
-$("btnCreateRepoFromTpl").addEventListener("click", async () => {
-  const name = $("newRepoNameInput").value.trim() || "Orchestrator";
-  const btn = $("btnCreateRepoFromTpl");
-  btn.disabled = true;
-  btn.textContent = "创建中...";
-  try {
-    const created = await invoke("github_create_repo", { repoName: name });
-    $("newRepoNameInput").value = "";
-    showToast(`已从公开模板新建私有仓库：${created.full_name}！`);
-    await loadOAuthRepos();
-  } catch (e) {
-    showToast(String(e), true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "+ 从模板一键建私有库";
-  }
-});
-
-$("btnMountOAuthCapsules").addEventListener("click", async () => {
-  const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked')).map((el) => el.value);
-  const selectedHosts = Array.from(document.querySelectorAll('input[name="hostSelect"]:checked')).map((el) => el.value);
-  if (!repoUrls.length) {
-    showToast("请至少勾选一个灵魂仓库（或先点一键建私有库）", true);
-    return;
-  }
-  if (!selectedHosts.length) {
-    showToast("请至少勾选一个要挂载的桌面主控", true);
-    return;
-  }
-  await runMountWizard(
-    () => invoke("mount_capsules", { repoUrls, selectedHosts, githubUser: oauthState.username }),
-    selectedHosts
-  );
-});
-
-$("btnWizRestart").addEventListener("click", async () => {
-  try {
-    const r = await invoke("restart_workbuddy");
-    showToast(r.message);
-    enterWizardStep(3);
-  } catch (e) {
-    showToast(String(e), true);
-  }
-});
-
-$("btnWizStep2Done").addEventListener("click", async () => {
-  const st = await invoke("get_status");
-  if (st.needs_workbuddy_approval) {
-    enterWizardStep(3);
-  } else {
-    await invoke("complete_login");
-    wizardStep = 0;
-    await refreshStatus();
-  }
-});
-
-$("btnWizStep3Done").addEventListener("click", async () => {
-  stopApprovalPoll();
-  await invoke("complete_login");
-  wizardStep = 0;
-  showToast("已进入已登录主面板！");
-  await refreshStatus();
-});
-
-$("btnCancelLogin").addEventListener("click", async () => {
-  stopApprovalPoll();
-  try {
-    await invoke("cancel_login");
-    wizardStep = 0;
-    showToast("已取消登录并清理临时挂载，回到未登录状态。");
-    await refreshStatus();
-  } catch (e) {
-    showToast(String(e), true);
-  }
-});
-
-// ==================== PHASE 3 EVENTS ====================
-$("btnCopyGuestDir").addEventListener("click", () => {
-  if (statusData?.guest_dir) copyText(statusData.guest_dir, "已复制本地临时仓库地址");
-});
-$("btnOpenGuestDir").addEventListener("click", async () => {
-  try {
-    const r = await invoke("open_guest_folder");
-    showToast(r.message);
-  } catch (e) {
-    showToast(String(e), true);
-  }
-});
-$("btnCopySkillCmd").addEventListener("click", () =>
-  copyText(statusData?.skill_command || "/my-orch", "已复制 /my-orch，直接发进 WorkBuddy 即可确认调用！")
-);
-$("btnCopyGuestPrompt").addEventListener("click", async () => {
-  try {
-    await invoke("copy_guest_prompt");
-    showToast("已复制完整访客隔离首句！");
-  } catch (e) {
-    showToast(String(e), true);
-  }
-});
-$("btnRefreshDash").addEventListener("click", refreshStatus);
-$("btnRefreshHabits").addEventListener("click", loadHabitsList);
-
-function renderHostSelector(hosts, gridId, inputName) {
-  const grid = $(gridId);
-  if (!grid || grid.dataset.rendered === "1") return;
-  grid.dataset.rendered = "1";
-  grid.innerHTML = hosts
-    .map((h) => {
-      const checked = h.detected && (h.id === "workbuddy" || h.id === "antigravity") ? "checked" : "";
-      const tag = h.detected ? `<span class="ok-text" style="font-size:11px;">已检测</span>` : `<span class="off-text" style="font-size:11px;">未检测到</span>`;
-      return `<label class="host-opt">
-        <input type="checkbox" name="${inputName}" value="${escapeHtml(h.id)}" ${checked} />
-        <div class="host-opt-body">
-          <div class="host-opt-title"><span>${escapeHtml(h.display_name)}</span>${tag}</div>
-          <span class="host-opt-sub">触发：<code>${escapeHtml(h.trigger_hint)}</code></span>
-        </div>
-      </label>`;
+        ${bodyHtml}
+      </div>`;
     })
     .join("");
+
+  // Bind host actions
+  el.querySelectorAll("[data-host-toggle]").forEach((chk) => {
+    chk.addEventListener("change", async () => {
+      const id = chk.dataset.hostToggle;
+      try {
+        const res = await invoke(chk.checked ? "enable_host" : "disable_host", { hostId: id });
+        showToast(res.message);
+        await refreshStatus();
+      } catch (e) {
+        showToast(String(e), true);
+        await refreshStatus();
+      }
+    });
+  });
+
+  el.querySelectorAll("[data-host-restart]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.hostRestart;
+      btn.disabled = true;
+      btn.textContent = "正在安全操作...";
+      try {
+        const res = await invoke("restart_single_host", { hostId: id });
+        showToast(res.message);
+        await refreshStatus();
+      } catch (e) {
+        showToast(String(e), true);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  el.querySelectorAll("[data-host-reloaded]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await invoke("mark_host_restarted_cmd", { hostId: btn.dataset.hostReloaded });
+      showToast("已标记为最新重载状态");
+      await refreshStatus();
+    });
+  });
+
+  el.querySelectorAll("[data-host-recheck]").forEach((btn) => {
+    btn.addEventListener("click", () => refreshStatus());
+  });
+
+  el.querySelectorAll("[data-host-sync-skills]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.hostSyncSkills;
+      btn.disabled = true;
+      try {
+        const res = await invoke("sync_host_skills_cmd", { hostId: id });
+        showToast(res.message);
+        await refreshStatus();
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  el.querySelectorAll("[data-copy-raw]").forEach((btn) => {
+    btn.addEventListener("click", () => copyText(btn.dataset.copyRaw, btn));
+  });
+
+  el.querySelectorAll("[data-copy-guest-host]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await invoke("copy_guest_prompt", {
+          hostId: btn.dataset.copyGuestHost,
+          capsuleSlug: btn.dataset.copyGuestSlug || null,
+        });
+        const orig = btn.textContent;
+        btn.textContent = "✓ 已复制隔离首句";
+        setTimeout(() => (btn.textContent = orig), 1500);
+      } catch (e) {
+        showToast(String(e), true);
+      }
+    });
+  });
 }
 
-function renderDashboardCapsules(capsules) {
-  const el = $("dashCapsulesList");
-  if (!el) return;
-  if (!capsules || capsules.length === 0) {
-    el.innerHTML = `<div class="muted" style="margin:0;">当前运行在单仓库模式。</div>`;
+// ==================== PANEL 2: REPOS & ACCOUNTS ====================
+function renderAccountsAndCapsules(accounts, caps) {
+  const accEl = $("accountsList");
+  if (!accounts.length) {
+    accEl.innerHTML = `<div class="muted">当前会话为进程重启后恢复状态（暂无内存凭据，登出推送时可按需补充 Token，或点击右上角重新授权）。</div>`;
+  } else {
+    accEl.innerHTML = accounts
+      .map(
+        (a) => `<div class="item-row">
+          <div class="item-main">
+            <div class="item-title">
+              <strong>@${escapeHtml(a.username)}</strong>
+              <span class="badge badge-blue">${a.auth_type === "oauth" ? "GitHub OAuth" : "Fine-Grained Token"}</span>
+              <span class="badge">${a.repo_count} 个已挂载仓库</span>
+            </div>
+            <div class="item-meta">账号凭据仅暂存于当前内存，登出此账号时自动销毁</div>
+          </div>
+          <div class="item-actions">
+            <button class="btn btn-danger-outline btn-sm" data-logout-acc="${escapeHtml(a.id)}">登出此账号</button>
+          </div>
+        </div>`
+      )
+      .join("");
+
+    accEl.querySelectorAll("[data-logout-acc]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.logoutAcc;
+        btn.disabled = true;
+        try {
+          const res = await invoke("logout_account", { accountId: id, pushToCloud: true });
+          showToast(res.message);
+          await refreshStatus();
+        } catch (e) {
+          showToast(String(e), true);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  const capEl = $("dashCapsulesList");
+  if (!caps.length) {
+    capEl.innerHTML = `<div class="muted">尚未挂载个人仓库。</div>`;
     return;
   }
-  el.innerHTML = capsules
+  capEl.innerHTML = caps
     .map(
-      (c) => `<div class="habit-row">
-        <div class="habit-main">
-          <span><strong>${escapeHtml(c.repo_name)}</strong> ${c.is_default ? '<span class="badge badge-green">默认主库</span>' : ''}</span>
-          <span class="habit-meta">Skill：<code>${escapeHtml(c.skill_command)}</code> · 体积 ${escapeHtml(c.size_human)} · 待同步 ${c.dirty_count} 项</span>
+      (c) => `<div class="item-row">
+        <div class="item-main">
+          <div class="item-title">
+            <strong>${escapeHtml(c.repo_name)}</strong>
+            ${c.is_default ? '<span class="badge badge-green">默认库 (/my-orch)</span>' : ""}
+            <span class="badge">${escapeHtml(c.preset || "general")}</span>
+            ${c.dirty_count > 0 ? `<span class="badge badge-amber">${c.dirty_count} 项待同步</span>` : ""}
+          </div>
+          <div class="item-meta">所属：@${escapeHtml(c.owner_user || "-")} · 体积：${escapeHtml(c.size_human)}</div>
+          <div class="alias-editor">
+            <span class="alias-prefix">专属口令：orch-</span>
+            <input type="text" class="alias-input" data-alias-input="${escapeHtml(c.slug)}" value="${escapeHtml(c.skill_alias)}" />
+            <button class="btn btn-secondary btn-sm" data-alias-save="${escapeHtml(c.slug)}">保存口令</button>
+          </div>
         </div>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <button class="btn-mini" data-cap-copy="${escapeHtml(c.skill_command)}">复制口令</button>
-          ${c.is_default ? "" : `<button class="btn-mini btn-mini-accent" data-cap-default="${escapeHtml(c.slug)}">设为默认</button>`}
+        <div class="item-actions">
+          ${c.is_default ? "" : `<button class="btn btn-primary btn-sm" data-set-default="${escapeHtml(c.slug)}">设为默认</button>`}
+          <button class="btn btn-secondary btn-sm" data-open-cap-dir="${escapeHtml(c.slug)}">目录</button>
+          <button class="btn btn-danger-outline btn-sm" data-unmount-cap="${escapeHtml(c.slug)}">卸载</button>
         </div>
       </div>`
     )
     .join("");
 
-  el.querySelectorAll("[data-cap-copy]").forEach((btn) => {
-    btn.addEventListener("click", () => copyText(btn.dataset.capCopy, `已复制 ${btn.dataset.capCopy}`));
+  capEl.querySelectorAll("[data-alias-save]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const slug = btn.dataset.aliasSave;
+      const inp = capEl.querySelector(`[data-alias-input="${CSS.escape(slug)}"]`);
+      const newAlias = inp?.value.trim() || "";
+      if (!newAlias) return;
+      btn.disabled = true;
+      try {
+        const res = await invoke("rename_capsule_skill", { slug, newAlias });
+        showToast(res.message);
+        await refreshStatus();
+      } catch (e) {
+        showToast(String(e), true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
-  el.querySelectorAll("[data-cap-default]").forEach((btn) => {
+
+  capEl.querySelectorAll("[data-set-default]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
-        const res = await invoke("switch_default_capsule", { slug: btn.dataset.capDefault });
+        const res = await invoke("switch_default_capsule", { slug: btn.dataset.setDefault });
         showToast(res.message);
         await refreshStatus();
       } catch (e) {
@@ -600,86 +522,193 @@ function renderDashboardCapsules(capsules) {
       }
     });
   });
-}
 
-function renderMountedHosts(hosts) {
-  const wrap = $("dashMountedHosts");
-  if (!wrap) return;
-  const active = hosts.filter((h) => h.mounted);
-  wrap.innerHTML = active
-    .map((h) => `<span class="host-chip">${escapeHtml(h.display_name)} · ${escapeHtml(h.trigger_hint)}</span>`)
-    .join("");
-}
-
-function renderSubHarnesses(list) {
-  const grid = $("subHarnessGrid");
-  if (!grid) return;
-  grid.innerHTML = list
-    .map((h) => {
-      let badgeHtml = "";
-      let actionsHtml = "";
-
-      if (h.is_current_host) {
-        badgeHtml = `<strong class="off-text">当前主控（防递归屏蔽）</strong>`;
-        actionsHtml = `<span class="meta-label">当前宿主本身</span>`;
-      } else if (!h.installed) {
-        badgeHtml = `<strong class="off-text">未安装</strong>`;
-        actionsHtml = h.install_url
-          ? `<button class="btn-mini btn-mini-accent" data-h-open="${escapeHtml(h.install_url)}">下载 / 安装指引 →</button>`
-          : `<span class="meta-label">手动安装 ${escapeHtml(h.binary)}</span>`;
-      } else if (!h.logged_in) {
-        badgeHtml = `<strong class="warn-text">已安装 · 未登录</strong>`;
-        actionsHtml = `<button class="btn-mini btn-mini-accent" data-h-login="${escapeHtml(h.id)}">去登录 →</button>`;
-      } else {
-        badgeHtml = h.enabled
-          ? `<strong class="ok-text">已登录 · 可调用${h.supports_acp ? " (ACP)" : ""}</strong>`
-          : `<strong class="off-text">已登录 · 已停用</strong>`;
-        actionsHtml = `
-          <label class="switch-wrap">
-            <input type="checkbox" data-h-toggle="${escapeHtml(h.id)}" ${h.enabled ? "checked" : ""} />
-            <span>${h.enabled ? "已开启" : "已关闭"}</span>
-          </label>
-          <button class="btn-mini" data-h-switch="${escapeHtml(h.id)}">切换账号</button>
-        `;
+  capEl.querySelectorAll("[data-open-cap-dir]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await invoke("open_guest_folder", { capsuleSlug: btn.dataset.openCapDir });
+      } catch (e) {
+        showToast(String(e), true);
       }
+    });
+  });
 
+  capEl.querySelectorAll("[data-unmount-cap]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const slug = btn.dataset.unmountCap;
+      btn.disabled = true;
+      try {
+        const res = await invoke("unmount_single_capsule", { slug, pushToCloud: true });
+        showToast(res.message);
+        await refreshStatus();
+      } catch (e) {
+        showToast(String(e), true);
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+// ==================== PANEL 3: ORCHESTRATION STRATEGY ====================
+async function loadOrchestrationPanel() {
+  if (!invoke || !currentOrchSlug) return;
+  try {
+    currentOrchCfg = await invoke("get_capsule_orchestration", { capsuleSlug: currentOrchSlug });
+    populateRoleOptions();
+    renderOrchForm(currentOrchCfg);
+  } catch (e) {
+    showToast("读取编排策略失败：" + e, true);
+  }
+}
+
+function populateRoleOptions() {
+  const subs = statusData?.sub_harnesses || [];
+  const apis = apiVaultState?.models || [];
+  const baseOpts = [
+    `<option value="auto">自动按专长选择（推荐）</option>`,
+    `<option value="none">不委派（主控自完成）</option>`,
+    ...subs.map((h) => `<option value="${escapeHtml(h.id)}">子引擎：${escapeHtml(h.display_name)}</option>`),
+    ...apis.map((m) => `<option value="api:${escapeHtml(m.id)}">API 模型：${escapeHtml(m.display_name)}</option>`),
+  ].join("");
+  ["orchBuilder", "orchReviewer", "orchResearcher"].forEach((id) => {
+    $(id).innerHTML = baseOpts;
+  });
+}
+
+function renderOrchForm(cfg) {
+  if (!cfg) return;
+  document.querySelectorAll("#orchPresetGrid .preset-card").forEach((card) => {
+    card.classList.toggle("active", card.dataset.preset === cfg.preset);
+  });
+  document.querySelectorAll("#orchCollabSeg .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.collab === cfg.collab_mode);
+  });
+  $("orchRolesWrap").classList.toggle("hidden", cfg.collab_mode === "single");
+  $("orchBuilder").value = cfg.primary_builder || "auto";
+  $("orchReviewer").value = cfg.reviewer || "auto";
+  $("orchResearcher").value = cfg.researcher || "auto";
+  $("orchReportFirst").checked = !!cfg.report_model_first;
+  $("orchRequireVerify").checked = !!cfg.require_verification;
+  $("orchForbidCommit").checked = !!cfg.forbid_auto_commit;
+  $("orchMaxRework").value = String(cfg.max_rework_rounds || 2);
+  $("orchStyle").value = cfg.response_style || "";
+  $("orchCustomRules").value = cfg.custom_rules || "";
+}
+
+$("orchCapsuleSelect").addEventListener("change", (e) => {
+  currentOrchSlug = e.target.value;
+  loadOrchestrationPanel();
+});
+
+document.querySelectorAll("#orchPresetGrid .preset-card").forEach((card) => {
+  card.addEventListener("click", async () => {
+    try {
+      currentOrchCfg = await invoke("get_orchestration_preset", { preset: card.dataset.preset });
+      renderOrchForm(currentOrchCfg);
+    } catch (e) {
+      showToast(String(e), true);
+    }
+  });
+});
+
+document.querySelectorAll("#orchCollabSeg .seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (!currentOrchCfg) return;
+    currentOrchCfg.collab_mode = btn.dataset.collab;
+    currentOrchCfg.preset = "custom";
+    renderOrchForm(currentOrchCfg);
+  });
+});
+
+$("btnSaveOrch").addEventListener("click", async () => {
+  if (!currentOrchCfg) return;
+  const config = {
+    preset: currentOrchCfg.preset || "custom",
+    collab_mode: currentOrchCfg.collab_mode || "auto",
+    primary_builder: $("orchBuilder").value,
+    reviewer: $("orchReviewer").value,
+    researcher: $("orchResearcher").value,
+    report_model_first: $("orchReportFirst").checked,
+    require_verification: $("orchRequireVerify").checked,
+    max_rework_rounds: parseInt($("orchMaxRework").value, 10) || 2,
+    forbid_auto_commit: $("orchForbidCommit").checked,
+    response_style: $("orchStyle").value.trim(),
+    custom_rules: $("orchCustomRules").value.trim(),
+  };
+  try {
+    const msg = await invoke("save_capsule_orchestration", {
+      capsuleSlug: currentOrchSlug,
+      config,
+    });
+    showToast(msg);
+    await refreshStatus();
+  } catch (e) {
+    showToast(String(e), true);
+  }
+});
+
+// ==================== PANEL 4: SUB-HARNESSES & API VAULT ====================
+function renderSubHarnesses(list) {
+  const el = $("subHarnessGrid");
+  el.innerHTML = list
+    .map((h) => {
+      let badge = "";
+      let dot = "dot-gray";
+      let actions = "";
+      if (!h.installed) {
+        badge = `<span class="badge">未安装</span>`;
+        actions = `<button class="btn btn-secondary btn-sm" data-open-ext="${escapeHtml(h.install_url)}">官方下载</button>`;
+      } else if (!h.logged_in) {
+        dot = "dot-amber";
+        badge = `<span class="badge badge-amber">已安装 · 未登录</span>`;
+        actions = `<button class="btn btn-primary btn-sm" data-auth-id="${escapeHtml(h.id)}" data-auth-switch="false">终端登录</button>`;
+      } else if (h.is_current_host) {
+        dot = "dot-green";
+        badge = `<span class="badge badge-blue">当前主控（防递归屏蔽）</span>`;
+      } else {
+        dot = h.enabled ? "dot-green" : "dot-gray";
+        badge = h.enabled
+          ? `<span class="badge badge-green">已就绪</span>`
+          : `<span class="badge">已停用</span>`;
+        actions = `
+          <button class="btn btn-ghost btn-sm" data-auth-id="${escapeHtml(h.id)}" data-auth-switch="true">切换账号</button>
+          <label class="toggle" style="margin-left:auto;">
+            <input type="checkbox" data-sub-toggle="${escapeHtml(h.id)}" ${h.enabled ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>`;
+      }
       return `<div class="engine-card">
-        <div class="engine-top">
-          <span class="engine-title">${escapeHtml(h.display_name)}</span>
-          ${badgeHtml}
+        <div class="engine-head">
+          <div style="display:flex;align-items:center;gap:7px;">
+            <span class="dot ${dot}"></span>
+            <strong>${escapeHtml(h.display_name)}</strong>
+          </div>
+          ${badge}
         </div>
-        <div class="engine-actions">${actionsHtml}</div>
+        <div class="engine-desc">${escapeHtml(h.strengths)}</div>
+        <div class="engine-foot">${actions}</div>
       </div>`;
     })
     .join("");
 
-  grid.querySelectorAll("[data-h-open]").forEach((btn) => {
-    btn.addEventListener("click", () => openUrl(btn.dataset.hOpen));
-  });
-  grid.querySelectorAll("[data-h-login]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+  el.querySelectorAll("[data-open-ext]").forEach((b) => b.addEventListener("click", () => openUrl(b.dataset.openExt)));
+  el.querySelectorAll("[data-auth-id]").forEach((b) => {
+    b.addEventListener("click", async () => {
       try {
-        const msg = await invoke("launch_harness_auth", { harnessId: btn.dataset.hLogin, switchAccount: false });
+        const msg = await invoke("launch_harness_auth", {
+          harnessId: b.dataset.authId,
+          switchAccount: b.dataset.authSwitch === "true",
+        });
         showToast(msg);
       } catch (e) {
         showToast(String(e), true);
       }
     });
   });
-  grid.querySelectorAll("[data-h-switch]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        const msg = await invoke("launch_harness_auth", { harnessId: btn.dataset.hSwitch, switchAccount: true });
-        showToast(msg);
-      } catch (e) {
-        showToast(String(e), true);
-      }
-    });
-  });
-  grid.querySelectorAll("[data-h-toggle]").forEach((chk) => {
+  el.querySelectorAll("[data-sub-toggle]").forEach((chk) => {
     chk.addEventListener("change", async () => {
       try {
-        const msg = await invoke("toggle_sub_harness", { harnessId: chk.dataset.hToggle, enabled: chk.checked });
+        const msg = await invoke("toggle_sub_harness", { harnessId: chk.dataset.subToggle, enabled: chk.checked });
         showToast(msg);
         await refreshStatus();
       } catch (e) {
@@ -688,121 +717,6 @@ function renderSubHarnesses(list) {
     });
   });
 }
-
-async function loadHabitsList() {
-  const el = $("habitsList");
-  if (!el || !invoke) return;
-  try {
-    const items = await invoke("list_habits");
-    if (!items || items.length === 0) {
-      el.innerHTML = `<div class="muted" style="margin:0;">暂无已沉淀的习惯。在 WorkBuddy 中说「记住一个习惯：…」即可自动记录。</div>`;
-      return;
-    }
-    el.innerHTML = items
-      .map(
-        (h) => `<div class="habit-row">
-          <div class="habit-main">
-            <span>${escapeHtml(h.text)}</span>
-            <span class="habit-meta">${escapeHtml(h.category)} · ${h.date}${h.source_host && h.source_host !== "seed" ? " · via:" + escapeHtml(h.source_host) : ""}</span>
-          </div>
-          <button class="btn-del" data-del-id="${escapeHtml(h.id)}">撤销</button>
-        </div>`
-      )
-      .join("");
-    el.querySelectorAll("[data-del-id]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        try {
-          const msg = await invoke("delete_habit", { target: btn.dataset.delId });
-          showToast(msg);
-          await loadHabitsList();
-          await refreshStatus();
-        } catch (e) {
-          showToast(String(e), true);
-        }
-      });
-    });
-  } catch (e) {
-    el.textContent = String(e);
-  }
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-// Logout Modal
-function syncLogoutTokenVisibility() {
-  const dirtyCount = statusData?.dirty_files?.length || 0;
-  const needTok = dirtyCount > 0 && $("chkLogoutPush").checked && !statusData?.has_in_memory_token;
-  $("logoutTokenBox").classList.toggle("hidden", !needTok);
-}
-
-$("btnOpenLogout").addEventListener("click", async () => {
-  await refreshStatus();
-  const dirty = statusData?.dirty_files || [];
-  if (dirty.length > 0) {
-    $("logoutDirtyInfo").textContent = `本次新沉淀记忆（${dirty.length} 项）：\n` + dirty.join("\n");
-    $("chkLogoutPush").disabled = false;
-    $("chkLogoutPush").checked = true;
-  } else {
-    $("logoutDirtyInfo").textContent = "本次未产生新的记忆文件变更。";
-    $("chkLogoutPush").checked = false;
-    $("chkLogoutPush").disabled = true;
-  }
-  $("chkKeepMcpSkill").checked = false;
-  syncLogoutTokenVisibility();
-  $("logoutModal").classList.remove("hidden");
-});
-
-$("chkLogoutPush").addEventListener("change", syncLogoutTokenVisibility);
-$("btnToggleLogoutToken").addEventListener("click", () => {
-  const inp = $("logoutTokenInput");
-  const isPwd = inp.type === "password";
-  inp.type = isPwd ? "text" : "password";
-  $("btnToggleLogoutToken").textContent = isPwd ? "隐藏密文" : "显示明文";
-});
-$("btnCloseLogout").addEventListener("click", () => $("logoutModal").classList.add("hidden"));
-$("btnCancelLogout").addEventListener("click", () => $("logoutModal").classList.add("hidden"));
-
-$("btnConfirmLogout").addEventListener("click", async () => {
-  const pushToCloud = !$("chkLogoutPush").disabled && $("chkLogoutPush").checked;
-  const keepMcpAndSkill = $("chkKeepMcpSkill").checked;
-  const cleanChatMode = document.querySelector('input[name="chatClean"]:checked')?.value || "current";
-  const tokenOverride = $("logoutTokenInput").value.trim() || null;
-
-  const btn = $("btnConfirmLogout");
-  btn.disabled = true;
-  btn.textContent = "正在登出并清理...";
-  try {
-    const res = await invoke("leave_guest", {
-      pushToCloud,
-      keepMcpAndSkill,
-      cleanChatMode,
-      tokenOverride,
-    });
-    $("logoutTokenInput").value = "";
-    $("logoutModal").classList.add("hidden");
-    showToast(res.message);
-    await refreshStatus();
-  } catch (e) {
-    showToast(String(e), true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "确认登出";
-  }
-});
-
-// ==================== API VAULT MANAGER ====================
-let apiVaultState = { exists: false, unlocked: true, models: [] };
-let currentApiProvider = "custom";
-
-const API_PRESETS = {
-  openrouter: { provider: "openrouter", id: "or-sonnet", name: "OpenRouter Claude", url: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4", strengths: "跨家高质量编码与长文写作" },
-  deepseek: { provider: "deepseek", id: "deepseek-r1", name: "DeepSeek R1", url: "https://api.deepseek.com/v1", model: "deepseek-reasoner", strengths: "低成本深度推理与中文分析" },
-  openai: { provider: "openai", id: "gpt-4.1-mini", name: "OpenAI GPT-4.1 Mini", url: "https://api.openai.com/v1", model: "gpt-4.1-mini", strengths: "高速结构化提取与日常批处理" },
-  gemini: { provider: "gemini", id: "gemini-flash", name: "Gemini 2.5 Flash", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", strengths: "超长上下文检索与快速总结" },
-  ollama: { provider: "ollama", id: "ollama-local", name: "本地 Ollama", url: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:14b", strengths: "完全离线本地推理，零隐私外泄" },
-};
 
 async function loadApiVault() {
   if (!invoke) return;
@@ -815,68 +729,55 @@ async function loadApiVault() {
 }
 
 function renderApiVault() {
-  const lockedEl = $("apiVaultLocked");
-  const listEl = $("apiModelsList");
-  const addBtn = $("btnOpenAddApi");
-
-  if (apiVaultState.exists && !apiVaultState.unlocked) {
-    lockedEl.classList.remove("hidden");
-    listEl.classList.add("hidden");
-    addBtn.classList.add("hidden");
-    return;
-  }
-  lockedEl.classList.add("hidden");
-  listEl.classList.remove("hidden");
-  addBtn.classList.remove("hidden");
+  const locked = apiVaultState.exists && !apiVaultState.unlocked;
+  $("apiVaultLocked").classList.toggle("hidden", !locked);
+  $("apiModelsList").classList.toggle("hidden", locked);
+  $("btnOpenAddApi").classList.toggle("hidden", locked);
+  if (locked) return;
 
   const models = apiVaultState.models || [];
-  if (models.length === 0) {
-    listEl.innerHTML = `<div class="muted" style="margin:0;">尚未添加 API 子模型。点击右上角「+ 添加 API 模型」，配置将以 AES-256-GCM 加密存入云端。</div>`;
+  if (!models.length) {
+    $("apiModelsList").innerHTML = `<div class="muted">尚未添加 API 子模型。点击右上角「+ 添加 API 模型」，配置将以 AES-256-GCM 密文存入私有库。</div>`;
     return;
   }
-  listEl.innerHTML = models
+  $("apiModelsList").innerHTML = models
     .map(
-      (m) => `<div class="habit-row">
-        <div class="habit-main">
-          <span><strong>${escapeHtml(m.display_name)}</strong> <code>${escapeHtml(m.id)}</code></span>
-          <span class="habit-meta">${escapeHtml(m.provider)} · ${escapeHtml(m.model_id)} · Key: ${escapeHtml(m.key_masked)}</span>
+      (m) => `<div class="item-row">
+        <div class="item-main">
+          <div class="item-title"><strong>${escapeHtml(m.display_name)}</strong> <code>${escapeHtml(m.id)}</code></div>
+          <div class="item-meta">${escapeHtml(m.provider)} · ${escapeHtml(m.model_id)} · Key: ${escapeHtml(m.key_masked)}</div>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;">
-          <label class="switch-wrap">
-            <input type="checkbox" data-api-toggle="${escapeHtml(m.id)}" ${m.enabled ? "checked" : ""} />
-          </label>
-          <button class="btn-mini" data-api-test="${escapeHtml(m.id)}">测试</button>
-          <button class="btn-del" data-api-del="${escapeHtml(m.id)}">删除</button>
+        <div class="item-actions">
+          <label class="toggle"><input type="checkbox" data-api-toggle="${escapeHtml(m.id)}" ${m.enabled ? "checked" : ""} /><span class="toggle-slider"></span></label>
+          <button class="btn btn-secondary btn-sm" data-api-test="${escapeHtml(m.id)}">测试</button>
+          <button class="btn btn-danger-outline btn-sm" data-api-del="${escapeHtml(m.id)}">删除</button>
         </div>
       </div>`
     )
     .join("");
 
-  listEl.querySelectorAll("[data-api-toggle]").forEach((chk) => {
+  $("apiModelsList").querySelectorAll("[data-api-toggle]").forEach((chk) => {
     chk.addEventListener("change", async () => {
       try {
         apiVaultState.models = await invoke("api_vault_toggle", { id: chk.dataset.apiToggle, enabled: chk.checked });
-        showToast(`已${chk.checked ? "启用" : "停用"} API 模型：${chk.dataset.apiToggle}`);
         renderApiVault();
       } catch (e) { showToast(String(e), true); }
     });
   });
-  listEl.querySelectorAll("[data-api-test]").forEach((btn) => {
+  $("apiModelsList").querySelectorAll("[data-api-test]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       btn.disabled = true;
-      btn.textContent = "测试中...";
+      btn.textContent = "测试中";
       try {
-        const msg = await invoke("api_vault_test", { id: btn.dataset.apiTest });
-        showToast(msg);
+        showToast(await invoke("api_vault_test", { id: btn.dataset.apiTest }));
       } catch (e) { showToast(String(e), true); }
       finally { btn.disabled = false; btn.textContent = "测试"; }
     });
   });
-  listEl.querySelectorAll("[data-api-del]").forEach((btn) => {
+  $("apiModelsList").querySelectorAll("[data-api-del]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
         apiVaultState.models = await invoke("api_vault_delete", { id: btn.dataset.apiDel });
-        showToast(`已删除 API 模型：${btn.dataset.apiDel}`);
         renderApiVault();
       } catch (e) { showToast(String(e), true); }
     });
@@ -885,32 +786,34 @@ function renderApiVault() {
 
 $("btnUnlockVault").addEventListener("click", async () => {
   const pass = $("vaultUnlockPass").value.trim();
-  if (!pass) { showToast("请输入保险箱口令", true); return; }
+  if (!pass) return;
   try {
-    const models = await invoke("api_vault_unlock", { passphrase: pass });
+    apiVaultState.models = await invoke("api_vault_unlock", { passphrase: pass });
+    apiVaultState.unlocked = true;
     $("vaultUnlockPass").value = "";
-    apiVaultState = { exists: true, unlocked: true, models };
-    showToast("保险箱已解锁（仅存内存，登出自动擦除）！");
     renderApiVault();
-  } catch (e) { showToast(String(e), true); }
+    showToast("保险箱已仅在内存中解锁");
+  } catch (e) {
+    showToast(String(e), true);
+  }
 });
 
 $("btnOpenAddApi").addEventListener("click", () => {
+  currentApiProvider = "custom";
+  ["apiId", "apiName", "apiUrl", "apiModel", "apiKey", "apiStrengths", "apiNewPass"].forEach((id) => ($(id).value = ""));
   $("apiNewPassWrap").classList.toggle("hidden", apiVaultState.exists);
-  $("addApiModal").classList.remove("hidden");
+  $("apiModelModal").classList.remove("hidden");
 });
-$("btnCloseAddApi").addEventListener("click", () => $("addApiModal").classList.add("hidden"));
-$("btnCancelAddApi").addEventListener("click", () => $("addApiModal").classList.add("hidden"));
 
-document.querySelectorAll("[data-preset]").forEach((btn) => {
+document.querySelectorAll("[data-api-preset]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    const p = API_PRESETS[btn.dataset.preset];
+    const p = API_PRESETS[btn.dataset.apiPreset];
     if (!p) return;
     currentApiProvider = p.provider;
     $("apiId").value = p.id;
-    $("apiDisplayName").value = p.name;
-    $("apiBaseUrl").value = p.url;
-    $("apiModelId").value = p.model;
+    $("apiName").value = p.name;
+    $("apiUrl").value = p.url;
+    $("apiModel").value = p.model;
     $("apiStrengths").value = p.strengths;
   });
 });
@@ -918,41 +821,604 @@ document.querySelectorAll("[data-preset]").forEach((btn) => {
 $("btnSaveApiModel").addEventListener("click", async () => {
   const entry = {
     id: $("apiId").value.trim(),
-    display_name: $("apiDisplayName").value.trim() || $("apiId").value.trim(),
+    display_name: $("apiName").value.trim() || $("apiId").value.trim(),
     provider: currentApiProvider,
-    base_url: $("apiBaseUrl").value.trim(),
-    model_id: $("apiModelId").value.trim(),
+    base_url: $("apiUrl").value.trim(),
+    model_id: $("apiModel").value.trim(),
     api_key: $("apiKey").value.trim(),
     strengths: $("apiStrengths").value.trim(),
     enabled: true,
   };
   if (!entry.id || !entry.base_url || !entry.model_id) {
-    showToast("请填写模型短 ID、Base URL 和 Model ID", true);
+    showToast("请填写调用 ID、Base URL 和模型名称", true);
     return;
   }
   const passphrase = $("apiNewPass").value.trim() || null;
   try {
-    const models = await invoke("api_vault_upsert", { passphrase, entry });
-    apiVaultState = { exists: true, unlocked: true, models };
-    ["apiId", "apiDisplayName", "apiBaseUrl", "apiModelId", "apiKey", "apiStrengths", "apiNewPass"].forEach((k) => ($(k).value = ""));
-    $("addApiModal").classList.add("hidden");
-    showToast("已用 AES-256-GCM 加密保存 API 模型（登出时将密文同步回云端）！");
+    apiVaultState.models = await invoke("api_vault_upsert", { passphrase, entry });
+    apiVaultState.exists = true;
+    apiVaultState.unlocked = true;
+    $("apiModelModal").classList.add("hidden");
     renderApiVault();
+    showToast("已加密保存 API 模型：" + entry.display_name);
     await refreshStatus();
-  } catch (e) { showToast(String(e), true); }
+  } catch (e) {
+    showToast(String(e), true);
+  }
 });
 
-// Close-window guard when still mounted
-if (window.__TAURI__?.event?.listen) {
-  window.__TAURI__.event.listen("close-requested-while-mounted", () => {
+// ==================== PANEL 5: MEMORY CENTER ====================
+async function loadHabits() {
+  if (!invoke) return;
+  try {
+    allHabitsCache = await invoke("list_habits", { capsuleSlug: currentMemSlug || null });
+    $("navBadgeMemory").classList.toggle("hidden", allHabitsCache.length === 0);
+    $("navBadgeMemory").textContent = String(allHabitsCache.length);
+    renderHabits();
+  } catch (e) {
+    $("habitsList").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`;
+  }
+}
+
+function renderHabits() {
+  const kw = ($("memSearchInput").value || "").trim().toLowerCase();
+  const list = kw
+    ? allHabitsCache.filter((h) => (h.text + " " + h.category + " " + h.source_host).toLowerCase().includes(kw))
+    : allHabitsCache;
+  if (!list.length) {
+    $("habitsList").innerHTML = `<div class="muted">${kw ? "没有匹配的记忆条目。" : "当前仓库暂无已沉淀的长期习惯。在对话中直接说「记住一个习惯：……」即可自动记录。"}</div>`;
+    return;
+  }
+  $("habitsList").innerHTML = list
+    .map(
+      (h) => `<div class="item-row">
+        <div class="item-main">
+          <div class="item-title">
+            <span class="badge">${escapeHtml(h.category)}</span>
+            <span>${escapeHtml(h.text)}</span>
+          </div>
+          <div class="item-meta">来源：${escapeHtml(h.source_host)} · ${escapeHtml(h.ts)} · v${h.ver}</div>
+        </div>
+        <div class="item-actions">
+          <button class="btn btn-danger-outline btn-sm" data-del-habit="${escapeHtml(h.id)}">撤销</button>
+        </div>
+      </div>`
+    )
+    .join("");
+
+  $("habitsList").querySelectorAll("[data-del-habit]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        showToast(await invoke("delete_habit", { target: btn.dataset.delHabit, capsuleSlug: currentMemSlug || null }));
+        await loadHabits();
+        await refreshStatus();
+      } catch (e) {
+        showToast(String(e), true);
+      }
+    });
+  });
+}
+
+$("memCapsuleSelect").addEventListener("change", (e) => {
+  currentMemSlug = e.target.value;
+  loadHabits();
+});
+$("memSearchInput").addEventListener("input", renderHabits);
+$("btnRefreshHabits").addEventListener("click", loadHabits);
+
+// ==================== SHARED RFC-8628 DEVICE FLOW ENGINE ====================
+function stopOAuthFlow(flow) {
+  flow.sid += 1;
+  if (flow.timer) {
+    clearTimeout(flow.timer);
+    flow.timer = null;
+  }
+  flow.busy = false;
+}
+
+async function runOAuthPollTick(flow, sid, statusElId, onAuthorized, onEnded) {
+  if (sid !== flow.sid || !flow.deviceCode || flow.busy) return;
+  flow.busy = true;
+  try {
+    const poll = await invoke("github_device_poll", { deviceCode: flow.deviceCode });
+    if (sid !== flow.sid) return;
+    $(statusElId).textContent = poll.message;
+    if (poll.status === "authorized") {
+      stopOAuthFlow(flow);
+      await onAuthorized();
+      return;
+    } else if (poll.status === "expired" || poll.status === "denied") {
+      stopOAuthFlow(flow);
+      showToast(poll.message, true);
+      onEnded();
+      return;
+    } else if (poll.status === "slow_down") {
+      flow.intervalSec = poll.retry_after ? poll.retry_after + 1 : flow.intervalSec + 6;
+    } else if (poll.retry_after && poll.retry_after + 1 > flow.intervalSec) {
+      flow.intervalSec = poll.retry_after + 1;
+    }
+  } catch (e) {
+    if (sid !== flow.sid) return;
+    $(statusElId).textContent = `网络波动（${String(e)}），${flow.intervalSec}秒后自动重试...`;
+  } finally {
+    flow.busy = false;
+  }
+  if (sid === flow.sid) {
+    flow.timer = setTimeout(() => runOAuthPollTick(flow, sid, statusElId, onAuthorized, onEnded), flow.intervalSec * 1000);
+  }
+}
+
+// --- Login Page OAuth ---
+$("btnGithubOAuth").addEventListener("click", async () => {
+  const btn = $("btnGithubOAuth");
+  btn.disabled = true;
+  btn.textContent = "正在请求配对码...";
+  try {
+    const start = await invoke("github_device_start", { openBrowser: true });
+    stopOAuthFlow(loginOAuth);
+    loginOAuth.deviceCode = start.device_code;
+    loginOAuth.userCode = start.user_code;
+    loginOAuth.url = start.verification_uri;
+    loginOAuth.intervalSec = Math.max(6, (start.interval || 5) + 1);
+    $("oauthUserCode").textContent = start.user_code;
+    $("oauthPollStatus").textContent = "正在等待你在浏览器点击 Authorize...";
+    $("oauthIdleWrap").classList.add("hidden");
+    $("oauthPendingWrap").classList.remove("hidden");
+    showToast("已复制配对码并打开 GitHub 授权页");
+
+    const sid = loginOAuth.sid;
+    loginOAuth.timer = setTimeout(
+      () =>
+        runOAuthPollTick(
+          loginOAuth,
+          sid,
+          "oauthPollStatus",
+          async () => {
+            $("oauthPendingWrap").classList.add("hidden");
+            $("oauthReposWrap").classList.remove("hidden");
+            await loadLoginOAuthRepos();
+          },
+          () => {
+            $("oauthPendingWrap").classList.add("hidden");
+            $("oauthIdleWrap").classList.remove("hidden");
+          }
+        ),
+      loginOAuth.intervalSec * 1000
+    );
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "使用 GitHub 账号一键登录";
+  }
+});
+
+$("btnCopyOAuthCode").addEventListener("click", (e) => copyText(loginOAuth.userCode, e.currentTarget));
+$("btnOpenOAuthUrl").addEventListener("click", () => openUrl(loginOAuth.url || "https://github.com/login/device"));
+$("btnManualPollOAuth").addEventListener("click", () => {
+  if (!loginOAuth.deviceCode || loginOAuth.busy) return;
+  if (loginOAuth.timer) clearTimeout(loginOAuth.timer);
+  $("oauthPollStatus").textContent = "正在立即核验授权状态...";
+  runOAuthPollTick(
+    loginOAuth,
+    loginOAuth.sid,
+    "oauthPollStatus",
+    async () => {
+      $("oauthPendingWrap").classList.add("hidden");
+      $("oauthReposWrap").classList.remove("hidden");
+      await loadLoginOAuthRepos();
+    },
+    () => {
+      $("oauthPendingWrap").classList.add("hidden");
+      $("oauthIdleWrap").classList.remove("hidden");
+    }
+  );
+});
+$("btnCancelOAuth").addEventListener("click", () => {
+  stopOAuthFlow(loginOAuth);
+  $("oauthPendingWrap").classList.add("hidden");
+  $("oauthIdleWrap").classList.remove("hidden");
+});
+
+async function loadLoginOAuthRepos() {
+  $("oauthReposList").innerHTML = `<div class="muted">正在扫描你的个人仓库...</div>`;
+  try {
+    const resp = await invoke("github_discover_repos");
+    loginOAuth.username = resp.username;
+    loginOAuth.repos = resp.repos || [];
+    $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${loginOAuth.repos.length} 个仓库）`;
+    if (!loginOAuth.repos.length) {
+      $("oauthReposList").innerHTML = `<div class="muted">尚未发现名称含 Orchestrator 的仓库，可在下方一键从空白模板新建私有库。</div>`;
+      return;
+    }
+    $("oauthReposList").innerHTML = loginOAuth.repos
+      .map(
+        (r) => `<label class="item-row" style="cursor:pointer;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" checked />
+            <div class="item-main">
+              <div class="item-title"><strong>${escapeHtml(r.full_name)}</strong> ${r.private ? '<span class="badge">Private</span>' : ""}</div>
+              <div class="item-meta">默认口令：<code>orch-${escapeHtml(r.full_name.toLowerCase().replace(/[^a-z0-9]+/g, "-"))}</code></div>
+            </div>
+          </div>
+        </label>`
+      )
+      .join("");
+  } catch (e) {
+    $("oauthReposList").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`;
+  }
+}
+
+$("btnRefreshOAuthRepos").addEventListener("click", loadLoginOAuthRepos);
+$("btnCreateRepoFromTpl").addEventListener("click", async () => {
+  const repoName = $("newRepoNameInput").value.trim() || "Orchestrator";
+  const btn = $("btnCreateRepoFromTpl");
+  btn.disabled = true;
+  btn.textContent = "创建中...";
+  try {
+    const created = await invoke("github_create_repo", { repoName });
+    $("newRepoNameInput").value = "";
+    showToast(`已基于模板创建私有库：${created.full_name}`);
+    await loadLoginOAuthRepos();
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "新建私有库";
+  }
+});
+
+$("btnMountSelectedRepos").addEventListener("click", async () => {
+  const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked')).map((i) => i.value);
+  const selectedHosts = Array.from(document.querySelectorAll('input[name="oauthHostSelect"]:checked')).map((i) => i.value);
+  if (!repoUrls.length) return showToast("请至少勾选一个仓库", true);
+  const btn = $("btnMountSelectedRepos");
+  btn.disabled = true;
+  btn.textContent = "正在拉取仓库并初始化...";
+  try {
+    const res = await invoke("mount_capsules", {
+      repoUrls,
+      selectedHosts,
+      githubUser: loginOAuth.username || null,
+    });
+    showToast(res.message);
+    await refreshStatus();
+    switchTab("workbench");
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "挂载所选仓库并进入工作台";
+  }
+});
+
+// --- Login Page Manual PAT ---
+$("btnToggleToken").addEventListener("click", () => {
+  const inp = $("tokenInput");
+  inp.type = inp.type === "password" ? "text" : "password";
+  $("btnToggleToken").textContent = inp.type === "password" ? "明文" : "隐藏";
+});
+
+$("btnCheckRepo").addEventListener("click", async () => {
+  const repoUrl = $("repoUrl").value.trim();
+  const token = $("tokenInput").value.trim() || null;
+  if (!repoUrl) return ($("repoCheckMsg").textContent = "请先填写仓库地址");
+  $("btnCheckRepo").disabled = true;
+  try {
+    const res = await invoke("check_repo", { repoUrl, token });
+    $("repoCheckMsg").textContent = res.message;
+  } catch (e) {
+    $("repoCheckMsg").textContent = String(e);
+  } finally {
+    $("btnCheckRepo").disabled = false;
+  }
+});
+
+$("btnStartLogin").addEventListener("click", async () => {
+  const repoUrl = $("repoUrl").value.trim();
+  const token = $("tokenInput").value.trim();
+  const selectedHosts = Array.from(document.querySelectorAll('input[name="manualHostSelect"]:checked')).map((i) => i.value);
+  if (!repoUrl || !token) return showToast("请填写私有仓库地址与 Token", true);
+  const btn = $("btnStartLogin");
+  btn.disabled = true;
+  btn.textContent = "正在拉取仓库...";
+  try {
+    const res = await invoke("mount_guest", { repoUrl, token, selectedHosts });
+    $("tokenInput").value = "";
+    showToast(res.message);
+    await refreshStatus();
+    switchTab("workbench");
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "挂载并进入工作台";
+  }
+});
+
+// ==================== ADD ACCOUNT / REPO MODAL + BILATERAL CONFLICT ====================
+function openAddAccountModal() {
+  stopOAuthFlow(addOAuth);
+  $("addOAuthIdle").classList.remove("hidden");
+  $("addOAuthPending").classList.add("hidden");
+  $("addOAuthReposWrap").classList.add("hidden");
+  $("addPatUrl").value = "";
+  $("addPatToken").value = "";
+  $("addAccountModal").classList.remove("hidden");
+}
+
+$("btnQuickAddRepo").addEventListener("click", openAddAccountModal);
+$("btnOpenAddAccount").addEventListener("click", openAddAccountModal);
+
+document.querySelectorAll("[data-add-mode]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("[data-add-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+    $("addModeOAuth").classList.toggle("hidden", btn.dataset.addMode !== "oauth");
+    $("addModePat").classList.toggle("hidden", btn.dataset.addMode !== "pat");
+  });
+});
+
+$("btnAddOAuthStart").addEventListener("click", async () => {
+  const btn = $("btnAddOAuthStart");
+  btn.disabled = true;
+  try {
+    // Do NOT force-open browser automatically so user can copy URL for incognito/account switch if desired
+    const start = await invoke("github_device_start", { openBrowser: false });
+    stopOAuthFlow(addOAuth);
+    addOAuth.deviceCode = start.device_code;
+    addOAuth.userCode = start.user_code;
+    addOAuth.url = start.verification_uri;
+    addOAuth.intervalSec = Math.max(6, (start.interval || 5) + 1);
+    $("addOAuthCode").textContent = start.user_code;
+    $("addOAuthStatus").textContent = "等待在浏览器确认授权（配对码已复制）...";
+    $("addOAuthIdle").classList.add("hidden");
+    $("addOAuthPending").classList.remove("hidden");
+
+    const sid = addOAuth.sid;
+    addOAuth.timer = setTimeout(
+      () =>
+        runOAuthPollTick(
+          addOAuth,
+          sid,
+          "addOAuthStatus",
+          async () => {
+            $("addOAuthPending").classList.add("hidden");
+            $("addOAuthReposWrap").classList.remove("hidden");
+            await loadAddOAuthRepos();
+          },
+          () => {
+            $("addOAuthPending").classList.add("hidden");
+            $("addOAuthIdle").classList.remove("hidden");
+          }
+        ),
+      addOAuth.intervalSec * 1000
+    );
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btnAddCopyCode").addEventListener("click", (e) => copyText(addOAuth.userCode, e.currentTarget));
+$("btnAddCopyUrl").addEventListener("click", (e) => copyText(addOAuth.url || "https://github.com/login/device", e.currentTarget));
+$("btnAddOpenUrl").addEventListener("click", () => openUrl(addOAuth.url || "https://github.com/login/device"));
+$("btnAddManualPoll").addEventListener("click", () => {
+  if (!addOAuth.deviceCode || addOAuth.busy) return;
+  if (addOAuth.timer) clearTimeout(addOAuth.timer);
+  $("addOAuthStatus").textContent = "正在立即核验授权状态...";
+  runOAuthPollTick(
+    addOAuth,
+    addOAuth.sid,
+    "addOAuthStatus",
+    async () => {
+      $("addOAuthPending").classList.add("hidden");
+      $("addOAuthReposWrap").classList.remove("hidden");
+      await loadAddOAuthRepos();
+    },
+    () => {
+      $("addOAuthPending").classList.add("hidden");
+      $("addOAuthIdle").classList.remove("hidden");
+    }
+  );
+});
+
+async function loadAddOAuthRepos() {
+  $("addOAuthReposList").innerHTML = `<div class="muted">正在扫描该账号下的仓库...</div>`;
+  try {
+    const resp = await invoke("github_discover_repos");
+    addOAuth.username = resp.username;
+    addOAuth.repos = resp.repos || [];
+    $("addOAuthUserBadge").textContent = `已授权 @${resp.username}（发现 ${addOAuth.repos.length} 个仓库）`;
+    if (!addOAuth.repos.length) {
+      $("addOAuthReposList").innerHTML = `<div class="muted">未发现 Orchestrator 仓库。</div>`;
+      return;
+    }
+    $("addOAuthReposList").innerHTML = addOAuth.repos
+      .map(
+        (r) => `<label class="item-row" style="cursor:pointer;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <input type="checkbox" name="addOAuthRepoChk" value="${escapeHtml(r.clone_url)}" checked />
+            <div class="item-main">
+              <div class="item-title"><strong>${escapeHtml(r.full_name)}</strong></div>
+            </div>
+          </div>
+        </label>`
+      )
+      .join("");
+  } catch (e) {
+    $("addOAuthReposList").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`;
+  }
+}
+
+async function submitAppend(ctx, aliasOverrides = {}, existingRenames = {}) {
+  try {
+    let res;
+    if (ctx.mode === "oauth") {
+      res = await invoke("append_capsules_oauth", {
+        repoUrls: ctx.repoUrls,
+        githubUser: ctx.username || null,
+        aliasOverrides,
+        existingRenames,
+      });
+    } else {
+      res = await invoke("append_capsules_manual", {
+        repoUrl: ctx.patUrl,
+        token: ctx.patToken,
+        aliasOverrides,
+        existingRenames,
+      });
+    }
+
+    if (!res.ok && res.conflicts && res.conflicts.length > 0) {
+      pendingAppendCtx = { ...ctx, conflicts: res.conflicts };
+      openConflictModal(res.conflicts);
+      return;
+    }
+
+    $("addAccountModal").classList.add("hidden");
+    $("conflictModal").classList.add("hidden");
+    pendingAppendCtx = null;
+    showToast(res.message);
+    await refreshStatus();
+  } catch (e) {
+    showToast(String(e), true);
+  }
+}
+
+$("btnConfirmAppendOAuth").addEventListener("click", async () => {
+  const repoUrls = Array.from(document.querySelectorAll('input[name="addOAuthRepoChk"]:checked')).map((i) => i.value);
+  if (!repoUrls.length) return showToast("请至少勾选一个仓库", true);
+  const btn = $("btnConfirmAppendOAuth");
+  btn.disabled = true;
+  await submitAppend({ mode: "oauth", repoUrls, username: addOAuth.username });
+  btn.disabled = false;
+});
+
+$("btnConfirmAppendPat").addEventListener("click", async () => {
+  const patUrl = $("addPatUrl").value.trim();
+  const patToken = $("addPatToken").value.trim();
+  if (!patUrl || !patToken) return showToast("请填写仓库地址与 Token", true);
+  const btn = $("btnConfirmAppendPat");
+  btn.disabled = true;
+  await submitAppend({ mode: "pat", patUrl, patToken });
+  btn.disabled = false;
+});
+
+function openConflictModal(conflicts) {
+  $("conflictPairsContainer").innerHTML = conflicts
+    .map(
+      (c, i) => `<div class="conflict-pair">
+        <div class="conflict-side">
+          <strong>已有仓库：${escapeHtml(c.existing_repo_name)}</strong>
+          <span>所属 @${escapeHtml(c.existing_owner || "-")}</span>
+          <div class="alias-editor">
+            <span class="alias-prefix">orch-</span>
+            <input type="text" class="alias-input" data-conf-existing="${i}" value="${escapeHtml(c.existing_alias)}" />
+          </div>
+        </div>
+        <div class="conflict-side">
+          <strong>新加入仓库：${escapeHtml(c.incoming_repo_name)}</strong>
+          <span>所属 @${escapeHtml(c.incoming_owner || "-")}</span>
+          <div class="alias-editor">
+            <span class="alias-prefix">orch-</span>
+            <input type="text" class="alias-input" data-conf-incoming="${i}" value="${escapeHtml(c.incoming_alias + "-2")}" />
+          </div>
+        </div>
+      </div>`
+    )
+    .join("");
+  $("conflictModal").classList.remove("hidden");
+}
+
+$("btnResolveConflicts").addEventListener("click", async () => {
+  if (!pendingAppendCtx) return;
+  const aliasOverrides = {};
+  const existingRenames = {};
+  for (let i = 0; i < pendingAppendCtx.conflicts.length; i++) {
+    const c = pendingAppendCtx.conflicts[i];
+    const exVal = document.querySelector(`[data-conf-existing="${i}"]`)?.value.trim() || c.existing_alias;
+    const inVal = document.querySelector(`[data-conf-incoming="${i}"]`)?.value.trim() || c.incoming_alias;
+    if (exVal.toLowerCase() === inVal.toLowerCase()) {
+      return showToast("两个仓库的新口令后缀不能相同，请修改其中一个或两个", true);
+    }
+    if (exVal !== c.existing_alias) existingRenames[c.existing_slug] = exVal;
+    aliasOverrides[c.incoming_repo_url] = inVal;
+  }
+  const btn = $("btnResolveConflicts");
+  btn.disabled = true;
+  await submitAppend(pendingAppendCtx, aliasOverrides, existingRenames);
+  btn.disabled = false;
+});
+
+// ==================== SAFE LOGOUT & CLOSE GUARD ====================
+function syncLogoutTokenBox() {
+  const dirtyCount = (statusData?.dirty_files || []).length;
+  const needTok = dirtyCount > 0 && $("chkLogoutPush").checked && !statusData?.has_in_memory_token;
+  $("logoutTokenBox").classList.toggle("hidden", !needTok);
+}
+
+async function openLogoutModal() {
+  await refreshStatus();
+  const dirty = statusData?.dirty_files || [];
+  if (dirty.length > 0) {
+    $("logoutDirtyInfo").textContent = `待同步变更（${dirty.length} 项）：\n` + dirty.join("\n");
+    $("chkLogoutPush").disabled = false;
+    $("chkLogoutPush").checked = true;
+  } else {
+    $("logoutDirtyInfo").textContent = "本次未产生新的记忆或策略变更。";
+    $("chkLogoutPush").checked = false;
+    $("chkLogoutPush").disabled = true;
+  }
+  $("chkKeepMcpSkill").checked = false;
+  syncLogoutTokenBox();
+  $("logoutModal").classList.remove("hidden");
+}
+
+$("btnOpenLogout").addEventListener("click", openLogoutModal);
+$("chkLogoutPush").addEventListener("change", syncLogoutTokenBox);
+
+$("btnConfirmLogout").addEventListener("click", async () => {
+  const pushToCloud = !$("chkLogoutPush").disabled && $("chkLogoutPush").checked;
+  const keepMcpAndSkill = $("chkKeepMcpSkill").checked;
+  const cleanChatMode = document.querySelector('input[name="chatClean"]:checked')?.value || "current";
+  const tokenOverride = $("logoutTokenInput").value.trim() || null;
+  const btn = $("btnConfirmLogout");
+  btn.disabled = true;
+  btn.textContent = "正在安全登出...";
+  try {
+    const res = await invoke("leave_guest", { pushToCloud, keepMcpAndSkill, cleanChatMode, tokenOverride });
+    $("logoutTokenInput").value = "";
+    $("logoutModal").classList.add("hidden");
+    showToast(res.message);
+    await refreshStatus();
+  } catch (e) {
+    showToast(String(e), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "确认安全登出";
+  }
+});
+
+$("btnRefreshAll").addEventListener("click", refreshStatus);
+$("btnRefreshEngines").addEventListener("click", async () => {
+  await refreshStatus();
+  await loadApiVault();
+});
+
+$("btnGuardForceClose").addEventListener("click", async () => {
+  if (invoke) await invoke("force_close_window");
+});
+$("btnGuardGoLogout").addEventListener("click", () => {
+  $("closeGuardModal").classList.add("hidden");
+  openLogoutModal();
+});
+
+if (listen) {
+  listen("close-requested-while-mounted", () => {
     $("closeGuardModal").classList.remove("hidden");
   });
 }
-$("btnCloseGuardCancel").addEventListener("click", () => $("closeGuardModal").classList.add("hidden"));
-$("btnCloseGuardForce").addEventListener("click", () => invoke("force_close_window"));
-$("btnCloseGuardLogout").addEventListener("click", () => {
-  $("closeGuardModal").classList.add("hidden");
-  $("btnOpenLogout").click();
-});
 
+// Initial boot
 refreshStatus();

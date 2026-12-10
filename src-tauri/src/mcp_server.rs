@@ -4,6 +4,7 @@ use crate::harnesses::{
     list_models_for_harness, normalize_host,
 };
 use crate::memory_store;
+use crate::orchestration;
 use crate::roam_ops::{read_capsules_registry, CapsulesRegistry};
 use chrono::Local;
 use serde_json::{json, Value};
@@ -101,7 +102,7 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {}, "prompts": {} },
-                    "serverInfo": { "name": "my-orchestrator", "version": "2.1.0-native" },
+                    "serverInfo": { "name": "my-orchestrator", "version": "4.0.0-native" },
                     "instructions": instructions
                 }
             }),
@@ -471,16 +472,27 @@ fn handle_tool_call(
             let include_protocol = args.get("include_protocol").and_then(|v| v.as_bool()).unwrap_or(false);
             let profile = fs::read_to_string(orch_home.join("memory/profile.md")).unwrap_or_default();
             let habits = fs::read_to_string(orch_home.join("memory/habits.md")).unwrap_or_default();
-            let subs = format_sub_harnesses_summary(orch_home, current_host);
+            let sub_list = discover_sub_harnesses(orch_home, current_host);
+            let api_models: Vec<api_vault::ApiModelPublic> = api_vault::load_ephemeral_passphrase()
+                .and_then(|pass| api_vault::load_vault(orch_home, &pass).ok())
+                .map(|list| list.iter().map(api_vault::to_public).collect())
+                .unwrap_or_default();
+            let orch_cfg = orchestration::load_orchestration(orch_home);
+            let charter = orchestration::compile_runtime_charter(
+                &orch_cfg,
+                current_host,
+                &sub_list,
+                &api_models,
+            );
             let mem_ver = memory_store::current_version(orch_home);
             *last_seen_ver = mem_ver;
 
             let mut out = format!(
-                "=== PERSONAL ORCHESTRATOR HOME: {} ===\nCurrent Main Harness: {}\nMemory Version: v{}\nSub-Harnesses: {}\n\n{}\n\n{}",
+                "=== PERSONAL ORCHESTRATOR HOME: {} ===\nCurrent Main Harness: {}\nMemory Version: v{}\n\n{}\n\n{}\n\n{}",
                 orch_home.display(),
                 current_host,
                 mem_ver,
-                serde_json::to_string(&subs["callable_sub_harnesses"]).unwrap_or_default(),
+                charter.trim(),
                 profile.trim(),
                 habits.trim()
             );

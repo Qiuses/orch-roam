@@ -1,6 +1,6 @@
 [package]
 name = "orch-roam"
-version = "3.0.1"
+version = "4.0.0"
 description = "OrchRoam — Personal Agent Orchestrator roaming app & embedded MCP server"
 authors = ["Qiuses"]
 edition = "2021"

@@ -9,11 +9,11 @@
 
 ## 核心特性
 
-1. **GitHub 一键登录 + 多灵魂库自由隔离**：App 内直接通过 GitHub OAuth Device Flow 授权登录，自动扫描账号下全部 Orchestrator 仓库，也可一键从公开模板新建场景私有库（如工作、写作、研究）。只注册 1 个 `my-orchestrator` MCP，同时生成 `/my-orch`（默认库）与 `/orch-<场景名>` 专属 Skill，并支持在面板里**免重启热切换默认库**。
-2. **4 大桌面主控实时共享同一个大脑**：同时勾选挂载 WorkBuddy、Antigravity、ChatGPT（工作模式 / Codex）、Claude Desktop，任意一个软件里新教的习惯会在毫秒级通过版本号增量实时同步给其他主控。
-3. **多子 Harness + 加密 API 子模型控制中心**：自动识别本机 `agy` / `codex` / `claude` / `opencode` / `gemini`（防递归自屏蔽），并内置 AES-256-GCM 二次加密 API 保险箱（OpenRouter / DeepSeek / OpenAI / Gemini / Ollama），密文随私有库漫游。
-4. **绝对隐私与零残留退场**：GitHub Token 仅暂存于进程内存（绝不落盘、不进钥匙串），登出自动遍历所有已挂载仓库执行语义无冲突推送，并支持「是否保留 MCP/Skill」与「三档本地水印对话清理」，关闭窗口时自动防忘登出拦截。
-5. **纯裸机免 Git 兜底**：本机没装 `git` 时自动无缝切换为纯 Rust GitHub REST API 直连拉取与无冲突推送。
+1. **多账号同时挂载 + 便携自定义口令**：App 内通过 GitHub 一键登录自动连接全部个人仓库，也支持已登录状态下随时追加第二个 GitHub 账号或他人私有库（独立凭据池、互不串号）。默认口令为 `orch-<用户名>-<仓库名>`，支持自定义 `orch-` 后缀并存入仓库 `capsule.json` 随云端漫游，遇本机重名自动弹出双边改名解决。
+2. **主控软件状态中心（零强杀、按需生效）**：仓库登录与主控重启彻底解耦，绝不批量强杀正在运行的桌面软件。在「工作台」按 WorkBuddy / Antigravity / ChatGPT（工作模式 / Codex）/ Claude Desktop 独立检测 MCP 与 Skill 状态，就地完成单点安全重启、一键补装 Skill，并按各宿主专属语法一键复制触发口令与访客隔离首句。
+3. **编排底座下沉 + 一库一策可视化配置**：工程编排与多 Agent 调度底座内置于软件与 MCP，仓库仅保留轻量参数文件 `orchestration.json`。工作库可开「软件工程双脑 + 交叉审查 + 禁自动提交」，写作/研究库可设为「写作/研究模式」，修改即落盘、登出自动无冲突同步。
+4. **多子引擎 + AES-256-GCM 加密 API 保险箱**：自动识别本机 `agy` / `codex` / `claude` / `opencode`（防递归自屏蔽），并内置二次加密 API 子模型库（OpenRouter / DeepSeek / OpenAI / Gemini / Ollama），密文随私有库漫游。
+5. **绝对隐私、纯裸机免 Git 与零残留退场**：所有 GitHub 凭据仅存当前进程内存；无 `git` 环境下自动切换纯 Rust REST API 无冲突同步；支持单库卸载、单账号登出与全部零残留登出（含三档本地对话清理与关窗防忘拦截）。
 
 ---
 
