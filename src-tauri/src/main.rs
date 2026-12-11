@@ -79,10 +79,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<AppStatus, String> {
 
 #[tauri::command]
 fn check_mcp_approval() -> bool {
-    let since = roam_ops::read_session_meta()
-        .map(|m| m.started_at_ms)
-        .unwrap_or(0);
-    roam_ops::is_mcp_approved_since(since)
+    hosts::is_workbuddy_mcp_approved()
 }
 
 #[derive(serde::Serialize)]

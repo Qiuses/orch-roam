@@ -158,10 +158,6 @@ pub fn mcp_json_path() -> PathBuf {
     workbuddy_dir().join("mcp.json")
 }
 
-pub fn mcp_approvals_path() -> PathBuf {
-    workbuddy_dir().join("mcp-approvals.json")
-}
-
 pub fn skill_dir_path() -> PathBuf {
     workbuddy_dir().join("skills").join(SKILL_NAME)
 }
@@ -343,29 +339,6 @@ pub fn get_mounted_orch_dir(mcp_path: &Path) -> Option<PathBuf> {
 
 /// Auto-detect whether WorkBuddy has approved `my-orchestrator` in mcp-approvals.json
 /// at or after `since_ms` (or at all if `since_ms == 0`).
-pub fn is_mcp_approved_since(since_ms: i64) -> bool {
-    let p = mcp_approvals_path();
-    let Ok(raw) = fs::read_to_string(p) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    let Some(map) = val.as_object() else {
-        return false;
-    };
-    for (k, v) in map {
-        if k.ends_with(&format!("::{}", SERVER_KEY)) {
-            if let Some(ts) = v.as_i64() {
-                if since_ms == 0 || ts >= since_ms {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 pub fn get_dirty_memory_files(orch_dir: &Path) -> Vec<String> {
     if !orch_dir.join(".git").is_dir() {
         // Zero-Git API mode: check if memory files were modified after session start
@@ -532,7 +505,7 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
     // v4.0: no forced blocking login wizard; mounted == ready to enter Workbench
     let login_completed = mounted;
     let needs_workbuddy_approval = mounted_hosts.iter().any(|h| h == "workbuddy");
-    let mcp_approved = mounted && (!needs_workbuddy_approval || is_mcp_approved_since(started_at_ms));
+    let mcp_approved = mounted && (!needs_workbuddy_approval || hosts::is_workbuddy_mcp_approved());
 
     // Attach accurate repo_count to each in-memory account
     let mut accounts = account_list;

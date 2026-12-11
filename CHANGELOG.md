@@ -1,5 +1,9 @@
 # Changelog
 
+## v5.0.1 (2026-12-11)
+- **修复 Antigravity 加载全部 OrchRoam Skill 报 YAML 解析错误**：`SKILL.md` 的 YAML frontmatter `description` 字段统一使用双引号安全转义（修复原未加引号的 `[OrchRoam]` 被 YAML 解析为数组导致 `failed to parse frontmatter: yaml: line 1: did not find expected key` 的问题）。
+- **修复 WorkBuddy 已信任 MCP 但仍显示「需信任 MCP 服务」且右下角 Toast 循环弹窗**：统一 `hosts.rs`、`roam_ops.rs` 与前端轮询对 `~/.workbuddy/mcp-approvals.json` 的判定逻辑，正确识别 WorkBuddy 真实的毫秒时间戳审批格式；同时为前端轮询增加去重防抖保护，并修复引导步骤列表中的双序号显示瑕疵。
+
 ## v5.0.0 (2026-12-11)
 - **三态统一身份与工作区模型（彻底替代旧 `/my-orch`）**：软件内选定 1 个「核心身份库」，其余场景仓库可独立开关是否加入 `/orch-all`（同账号默认开、他人账号默认关）；统一为 `/orch-core`（仅核心身份）、`/orch-all`（核心身份 + 全部已开启场景轻量目录索引 + 跨库只读检索）与 `/orch-<场景名>`（核心身份 + 单场景聚焦与定向写入）；「记忆中心」支持「全部已挂载仓库」跨库检索。
 - **跨宿主异步编排底座 + Cospan 快捷指令格 + Swarm 协作看板**：

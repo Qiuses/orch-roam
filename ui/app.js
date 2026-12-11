@@ -191,13 +191,19 @@ function startDurationTicker(startedAtMs) {
   durationTimer = setInterval(tick, 1000);
 }
 
+let wbApprovalNotified = false;
+
 function stopWbApprovalWatcher() {
   if (wbApprovalTimer) { clearInterval(wbApprovalTimer); wbApprovalTimer = null; }
 }
 
 function syncWbApprovalWatcher(hosts) {
   const wbNeeds = (hosts || []).some((h) => h.id === "workbuddy" && h.status_code === "needs_mcp_approval");
-  if (!wbNeeds) { stopWbApprovalWatcher(); return; }
+  if (!wbNeeds) {
+    stopWbApprovalWatcher();
+    wbApprovalNotified = false;
+    return;
+  }
   if (wbApprovalTimer) return;
   let busy = false;
   wbApprovalTimer = setInterval(async () => {
@@ -206,7 +212,10 @@ function syncWbApprovalWatcher(hosts) {
     try {
       if (await invoke("check_mcp_approval")) {
         stopWbApprovalWatcher();
-        showToast("已自动检测到 WorkBuddy 信任 my-orchestrator！");
+        if (!wbApprovalNotified) {
+          wbApprovalNotified = true;
+          showToast("已自动检测到 WorkBuddy 信任 my-orchestrator！");
+        }
         await refreshStatus();
       }
     } catch (_) {} finally { busy = false; }
