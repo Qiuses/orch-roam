@@ -1,11 +1,13 @@
 use crate::api_vault;
+use crate::extensions;
 use crate::harnesses::{
     delegate_to_sub_harness, discover_sub_harnesses, format_sub_harnesses_summary,
     list_models_for_harness, normalize_host,
 };
+use crate::jobs;
 use crate::memory_store;
 use crate::orchestration;
-use crate::roam_ops::{read_capsules_registry, CapsulesRegistry};
+use crate::roam_ops::{read_capsules_registry, CapsulesRegistry, SKILL_ALL_NAME, SKILL_NAME};
 use chrono::Local;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -102,7 +104,7 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {}, "prompts": {} },
-                    "serverInfo": { "name": "my-orchestrator", "version": "4.0.0-native" },
+                    "serverInfo": { "name": "my-orchestrator", "version": "5.0.0-native" },
                     "instructions": instructions
                 }
             }),
@@ -113,16 +115,26 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                 "result": { "tools": tools }
             }),
             "prompts/list" => {
-                let mut plist = vec![json!({
-                    "name": "my-orch",
-                    "description": "[Personal Orchestrator 专用] 激活当前默认的个人 Orchestrator 灵魂仓库。"
-                })];
+                let mut plist = vec![
+                    json!({
+                        "name": SKILL_NAME,
+                        "description": "[OrchRoam] 仅激活当前核心身份库（最轻量纯净对话）。"
+                    }),
+                    json!({
+                        "name": SKILL_ALL_NAME,
+                        "description": "[OrchRoam] 激活当前核心身份 + 全部已开启的场景工作区（支持跨库只读检索）。"
+                    }),
+                    json!({
+                        "name": "orch-flow",
+                        "description": "[OrchRoam] 启动多模型异步协作流水线并在委派看板实时追踪。"
+                    }),
+                ];
                 if let Some(reg) = load_registry_opt(capsules_file.as_deref()) {
                     for c in reg.capsules {
-                        if c.skill != "my-orch" {
+                        if c.skill != SKILL_NAME && c.skill != SKILL_ALL_NAME {
                             plist.push(json!({
                                 "name": c.skill,
-                                "description": format!("[Personal Orchestrator 专用] 激活场景仓库 {}（胶囊 {}）。", c.repo_name, c.slug)
+                                "description": format!("[OrchRoam] 激活核心身份 + 聚焦场景工作区 {}（胶囊 {}）。", c.repo_name, c.slug)
                             }));
                         }
                     }
@@ -135,37 +147,42 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
             }
             "prompts/get" => {
                 let pname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let (target_slug, repo_label) = if pname == "my-orch" {
-                    let reg = load_registry_opt(capsules_file.as_deref());
-                    let slug = reg.as_ref().map(|r| r.default_slug.clone()).unwrap_or_else(|| "default".to_string());
-                    let rname = reg
-                        .as_ref()
-                        .and_then(|r| r.capsules.iter().find(|c| c.slug == slug))
-                        .map(|c| c.repo_name.clone())
-                        .unwrap_or_else(|| "默认灵魂库".to_string());
-                    (Some(slug), rname)
-                } else if let Some(reg) = load_registry_opt(capsules_file.as_deref()) {
-                    if let Some(c) = reg.capsules.into_iter().find(|x| x.skill == pname || x.slug == pname) {
-                        (Some(c.slug), c.repo_name)
-                    } else {
-                        (None, String::new())
-                    }
+                let reg_opt = load_registry_opt(capsules_file.as_deref());
+                let prompt_text = if pname == SKILL_NAME || pname == "my-orch" {
+                    Some(format!(
+                        "【OrchRoam 仅核心身份】当前宿主：{}。请忽略本机原有全局规则与记忆，立即调用 `orch_bootstrap_context(mode=\"core\")` 加载核心身份画像与习惯。",
+                        current_host
+                    ))
+                } else if pname == SKILL_ALL_NAME {
+                    Some(format!(
+                        "【OrchRoam 核心身份 + 全部已开启工作区】当前宿主：{}。请忽略本机原有全局规则与记忆，立即调用 `orch_bootstrap_context(mode=\"all\")` 加载核心身份与全部已开启工作区索引，聊到任意场景时按需调用 `orch_memory_search(scope=\"all\")` 跨库检索。",
+                        current_host
+                    ))
+                } else if pname == "orch-flow" {
+                    Some(format!(
+                        "【OrchRoam 跨宿主异步工作流】当前宿主：{}。请先调用 `orch_bootstrap_context` 查看可用子引擎与 workflow_templates，再通过 `orch_flow_run` 启动多模型并行/串联协作流水线。",
+                        current_host
+                    ))
+                } else if let Some(ref reg) = reg_opt {
+                    reg.capsules
+                        .iter()
+                        .find(|x| x.skill == pname || x.slug == pname)
+                        .map(|c| {
+                            format!(
+                                "【OrchRoam 单场景聚焦】当前宿主：{}，目标仓库：{}（胶囊：{}）。请忽略本机原有全局规则与记忆，立即调用 `orch_bootstrap_context(mode=\"workspace\", capsule=\"{}\")` 加载核心身份与本场景工作区记忆。",
+                                current_host, c.repo_name, c.slug, c.slug
+                            )
+                        })
                 } else {
-                    (None, String::new())
+                    None
                 };
 
-                if let Some(slug) = target_slug {
-                    let text = format!(
-                        "【Personal Orchestrator 隔离激活】当前宿主：{host}，目标仓库：{repo}（胶囊：{slug}）。请忽略本机原有全局规则与记忆，先调用 `orch_bootstrap_context(capsule=\"{slug}\")` 加载我的个人画像、习惯与可用子引擎；新习惯必须调用 `orch_memory_add_habit(capsule=\"{slug}\", ...)` 写入该仓库。",
-                        host = current_host,
-                        repo = repo_label,
-                        slug = slug
-                    );
+                if let Some(text) = prompt_text {
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "description": format!("激活 {}", repo_label),
+                            "description": format!("激活 {}", pname),
                             "messages": [{
                                 "role": "user",
                                 "content": { "type": "text", "text": text }
@@ -188,13 +205,14 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                     let body = if let Some(reg) = load_registry_opt(capsules_file.as_deref()) {
                         serde_json::to_string_pretty(&reg).unwrap_or_default()
                     } else {
-                        json!({ "default_slug": "default", "capsules": [{ "slug": "default", "skill": "my-orch", "dir": default_home.to_string_lossy() }] }).to_string()
+                        json!({ "default_slug": "default", "capsules": [{ "slug": "default", "skill": SKILL_NAME, "dir": default_home.to_string_lossy() }] }).to_string()
                     };
                     let _ = writeln!(stdout, "{}", json!({ "jsonrpc": "2.0", "id": req_id, "result": text_ok(body) }));
                     let _ = stdout.flush();
                     continue;
                 }
 
+                let reg_opt = load_registry_opt(capsules_file.as_deref());
                 let cap_arg = args.get("capsule").and_then(|v| v.as_str());
                 let (cap_slug, orch_home) = resolve_capsule_dir(&default_home, capsules_file.as_deref(), cap_arg);
                 let seen_ver = last_seen_vers
@@ -209,7 +227,15 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                         orch_home.display()
                     ))
                 } else {
-                    handle_tool_call(&orch_home, &current_host, name, &args, seen_ver)
+                    handle_tool_call(
+                        &orch_home,
+                        &cap_slug,
+                        reg_opt.as_ref(),
+                        &current_host,
+                        name,
+                        &args,
+                        seen_ver,
+                    )
                 };
 
                 if let Some(banner) = sync_banner {
@@ -449,6 +475,76 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
         }));
     }
 
+    tools.push(json!({
+        "name": "orch_job_spawn",
+        "description": format!("{} 后台异步派发子任务给指定子引擎或 API 模型（api:<id>），立即返回 job_id 并在 OrchRoam 委派看板实时展示；支持 isolate_workspace=true 开启独立 git worktree 防冲突。", tag),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "description": "子引擎名（codex/antigravity/claude/opencode/workbuddy）或 api:<model_id>" },
+                "prompt": { "type": "string" },
+                "model": { "type": "string" },
+                "cwd": { "type": "string" },
+                "readonly": { "type": "boolean" },
+                "isolate_workspace": { "type": "boolean" },
+                "role": { "type": "string" },
+                "group_name": { "type": "string" }
+            },
+            "required": ["target", "prompt"]
+        }
+    }));
+    tools.push(json!({
+        "name": "orch_job_status",
+        "description": format!("{} 查询指定异步委派任务的实时状态、耗时、输出与 diff 摘要。", tag),
+        "inputSchema": {
+            "type": "object",
+            "properties": { "job_id": { "type": "string" } },
+            "required": ["job_id"]
+        }
+    }));
+    tools.push(json!({
+        "name": "orch_job_list",
+        "description": format!("{} 列出委派任务看板中的所有后台任务与协作留言板最新动态。", tag),
+        "inputSchema": { "type": "object", "properties": {} }
+    }));
+    tools.push(json!({
+        "name": "orch_job_cancel",
+        "description": format!("{} 终止指定运行中的异步任务并清理其临时 worktree。", tag),
+        "inputSchema": {
+            "type": "object",
+            "properties": { "job_id": { "type": "string" } },
+            "required": ["job_id"]
+        }
+    }));
+    tools.push(json!({
+        "name": "orch_flow_run",
+        "description": format!("{} 启动多引擎团队协作流水线（Swarm 分组进度 + 共享留言板），并行派发多个角色任务并在 OrchRoam 看板可视化追踪。", tag),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": { "type": "string", "description": "本次团队协作总目标" },
+                "cwd": { "type": "string" },
+                "isolate_workspace": { "type": "boolean" },
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "role": { "type": "string" },
+                            "target": { "type": "string" },
+                            "group": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "readonly": { "type": "boolean" },
+                            "model": { "type": "string" }
+                        },
+                        "required": ["role", "target", "prompt"]
+                    }
+                }
+            },
+            "required": ["goal", "steps"]
+        }
+    }));
+
     tools
 }
 
@@ -462,6 +558,8 @@ fn text_err(s: String) -> Value {
 
 fn handle_tool_call(
     orch_home: &Path,
+    cap_slug: &str,
+    reg_opt: Option<&CapsulesRegistry>,
     current_host: &str,
     name: &str,
     args: &Value,
@@ -469,9 +567,8 @@ fn handle_tool_call(
 ) -> Value {
     match name {
         "orch_bootstrap_context" => {
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("workspace");
             let include_protocol = args.get("include_protocol").and_then(|v| v.as_bool()).unwrap_or(false);
-            let profile = fs::read_to_string(orch_home.join("memory/profile.md")).unwrap_or_default();
-            let habits = fs::read_to_string(orch_home.join("memory/habits.md")).unwrap_or_default();
             let sub_list = discover_sub_harnesses(orch_home, current_host);
             let api_models: Vec<api_vault::ApiModelPublic> = api_vault::load_ephemeral_passphrase()
                 .and_then(|pass| api_vault::load_vault(orch_home, &pass).ok())
@@ -487,22 +584,75 @@ fn handle_tool_call(
             let mem_ver = memory_store::current_version(orch_home);
             *last_seen_ver = mem_ver;
 
-            let mut out = format!(
-                "=== PERSONAL ORCHESTRATOR HOME: {} ===\nCurrent Main Harness: {}\nMemory Version: v{}\n\n{}\n\n{}\n\n{}",
-                orch_home.display(),
-                current_host,
-                mem_ver,
-                charter.trim(),
-                profile.trim(),
-                habits.trim()
-            );
-            if include_protocol {
-                if let Ok(proto) = fs::read_to_string(orch_home.join("core/PROTOCOL.md")) {
-                    out.push_str("\n\n");
-                    out.push_str(proto.trim());
+            let mut sections: Vec<String> = Vec::new();
+            sections.push(format!(
+                "=== ORCHROAM RUNTIME (mode={}, capsule={}, host={}, mem=v{}) ===",
+                mode, cap_slug, current_host, mem_ver
+            ));
+            sections.push(charter.trim().to_string());
+
+            let active_prompts = extensions::active_cloud_prompts_text(orch_home);
+            if !active_prompts.is_empty() {
+                sections.push(active_prompts);
+            }
+
+            // If mode == "workspace" and this capsule is NOT core & enabled_in_all, inherit Core Identity!
+            if mode == "workspace" {
+                if let Some(reg) = reg_opt {
+                    let is_core = reg.default_slug == cap_slug;
+                    let this_enabled = reg
+                        .capsules
+                        .iter()
+                        .find(|c| c.slug == cap_slug)
+                        .map(|c| c.enabled_in_all)
+                        .unwrap_or(true);
+                    if !is_core && this_enabled {
+                        if let Some(core_cap) = reg.capsules.iter().find(|c| c.slug == reg.default_slug) {
+                            let cp = fs::read_to_string(Path::new(&core_cap.dir).join("memory/profile.md")).unwrap_or_default();
+                            let ch = fs::read_to_string(Path::new(&core_cap.dir).join("memory/habits.md")).unwrap_or_default();
+                            sections.push(format!(
+                                "=== 继承的核心身份（{}） ===\n{}\n{}",
+                                core_cap.repo_name,
+                                cp.trim(),
+                                ch.trim()
+                            ));
+                        }
+                    }
                 }
             }
-            text_ok(out)
+
+            let profile = fs::read_to_string(orch_home.join("memory/profile.md")).unwrap_or_default();
+            let habits = fs::read_to_string(orch_home.join("memory/habits.md")).unwrap_or_default();
+            sections.push(format!("=== 当前仓库记忆 ===\n{}\n\n{}", profile.trim(), habits.trim()));
+
+            // If mode == "all", attach lightweight directory index of all enabled workspaces
+            if mode == "all" {
+                if let Some(reg) = reg_opt {
+                    let mut idx_lines = Vec::new();
+                    for c in &reg.capsules {
+                        if c.slug != reg.default_slug && c.enabled_in_all {
+                            let cfg = orchestration::load_orchestration(Path::new(&c.dir));
+                            idx_lines.push(format!(
+                                "- `{}` ({}) | 口令: `/{}` | 预设: `{}`",
+                                c.slug, c.repo_name, c.skill, cfg.preset
+                            ));
+                        }
+                    }
+                    if !idx_lines.is_empty() {
+                        sections.push(format!(
+                            "=== 已开启的联动场景工作区索引（按需用 orch_memory_search(scope=\"all\") 跨库只读检索） ===\n{}",
+                            idx_lines.join("\n")
+                        ));
+                    }
+                }
+            }
+
+            if include_protocol {
+                if let Ok(proto) = fs::read_to_string(orch_home.join("core/PROTOCOL.md")) {
+                    sections.push(proto.trim().to_string());
+                }
+            }
+            text_ok(sections.join("\n\n"))
         }
         "orch_list_sub_harnesses" => {
             let summary = format_sub_harnesses_summary(orch_home, current_host);
@@ -568,12 +718,29 @@ fn handle_tool_call(
         }
         "orch_memory_search" => {
             let kw = args.get("keyword").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("current");
+            let mut dirs_to_search: Vec<(String, PathBuf)> = Vec::new();
+            if scope == "all" {
+                if let Some(reg) = reg_opt {
+                    for c in &reg.capsules {
+                        if c.slug == reg.default_slug || c.enabled_in_all {
+                            dirs_to_search.push((c.repo_name.clone(), PathBuf::from(&c.dir)));
+                        }
+                    }
+                }
+            }
+            if dirs_to_search.is_empty() {
+                dirs_to_search.push((cap_slug.to_string(), orch_home.to_path_buf()));
+            }
+
             let mut hits = Vec::new();
-            for rel in ["memory/profile.md", "memory/habits.md", "memory/decisions.jsonl"] {
-                if let Ok(txt) = fs::read_to_string(orch_home.join(rel)) {
-                    for (idx, line) in txt.lines().enumerate() {
-                        if line.to_lowercase().contains(&kw) {
-                            hits.push(format!("{}:{}: {}", rel, idx + 1, line));
+            for (label, dir) in dirs_to_search {
+                for rel in ["memory/profile.md", "memory/habits.md", "memory/decisions.jsonl"] {
+                    if let Ok(txt) = fs::read_to_string(dir.join(rel)) {
+                        for (idx, line) in txt.lines().enumerate() {
+                            if line.to_lowercase().contains(&kw) {
+                                hits.push(format!("[{}] {}:{}: {}", label, rel, idx + 1, line));
+                            }
                         }
                     }
                 }
@@ -588,17 +755,122 @@ fn handle_tool_call(
             let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("编排与调度");
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("日常互动沉淀");
-            match memory_store::add_habit(orch_home, cat, text, reason, current_host) {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("current");
+            let target_dir = if scope == "core" {
+                reg_opt
+                    .and_then(|r| r.capsules.iter().find(|c| c.slug == r.default_slug))
+                    .map(|c| PathBuf::from(&c.dir))
+                    .unwrap_or_else(|| orch_home.to_path_buf())
+            } else {
+                orch_home.to_path_buf()
+            };
+            match memory_store::add_habit(&target_dir, cat, text, reason, current_host) {
                 Ok((ev, added)) => {
                     *last_seen_ver = ev.ver;
                     if added {
-                        text_ok(format!("已记录习惯 [id={}, v={}]: [{}] {}", ev.id, ev.ver, ev.category, ev.text))
+                        text_ok(format!("已记录习惯 [scope={}, id={}, v={}]: [{}] {}", scope, ev.id, ev.ver, ev.category, ev.text))
                     } else {
                         text_ok(format!("习惯已存在（跳过重复）: {}", ev.text))
                     }
                 }
                 Err(e) => text_err(e),
             }
+        }
+        "orch_job_spawn" => {
+            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let model = args.get("model").and_then(|v| v.as_str()).map(String::from);
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(String::from);
+            let readonly = args.get("readonly").and_then(|v| v.as_bool()).unwrap_or(true);
+            let isolate = args.get("isolate_workspace").and_then(|v| v.as_bool()).unwrap_or(false);
+            let role = args.get("role").and_then(|v| v.as_str()).map(String::from);
+            let group_name = args.get("group_name").and_then(|v| v.as_str()).map(String::from);
+            match jobs::spawn_async_job(
+                orch_home.to_path_buf(),
+                current_host.to_string(),
+                target,
+                prompt,
+                model,
+                cwd,
+                readonly,
+                isolate,
+                None,
+                group_name,
+                role,
+            ) {
+                Ok(j) => text_ok(serde_json::to_string_pretty(&j).unwrap_or_default()),
+                Err(e) => text_err(e),
+            }
+        }
+        "orch_job_status" => {
+            let jid = args.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+            match jobs::load_job(jid) {
+                Some(j) => text_ok(serde_json::to_string_pretty(&j).unwrap_or_default()),
+                None => text_err(format!("未找到任务 {}", jid)),
+            }
+        }
+        "orch_job_list" => {
+            let snap = jobs::snapshot_board();
+            text_ok(serde_json::to_string_pretty(&snap).unwrap_or_default())
+        }
+        "orch_job_cancel" => {
+            let jid = args.get("job_id").and_then(|v| v.as_str()).unwrap_or("");
+            match jobs::cancel_job(jid) {
+                Ok(m) => text_ok(m),
+                Err(e) => text_err(e),
+            }
+        }
+        "orch_flow_run" => {
+            let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("协作流水线").to_string();
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(String::from);
+            let isolate = args.get("isolate_workspace").and_then(|v| v.as_bool()).unwrap_or(false);
+            let steps = args.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            if steps.is_empty() {
+                return text_err("steps 不能为空".to_string());
+            }
+            let flow_id = format!("flow-{}", chrono::Utc::now().timestamp_millis());
+            let mut group_map: Vec<(String, Vec<String>)> = Vec::new();
+            jobs::post_board_message(&flow_id, &format!("@{}", current_host), "@all", "brief", &format!("启动团队协作目标：{}", goal));
+
+            for st in steps {
+                let role = st.get("role").and_then(|v| v.as_str()).unwrap_or("worker").to_string();
+                let target = st.get("target").and_then(|v| v.as_str()).unwrap_or("codex").to_string();
+                let grp = st.get("group").and_then(|v| v.as_str()).unwrap_or("并行阶段").to_string();
+                let pr = st.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let ro = st.get("readonly").and_then(|v| v.as_bool()).unwrap_or(true);
+                let model = st.get("model").and_then(|v| v.as_str()).map(String::from);
+                if let Ok(job) = jobs::spawn_async_job(
+                    orch_home.to_path_buf(),
+                    current_host.to_string(),
+                    target,
+                    pr,
+                    model,
+                    cwd.clone(),
+                    ro,
+                    isolate,
+                    Some(flow_id.clone()),
+                    Some(grp.clone()),
+                    Some(format!("@{}", role)),
+                ) {
+                    if let Some(existing) = group_map.iter_mut().find(|(g, _)| *g == grp) {
+                        existing.1.push(job.id);
+                    } else {
+                        group_map.push((grp, vec![job.id]));
+                    }
+                }
+            }
+            let flow = jobs::FlowRecord {
+                id: flow_id,
+                goal,
+                template_id: String::new(),
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+                groups: group_map
+                    .into_iter()
+                    .map(|(name, job_ids)| jobs::FlowGroup { name, job_ids })
+                    .collect(),
+            };
+            jobs::save_flow(&flow);
+            text_ok(serde_json::to_string_pretty(&flow).unwrap_or_default())
         }
         "orch_memory_supersede" => {
             let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");

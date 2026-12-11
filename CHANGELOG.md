@@ -1,5 +1,16 @@
 # Changelog
 
+## v5.0.0 (2026-12-11)
+- **三态统一身份与工作区模型（彻底替代旧 `/my-orch`）**：软件内选定 1 个「核心身份库」，其余场景仓库可独立开关是否加入 `/orch-all`（同账号默认开、他人账号默认关）；统一为 `/orch-core`（仅核心身份）、`/orch-all`（核心身份 + 全部已开启场景轻量目录索引 + 跨库只读检索）与 `/orch-<场景名>`（核心身份 + 单场景聚焦与定向写入）；「记忆中心」支持「全部已挂载仓库」跨库检索。
+- **跨宿主异步编排底座 + Cospan 快捷指令格 + Swarm 协作看板**：
+  - MCP 新增异步后台派发与团队流水线工具（`orch_job_spawn` / `orch_job_status` / `orch_job_list` / `orch_job_cancel` / `orch_flow_run`），新增 `workbuddy` CLI 子引擎支持；
+  - 工作台顶部新增极简双列「点击即复制」指令格（覆盖三态口令 + 本机已就绪点对点子引擎 `/orch-agy` `/orch-codex` `/orch-claude` `/orch-opencode` `/orch-workbuddy` + `/orch-flow`）；
+  - 新增「委派任务与协作看板」：Swarm 风格「目标 + 分组进度总览」、跨引擎共享协作留言板、3 分钟超时卡死预警 + 一键换模型续跑、并行写代码自动 `git worktree` 隔离，以及每次调用的耗时与估算 Token 追踪。
+- **CC Switch 风格「统一供应商市场与极简接入」**：新增搜索 + 分类两栏供应商目录（内置 20+ 国内外主流厂商预设：DeepSeek / Kimi / 智谱 GLM / 阿里百炼千问 / 火山引擎 / 腾讯云 / MiniMax / OpenAI / Anthropic / Gemini / xAI / Mistral / OpenRouter / SiliconFlow / Groq / Together / Ollama / LM Studio），支持「只填 API Key 自动填充」「直链获取 API Key」「测速（ms）」「一键拉取 `/models` 模型列表」以及 OpenAI / Anthropic 双协议兼容。
+- **CC Switch 风格「扩展中心」（云端按仓库 / 本机双层隔离）**：4 合 1 管理 Skills / MCP / 提示词 / 插件，支持多主控矩阵勾选分发、本机一键收入云端仓库与本地静态安全扫描标注（`已体检` / `敏感命令提示`）；4 类扩展全部随 GitHub 仓库漫游，登出他人电脑自动撤除云端注入项，保持零残留。
+- **双向 Gzip 压缩「会话历史中心」**：聚合扫描 WorkBuddy / Antigravity / Codex 本地会话，支持搜索、仅看 Orchestrator、`按时间 | 按项目` 分组、全选多选批量同步到云端（保留本地或同步并删本地）、以及从云端下载无损还原到本地 Harness；内置 **默认 Gzip 无损压缩 + 可选智能瘦身（剥离 >32KB 内联图片与超长工具日志）**。
+- **旗舰级桌面体验打磨与开源信任文档**：内置 `中 / EN` 一键双语切换、原生快捷键（`Esc` 关弹窗、`Cmd/Ctrl + 1~8` 切画布）、内置 3 套可随仓库漫游的 Workflow 预设模板，并新增独立《[隐私与联网说明](PRIVACY.md)》。
+
 ## v4.0.0 (2026-12-10)
 - **旗舰级双栏桌面工作台 UI 重构**：升级为原生左侧边栏 + 右侧 5 大聚焦画布（工作台 / 仓库与账号 / 编排策略 / 模型与引擎 / 记忆中心），全面引入线性 SVG 图标、四态圆点语义、苹果风 Toggle、毛玻璃弹窗与原地复制微反馈；未登录态改为零阻断居中聚焦登录页。
 - **主控状态中心与仓库登录解耦（防打断、防卡死）**：彻底取消登录时强制全屏向导与批量强杀重启软件；改为挂载后直接进入「工作台」，按每个启用的主控软件（WorkBuddy / Antigravity / ChatGPT 工作模式 / Claude Desktop）独立检测运行状态、MCP 启用状态与 Skill 同步状态，就地提供专属引导、单点安全重启、一键补装缺失 Skill，以及按宿主专属语法（`/`、`$`、Claude Prompt）一键复制全部仓库口令与访客隔离首句。

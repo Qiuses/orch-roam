@@ -54,6 +54,7 @@
 
 ---
 
-## 配套仓库
+## 配套仓库与文档
 - **启动器与桌面软件（本仓库）**：https://github.com/Qiuses/orch-roam
 - **空白灵魂库公开模板**：https://github.com/Qiuses/orchestrator-template
+- **隐私与联网说明**：[PRIVACY.md](PRIVACY.md)

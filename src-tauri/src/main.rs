@@ -1,19 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api_vault;
+mod extensions;
 mod github_api;
 mod harnesses;
 mod hosts;
+mod jobs;
 mod mcp_server;
 mod memory_store;
 mod orchestration;
 mod roam_ops;
+mod sessions;
 
 use api_vault::{ApiModelEntry, ApiModelPublic};
+use extensions::{ExtensionsSnapshot, McpExtItem, PluginExtItem, PromptExtItem};
 use github_api::{DeviceFlowPoll, DeviceFlowStart, DiscoveredRepo};
+use jobs::{JobRecord, JobsBoardSnapshot};
 use memory_store::ActiveHabit;
 use orchestration::OrchestrationConfig;
 use roam_ops::{AccountView, ActionResult, AppStatus, AppendCapsulesResult};
+use sessions::{SessionItem, SyncSessionsResult};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -348,6 +354,13 @@ async fn switch_default_capsule(slug: String) -> Result<ActionResult, String> {
 }
 
 #[tauri::command]
+async fn toggle_capsule_in_all(slug: String, enabled: bool) -> Result<ActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || roam_ops::toggle_capsule_in_all(&slug, enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn rename_capsule_skill(slug: String, new_alias: String) -> Result<ActionResult, String> {
     tauri::async_runtime::spawn_blocking(move || roam_ops::rename_capsule_skill(&slug, &new_alias))
         .await
@@ -474,6 +487,20 @@ async fn check_repo(repo_url: String, token: Option<String>) -> Result<ActionRes
 
 #[tauri::command]
 fn list_habits(capsule_slug: Option<String>) -> Result<Vec<ActiveHabit>, String> {
+    if capsule_slug.as_deref() == Some("__all__") {
+        let mut all = Vec::new();
+        if let Some(reg) = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path()) {
+            for c in reg.capsules {
+                if let Ok(mut list) = memory_store::list_active_habits(std::path::Path::new(&c.dir)) {
+                    for h in &mut list {
+                        h.category = format!("{} · {}", c.repo_name, h.category);
+                    }
+                    all.extend(list);
+                }
+            }
+        }
+        return Ok(all);
+    }
     let dir = capsule_dir_for_slug(capsule_slug.as_deref());
     memory_store::list_active_habits(&dir)
 }
@@ -665,6 +692,234 @@ async fn api_vault_test(id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn api_vault_fetch_models(
+    base_url: String,
+    api_key: String,
+    protocol: String,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        api_vault::fetch_remote_models(&base_url, &api_key, &protocol)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn api_vault_ping(
+    base_url: String,
+    api_key: String,
+    protocol: String,
+) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        api_vault::ping_endpoint(&base_url, &api_key, &protocol)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// ==================== ASYNC JOBS & SWARM BOARD ====================
+#[tauri::command]
+async fn jobs_snapshot() -> Result<JobsBoardSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(jobs::snapshot_board)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn jobs_cancel(job_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || jobs::cancel_job(&job_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn jobs_retry(
+    job_id: String,
+    new_target: String,
+    new_model: Option<String>,
+) -> Result<JobRecord, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        jobs::retry_job_with_target(
+            active_orch_dir(),
+            "orch-roam-ui".to_string(),
+            &job_id,
+            new_target,
+            new_model,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn jobs_clear_finished() -> usize {
+    jobs::clear_finished_jobs()
+}
+
+// ==================== EXTENSIONS CENTER (CLOUD / LOCAL) ====================
+#[tauri::command]
+async fn extensions_list(capsule_slug: Option<String>) -> Result<ExtensionsSnapshot, String> {
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    tauri::async_runtime::spawn_blocking(move || extensions::list_extensions(&dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn ext_save_skill(capsule_slug: Option<String>, name: String, content: String) -> Result<String, String> {
+    extensions::save_cloud_skill(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &content)
+}
+
+#[tauri::command]
+fn ext_import_skill(capsule_slug: Option<String>, host_id: String, name: String) -> Result<String, String> {
+    extensions::import_local_skill_to_cloud(&capsule_dir_for_slug(capsule_slug.as_deref()), &host_id, &name)
+}
+
+#[tauri::command]
+fn ext_toggle_skill_host(
+    capsule_slug: Option<String>,
+    name: String,
+    host_id: String,
+    enabled: bool,
+) -> Result<String, String> {
+    extensions::toggle_cloud_skill_host(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &host_id, enabled)
+}
+
+#[tauri::command]
+fn ext_delete_skill(capsule_slug: Option<String>, name: String) -> Result<String, String> {
+    extensions::delete_cloud_skill(&capsule_dir_for_slug(capsule_slug.as_deref()), &name)
+}
+
+#[tauri::command]
+fn ext_save_mcp(capsule_slug: Option<String>, entry: McpExtItem) -> Result<String, String> {
+    extensions::save_cloud_mcp(&capsule_dir_for_slug(capsule_slug.as_deref()), entry)
+}
+
+#[tauri::command]
+fn ext_import_mcp(capsule_slug: Option<String>, host_id: String, name: String) -> Result<String, String> {
+    extensions::import_local_mcp_to_cloud(&capsule_dir_for_slug(capsule_slug.as_deref()), &host_id, &name)
+}
+
+#[tauri::command]
+fn ext_toggle_mcp_host(
+    capsule_slug: Option<String>,
+    name: String,
+    host_id: String,
+    enabled: bool,
+) -> Result<String, String> {
+    extensions::toggle_cloud_mcp_host(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &host_id, enabled)
+}
+
+#[tauri::command]
+fn ext_delete_mcp(capsule_slug: Option<String>, name: String) -> Result<String, String> {
+    extensions::delete_cloud_mcp(&capsule_dir_for_slug(capsule_slug.as_deref()), &name)
+}
+
+#[tauri::command]
+fn ext_save_prompt(capsule_slug: Option<String>, entry: PromptExtItem) -> Result<String, String> {
+    extensions::save_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref()), entry)
+}
+
+#[tauri::command]
+fn ext_toggle_prompt(capsule_slug: Option<String>, id: String, enabled: bool) -> Result<String, String> {
+    extensions::toggle_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref()), &id, enabled)
+}
+
+#[tauri::command]
+fn ext_delete_prompt(capsule_slug: Option<String>, id: String) -> Result<String, String> {
+    extensions::delete_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)
+}
+
+#[tauri::command]
+fn ext_save_plugin(capsule_slug: Option<String>, entry: PluginExtItem) -> Result<String, String> {
+    extensions::save_cloud_plugin(&capsule_dir_for_slug(capsule_slug.as_deref()), entry)
+}
+
+#[tauri::command]
+fn ext_delete_plugin(capsule_slug: Option<String>, id: String) -> Result<String, String> {
+    extensions::delete_cloud_plugin(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)
+}
+
+#[tauri::command]
+async fn ext_install_plugin(install_cmd: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || extensions::run_plugin_install_cmd(&install_cmd))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+// ==================== SESSIONS HISTORY (BIDIRECTIONAL GZIP) ====================
+#[tauri::command]
+async fn sessions_list_local(host_filter: Option<String>) -> Result<Vec<SessionItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || sessions::list_local_sessions(host_filter.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sessions_list_cloud(capsule_slug: Option<String>) -> Result<Vec<SessionItem>, String> {
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    tauri::async_runtime::spawn_blocking(move || sessions::list_cloud_sessions(&dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct SyncSessionTarget {
+    id: String,
+    host: String,
+    file_path: String,
+    project_name: String,
+}
+
+#[tauri::command]
+async fn sessions_sync_to_cloud(
+    capsule_slug: Option<String>,
+    targets: Vec<SyncSessionTarget>,
+    smart_slim: bool,
+    delete_local: bool,
+) -> Result<SyncSessionsResult, String> {
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let tuples: Vec<(String, String, String, String)> = targets
+        .into_iter()
+        .map(|t| (t.id, t.host, t.file_path, t.project_name))
+        .collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        sessions::sync_sessions_to_cloud(&dir, &tuples, smart_slim, delete_local)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sessions_restore_to_local(
+    capsule_slug: Option<String>,
+    host: String,
+    id: String,
+) -> Result<String, String> {
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    tauri::async_runtime::spawn_blocking(move || sessions::restore_cloud_session_to_local(&dir, &host, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sessions_preview(scope: String, file_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || sessions::preview_session(&scope, &file_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn sessions_delete_local(host: String, file_path: String) -> Result<String, String> {
+    sessions::delete_local_session(&host, &file_path)
+}
+
+#[tauri::command]
+fn sessions_delete_cloud(capsule_slug: Option<String>, host: String, id: String) -> Result<String, String> {
+    sessions::delete_cloud_session(&capsule_dir_for_slug(capsule_slug.as_deref()), &host, &id)
+}
+
+#[tauri::command]
 fn force_close_window(app: tauri::AppHandle, state: State<'_, AppState>) {
     state.allow_close.store(true, Ordering::SeqCst);
     if let Some(win) = app.get_webview_window("main") {
@@ -766,6 +1021,7 @@ fn main() {
             append_capsules_oauth,
             append_capsules_manual,
             switch_default_capsule,
+            toggle_capsule_in_all,
             rename_capsule_skill,
             unmount_single_capsule,
             logout_account,
@@ -794,6 +1050,34 @@ fn main() {
             api_vault_toggle,
             api_vault_delete,
             api_vault_test,
+            api_vault_fetch_models,
+            api_vault_ping,
+            jobs_snapshot,
+            jobs_cancel,
+            jobs_retry,
+            jobs_clear_finished,
+            extensions_list,
+            ext_save_skill,
+            ext_import_skill,
+            ext_toggle_skill_host,
+            ext_delete_skill,
+            ext_save_mcp,
+            ext_import_mcp,
+            ext_toggle_mcp_host,
+            ext_delete_mcp,
+            ext_save_prompt,
+            ext_toggle_prompt,
+            ext_delete_prompt,
+            ext_save_plugin,
+            ext_delete_plugin,
+            ext_install_plugin,
+            sessions_list_local,
+            sessions_list_cloud,
+            sessions_sync_to_cloud,
+            sessions_restore_to_local,
+            sessions_preview,
+            sessions_delete_local,
+            sessions_delete_cloud,
             force_close_window,
             leave_guest
         ])

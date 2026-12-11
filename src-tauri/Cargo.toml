@@ -1,6 +1,6 @@
 [package]
 name = "orch-roam"
-version = "4.0.0"
+version = "5.0.0"
 description = "OrchRoam — Personal Agent Orchestrator roaming app & embedded MCP server"
 authors = ["Qiuses"]
 edition = "2021"
@@ -20,6 +20,7 @@ fs2 = "0.4"
 ureq = { version = "2", features = ["json"] }
 base64 = "0.22"
 ring = "0.17"
+flate2 = "1"
 
 [profile.release]
 strip = true

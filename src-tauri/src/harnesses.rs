@@ -152,6 +152,7 @@ fn check_logged_in(id: &str, _bin: &Path) -> bool {
             h.join(".local/share/opencode/auth.json").is_file()
                 || h.join(".config/opencode/opencode.json").is_file()
         }
+        "workbuddy" => h.join(".workbuddy").is_dir(),
         "gemini" => {
             h.join(".gemini/oauth_creds.json").is_file()
                 || std::env::var("GEMINI_API_KEY").is_ok()
@@ -171,6 +172,7 @@ pub fn launch_harness_auth(harness_id: &str, switch_account: bool) -> Result<Str
         ("claude", false) => "claude login",
         ("claude", true) => "claude logout && claude login",
         ("opencode", _) => "opencode auth login",
+        ("workbuddy", _) => "workbuddy login",
         ("gemini", _) => "gemini",
         _ => return Err(format!("暂不支持自动拉起 '{}' 的登录命令", id)),
     };
@@ -254,6 +256,15 @@ pub fn discover_sub_harnesses(orch_home: &Path, current_host: &str) -> Vec<SubHa
             "开源多模型编码代理、兼容多 Provider",
             "https://opencode.ai",
             "https://opencode.ai",
+        ),
+        (
+            "workbuddy",
+            "WorkBuddy CLI",
+            "workbuddy",
+            false,
+            "腾讯 WorkBuddy 代理引擎，复用其已配置工具、技能与连接器",
+            "https://workbuddy.qq.com",
+            "https://workbuddy.qq.com",
         ),
     ];
 
@@ -423,6 +434,16 @@ pub fn delegate_to_sub_harness(
         "opencode" => {
             let bin = find_cli("opencode").ok_or_else(|| "本机未安装 opencode CLI".to_string())?;
             let mut args: Vec<String> = vec!["run".into()];
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                args.extend(["--model".into(), m.trim().to_string()]);
+            }
+            args.push(prompt.to_string());
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            run_capture(&bin, &refs, Some(&workdir))
+        }
+        "workbuddy" => {
+            let bin = find_cli("workbuddy").ok_or_else(|| "本机未安装 workbuddy CLI".to_string())?;
+            let mut args: Vec<String> = vec!["-p".into()];
             if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
                 args.extend(["--model".into(), m.trim().to_string()]);
             }

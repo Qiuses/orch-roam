@@ -13,6 +13,96 @@ pub struct CapsuleMeta {
     pub skill_alias: String,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default)]
+    pub enabled_in_all: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowStepSpec {
+    pub role: String,
+    pub target: String, // "codex" | "antigravity" | "claude" | "opencode" | "workbuddy" | "api:<id>" | "auto"
+    #[serde(default = "default_true")]
+    pub readonly: bool,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub instruction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowTemplate {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub steps: Vec<WorkflowStepSpec>,
+}
+
+pub fn default_workflow_templates() -> Vec<WorkflowTemplate> {
+    vec![
+        WorkflowTemplate {
+            id: "dual-brain-code".into(),
+            name: "双脑编码 + 交叉审查".into(),
+            description: "主力引擎在独立 worktree 实现代码，独立审查引擎只读核查 diff 与边界条件".into(),
+            steps: vec![
+                WorkflowStepSpec {
+                    role: "builder".into(),
+                    target: "codex".into(),
+                    readonly: false,
+                    group: "编码实现".into(),
+                    instruction: "按方案完成代码实现并运行单元测试".into(),
+                },
+                WorkflowStepSpec {
+                    role: "reviewer".into(),
+                    target: "antigravity".into(),
+                    readonly: true,
+                    group: "交叉审查".into(),
+                    instruction: "只读审阅全部改动，排查边界缺陷、安全与回归风险".into(),
+                },
+            ],
+        },
+        WorkflowTemplate {
+            id: "deep-research".into(),
+            name: "多模型深度研报".into(),
+            description: "并行派发资料搜集与逻辑审校，汇总为带证据出处的结构化报告".into(),
+            steps: vec![
+                WorkflowStepSpec {
+                    role: "researcher".into(),
+                    target: "antigravity".into(),
+                    readonly: true,
+                    group: "资料与事实检索".into(),
+                    instruction: "系统检索一手资料与官方文档，区分事实与推断".into(),
+                },
+                WorkflowStepSpec {
+                    role: "critic".into(),
+                    target: "claude".into(),
+                    readonly: true,
+                    group: "交叉质询与精炼".into(),
+                    instruction: "质疑逻辑漏洞与遗漏视角，输出结论先行的精炼版本".into(),
+                },
+            ],
+        },
+        WorkflowTemplate {
+            id: "security-audit".into(),
+            name: "全仓安全体检".into(),
+            description: "并行排查密钥泄露、越权漏洞、依赖风险与并发竞争条件".into(),
+            steps: vec![
+                WorkflowStepSpec {
+                    role: "static-audit".into(),
+                    target: "codex".into(),
+                    readonly: true,
+                    group: "代码与权限审计".into(),
+                    instruction: "扫描硬编码凭据、注入风险、路径穿越与权限校验缺失".into(),
+                },
+                WorkflowStepSpec {
+                    role: "arch-review".into(),
+                    target: "claude".into(),
+                    readonly: true,
+                    group: "架构威胁建模".into(),
+                    instruction: "从攻击面角度评估信任边界、数据落盘与并发安全".into(),
+                },
+            ],
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +134,8 @@ pub struct OrchestrationConfig {
     pub response_style: String,
     #[serde(default)]
     pub custom_rules: String,
+    #[serde(default = "default_workflow_templates")]
+    pub workflow_templates: Vec<WorkflowTemplate>,
 }
 
 fn default_preset() -> String {
@@ -85,6 +177,7 @@ pub fn preset_config(preset: &str) -> OrchestrationConfig {
             forbid_auto_commit: true,
             response_style: default_style(),
             custom_rules: String::new(),
+            workflow_templates: default_workflow_templates(),
         },
         "writing" => OrchestrationConfig {
             preset: "writing".to_string(),
@@ -98,6 +191,7 @@ pub fn preset_config(preset: &str) -> OrchestrationConfig {
             forbid_auto_commit: true,
             response_style: "文风清晰自然、逻辑严密，避免空洞套话与过度列表化。".to_string(),
             custom_rules: String::new(),
+            workflow_templates: default_workflow_templates(),
         },
         "research" => OrchestrationConfig {
             preset: "research".to_string(),
@@ -111,6 +205,7 @@ pub fn preset_config(preset: &str) -> OrchestrationConfig {
             forbid_auto_commit: true,
             response_style: "事实核查优先，区分一手证据与推断，重要结论附出处。".to_string(),
             custom_rules: String::new(),
+            workflow_templates: default_workflow_templates(),
         },
         _ => OrchestrationConfig {
             preset: "general".to_string(),
@@ -124,6 +219,7 @@ pub fn preset_config(preset: &str) -> OrchestrationConfig {
             forbid_auto_commit: true,
             response_style: default_style(),
             custom_rules: String::new(),
+            workflow_templates: default_workflow_templates(),
         },
     }
 }

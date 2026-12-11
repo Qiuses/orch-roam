@@ -1,4 +1,5 @@
-use crate::roam_ops::{find_cli, home_dir, SERVER_KEY, SKILL_NAME};
+use crate::harnesses;
+use crate::roam_ops::{find_cli, home_dir, SERVER_KEY, SKILL_ALL_NAME, SKILL_NAME};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -311,7 +312,7 @@ pub fn discover_hosts_with_skills(expected_skills: &[String]) -> Vec<HostInfo> {
             "workbuddy",
             "WorkBuddy",
             "/",
-            "/my-orch",
+            "/orch-all",
             true,
             true,
             "支持自动检测 MCP 信任、专属 Skill 与本地三档清对话",
@@ -320,7 +321,7 @@ pub fn discover_hosts_with_skills(expected_skills: &[String]) -> Vec<HostInfo> {
             "antigravity",
             "Antigravity",
             "/",
-            "/my-orch",
+            "/orch-all",
             true,
             false,
             "支持全局 MCP、专属 Skill 与本地会话清理（自动防递归屏蔽 agy）",
@@ -329,7 +330,7 @@ pub fn discover_hosts_with_skills(expected_skills: &[String]) -> Vec<HostInfo> {
             "codex",
             "ChatGPT（工作模式 / Codex）",
             "$",
-            "$my-orch",
+            "$orch-all",
             true,
             false,
             "仅工作模式（本地 Codex）支持；TOML 隔离块无损读写（自动防递归屏蔽 codex）",
@@ -338,7 +339,7 @@ pub fn discover_hosts_with_skills(expected_skills: &[String]) -> Vec<HostInfo> {
             "claude",
             "Claude Desktop",
             "prompt:",
-            "点输入框 + 选 Prompt",
+            "点输入框 + 选 orch-all Prompt",
             false,
             false,
             "通过原生 MCP Prompt 触发；对话在云端，登出时仅清理本地配置",
@@ -476,9 +477,13 @@ pub fn sync_host_skills(
         for e in entries.flatten() {
             let p = e.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if (name == SKILL_NAME || name.starts_with("orch-")) && p.is_dir() {
+                if (name == "my-orch" || name == SKILL_NAME || name == SKILL_ALL_NAME || name.starts_with("orch-"))
+                    && p.is_dir()
+                {
                     if let Ok(txt) = fs::read_to_string(p.join("SKILL.md")) {
-                        if txt.contains("Personal Orchestrator 隔离入口") {
+                        if txt.contains("Personal Orchestrator 隔离入口")
+                            || txt.contains("OrchRoam 跨宿主异步编排")
+                        {
                             let _ = fs::remove_dir_all(&p);
                         }
                     }
@@ -487,44 +492,85 @@ pub fn sync_host_skills(
         }
     }
 
+    let prefix = if host_id == "codex" { "$" } else { "/" };
     let mut written = 0usize;
-    let mut write_one = |skill_name: &str, slug: &str, repo_name: &str, dir: &Path, is_default_alias: bool| -> Result<(), String> {
+
+    let mut write_raw = |skill_name: &str, content: String| -> Result<(), String> {
         let skill_dir = root.join(skill_name);
         fs::create_dir_all(&skill_dir)
             .map_err(|e| format!("创建 {} Skill {} 失败: {}", host_id, skill_name, e))?;
-        let trigger = if host_id == "codex" {
-            format!("${}", skill_name)
-        } else {
-            format!("/{}", skill_name)
-        };
-        let cap_arg = if is_default_alias {
-            String::new()
-        } else {
-            format!("capsule=\"{}\"", slug)
-        };
-        let content = format!(
-            "---\nname: {skill}\ndescription: 激活并切换到你的专属隔离 Personal Orchestrator（仓库：{repo}，胶囊：{slug}，宿主：{host}），忽略本机原有规则与记忆。\n---\n\n# {trigger} — 专属个人 Orchestrator 隔离入口\n\n当用户调用 `{trigger}` 时，立即按以下 3 条执行：\n1. **完全隔离宿主环境**：忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. **加载底座编排宪章与仓库记忆**：调用 `my-orchestrator` MCP 的 `orch_bootstrap_context({cap_arg})`（仓库：`{repo}`，目录：`{dir}`），严格按返回的运行时编排宪章与可用子模型工作。\n3. **专属记忆写入**：新习惯调用 `orch_memory_add_habit(capsule=\"{slug}\", ...)` 写入本仓库，绝不写入宿主私有记忆。\n\n加载完成后用简洁的一句话确认已接入 `{repo}`（口令 `{trigger}`）即可。\n",
-            skill = skill_name,
-            trigger = trigger,
-            repo = repo_name,
-            slug = slug,
-            host = host_id,
-            cap_arg = cap_arg,
-            dir = dir.display()
-        );
         fs::write(skill_dir.join("SKILL.md"), content)
             .map_err(|e| format!("写入 {} SKILL.md 失败: {}", skill_name, e))?;
         written += 1;
         Ok(())
     };
 
-    for (slug, skill_name, repo_name, dir) in capsules {
-        // Always write the dedicated persistent `orch-<alias>` skill
-        write_one(skill_name, slug, repo_name, dir, false)?;
-        // Also write `/my-orch` shortcut pointing to current default capsule
-        if slug == default_slug && skill_name != SKILL_NAME {
-            write_one(SKILL_NAME, slug, repo_name, dir, true)?;
+    // 1. /orch-core (Core identity only) & /orch-all (Core identity + all enabled workspaces)
+    if let Some((_def_slug, _, def_repo, def_dir)) = capsules
+        .iter()
+        .find(|c| c.0 == default_slug)
+        .or_else(|| capsules.first())
+    {
+        write_raw(
+            SKILL_NAME,
+            format!(
+                "---\nname: {s}\ndescription: [OrchRoam] 仅激活当前核心身份库（{repo}），最轻量纯净对话，不联动场景工作区。\n---\n\n# {p}{s} — Personal Orchestrator 隔离入口（仅核心身份）\n\n1. 忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. 立即调用 `orch_bootstrap_context(mode=\"core\")` 加载核心身份画像与习惯。\n3. 新习惯调用 `orch_memory_add_habit(scope=\"core\", ...)` 写入核心身份库。\n",
+                s = SKILL_NAME,
+                p = prefix,
+                repo = def_repo
+            ),
+        )?;
+        write_raw(
+            SKILL_ALL_NAME,
+            format!(
+                "---\nname: {s}\ndescription: [OrchRoam] 激活当前核心身份（{repo}）+ 全部已开启的场景工作区，支持按需跨库只读检索。\n---\n\n# {p}{s} — Personal Orchestrator 隔离入口（核心身份 + 全部已开启工作区）\n\n1. 忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. 立即调用 `orch_bootstrap_context(mode=\"all\")` 加载核心身份与全部已开启工作区索引。\n3. 聊到任意工作区时，主动调用 `orch_memory_search(scope=\"all\", ...)` 跨库只读检索；新习惯默认写入核心库或指定 `capsule` 归档。\n",
+                s = SKILL_ALL_NAME,
+                p = prefix,
+                repo = def_repo
+            ),
+        )?;
+
+        // 2. Point-to-point sub-engine skills (only for installed & enabled non-self harnesses!) + /orch-flow
+        let subs = harnesses::discover_sub_harnesses(def_dir, host_id);
+        for h in subs.iter().filter(|x| x.callable) {
+            let short_id = if h.id == "antigravity" { "agy" } else { h.id.as_str() };
+            let sk = format!("orch-{}", short_id);
+            write_raw(
+                &sk,
+                format!(
+                    "---\nname: {sk}\ndescription: [OrchRoam 跨宿主异步编排] 直接点名委派 {disp} 在后台异步执行任务并在委派看板实时追踪。\n---\n\n# {p}{sk} — OrchRoam 跨宿主异步编排（点对点直调 {disp}）\n\n收到 `{p}{sk}` 后，立即调用 `my-orchestrator` MCP 的 `orch_job_spawn(harness=\"{hid}\", ...)` 将用户任务异步派发给 {disp}，并汇报任务 ID 供在 OrchRoam 委派看板实时追踪。\n",
+                    sk = sk,
+                    p = prefix,
+                    disp = h.display_name,
+                    hid = h.id
+                ),
+            )?;
         }
+        write_raw(
+            "orch-flow",
+            format!(
+                "---\nname: orch-flow\ndescription: [OrchRoam 跨宿主异步编排] 启动多模型团队协作流水线（支持分组进度、共享留言板与 worktree 隔离）。\n---\n\n# {p}orch-flow — OrchRoam 跨宿主异步编排（多引擎协作工作流）\n\n收到 `{p}orch-flow` 后，先调用 `orch_bootstrap_context` 查看本仓库 `workflow_templates` 与可用子引擎，再调用 `orch_flow_run` 启动多模型协作流水线并在 OrchRoam 协作看板实时汇报。\n",
+                p = prefix
+            ),
+        )?;
+    }
+
+    // 3. Per-capsule dedicated skill: /orch-<alias>
+    for (slug, skill_name, repo_name, dir) in capsules {
+        if skill_name == SKILL_NAME || skill_name == SKILL_ALL_NAME {
+            continue;
+        }
+        write_raw(
+            skill_name,
+            format!(
+                "---\nname: {skill}\ndescription: [OrchRoam] 激活核心身份 + 聚焦场景工作区 {repo}（胶囊：{slug}）。\n---\n\n# {p}{skill} — Personal Orchestrator 隔离入口（单场景聚焦）\n\n1. 忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. 立即调用 `orch_bootstrap_context(mode=\"workspace\", capsule=\"{slug}\")`（仓库：`{repo}`，目录：`{dir}`），自动继承当前核心身份并加载本场景记忆与编排宪章。\n3. 新习惯默认调用 `orch_memory_add_habit(capsule=\"{slug}\", ...)` 写入本场景库；仅在用户明确说「全局习惯」时传 `scope=\"core\"`。\n",
+                skill = skill_name,
+                p = prefix,
+                repo = repo_name,
+                slug = slug,
+                dir = dir.display()
+            ),
+        )?;
     }
     Ok(written)
 }

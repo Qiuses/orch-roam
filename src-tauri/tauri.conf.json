@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OrchRoam",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "identifier": "com.qiuses.orchroam",
   "build": {
     "frontendDist": "../ui"
@@ -11,10 +11,10 @@
     "windows": [
       {
         "title": "OrchRoam — 随身个人 Agent 工作台",
-        "width": 980,
-        "height": 680,
-        "minWidth": 820,
-        "minHeight": 580,
+        "width": 1060,
+        "height": 720,
+        "minWidth": 880,
+        "minHeight": 600,
         "resizable": true,
         "center": true
       }

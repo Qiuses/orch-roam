@@ -16,7 +16,8 @@ use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 pub const SERVER_KEY: &str = "my-orchestrator";
-pub const SKILL_NAME: &str = "my-orch";
+pub const SKILL_NAME: &str = "orch-core";
+pub const SKILL_ALL_NAME: &str = "orch-all";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapsuleRecord {
@@ -31,6 +32,12 @@ pub struct CapsuleRecord {
     pub account_id: String,
     #[serde(default)]
     pub owner_user: String,
+    #[serde(default = "default_true_bool")]
+    pub enabled_in_all: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +61,7 @@ pub struct CapsuleView {
     pub size_human: String,
     pub dirty_count: usize,
     pub is_default: bool,
+    pub enabled_in_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +405,8 @@ pub fn get_dirty_memory_files(orch_dir: &Path) -> Vec<String> {
             "--porcelain",
             "memory/",
             "evolution/",
+            "extensions/",
+            "sessions/",
             "capsule.json",
             "orchestration.json",
         ])
@@ -435,6 +445,7 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
     if let Some(ref r) = reg {
         if !r.capsules.is_empty() {
             expected_skills.push(SKILL_NAME.to_string());
+            expected_skills.push(SKILL_ALL_NAME.to_string());
         }
         for c in &r.capsules {
             if !expected_skills.contains(&c.skill) {
@@ -489,6 +500,7 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
                 size_human: format_bytes(sz),
                 dirty_count: d.len(),
                 is_default: c.slug == r.default_slug,
+                enabled_in_all: c.enabled_in_all,
             });
         }
     } else if mounted && guest_dir.exists() {
@@ -760,14 +772,17 @@ pub fn mount_capsules(
             return Err(e);
         }
 
-        // Read persisted alias from repo's capsule.json, else default to <owner>-<repo>
-        let mut alias = orchestration::read_capsule_meta(&cap_dir)
-            .map(|m| m.skill_alias)
+        // Read persisted alias & enabled_in_all from repo's capsule.json, else default to <owner>-<repo>
+        let meta_opt = orchestration::read_capsule_meta(&cap_dir);
+        let mut alias = meta_opt
+            .as_ref()
+            .map(|m| m.skill_alias.clone())
             .unwrap_or_else(|| orchestration::default_alias_for(&repo_name));
         if used_aliases.contains(&alias) {
             alias = format!("{}-{}", alias, idx + 1);
         }
         used_aliases.insert(alias.clone());
+        let enabled_in_all = meta_opt.and_then(|m| m.enabled_in_all).unwrap_or(true);
 
         let skill = orchestration::full_skill_name(&alias);
         records.push(CapsuleRecord {
@@ -783,6 +798,7 @@ pub fn mount_capsules(
             } else {
                 owner
             },
+            enabled_in_all,
         });
     }
 
@@ -982,6 +998,7 @@ pub fn append_capsules(
                 &orchestration::CapsuleMeta {
                     skill_alias: new_alias,
                     display_name: c.repo_name.clone(),
+                    enabled_in_all: Some(c.enabled_in_all),
                 },
             );
         }
@@ -1005,12 +1022,26 @@ pub fn append_capsules(
         }
         fs::rename(&item.dir, &final_dir).map_err(|e| format!("移动仓库目录失败: {}", e))?;
 
+        // Same account as core identity defaults to enabled_in_all = true; other accounts default to false!
+        let core_acc = reg
+            .capsules
+            .iter()
+            .find(|c| c.slug == reg.default_slug)
+            .or_else(|| reg.capsules.first())
+            .map(|c| c.account_id.as_str())
+            .unwrap_or("");
+        let same_account = core_acc.is_empty() || core_acc == account_id;
+        let enabled_in_all = orchestration::read_capsule_meta(&final_dir)
+            .and_then(|m| m.enabled_in_all)
+            .unwrap_or(same_account);
+
         if item.overridden {
             let _ = orchestration::write_capsule_meta(
                 &final_dir,
                 &orchestration::CapsuleMeta {
                     skill_alias: item.alias.clone(),
                     display_name: item.repo_name.clone(),
+                    enabled_in_all: Some(enabled_in_all),
                 },
             );
         }
@@ -1025,6 +1056,7 @@ pub fn append_capsules(
             dir: final_dir.to_string_lossy().to_string(),
             account_id: account_id.to_string(),
             owner_user: item.owner,
+            enabled_in_all,
         });
         if reg.default_slug.is_empty() {
             reg.default_slug = slug;
@@ -1064,6 +1096,7 @@ pub fn rename_capsule_skill(slug: &str, new_alias_raw: &str) -> Result<ActionRes
         &orchestration::CapsuleMeta {
             skill_alias: new_alias.clone(),
             display_name: repo_name.clone(),
+            enabled_in_all: Some(cap.enabled_in_all),
         },
     )?;
     write_capsules_registry(&reg)?;
@@ -1077,6 +1110,34 @@ pub fn rename_capsule_skill(slug: &str, new_alias_raw: &str) -> Result<ActionRes
         ok: true,
         message: format!("已将 {} 的专属口令更新为 orch-{}（已写入仓库 capsule.json）", repo_name, new_alias),
         detail: format!("orch-{}", new_alias),
+    })
+}
+
+pub fn toggle_capsule_in_all(slug: &str, enabled: bool) -> Result<ActionResult, String> {
+    let mut reg = read_capsules_registry(&capsules_file_path())
+        .ok_or_else(|| "当前未找到多胶囊注册表".to_string())?;
+    let Some(cap) = reg.capsules.iter_mut().find(|c| c.slug == slug) else {
+        return Err(format!("未找到仓库 '{}'", slug));
+    };
+    cap.enabled_in_all = enabled;
+    let repo_name = cap.repo_name.clone();
+    let _ = orchestration::write_capsule_meta(
+        Path::new(&cap.dir),
+        &orchestration::CapsuleMeta {
+            skill_alias: cap.skill_alias.clone(),
+            display_name: repo_name.clone(),
+            enabled_in_all: Some(enabled),
+        },
+    );
+    write_capsules_registry(&reg)?;
+    Ok(ActionResult {
+        ok: true,
+        message: format!(
+            "已将 {} {} /orch-all 联合工作区",
+            repo_name,
+            if enabled { "加入" } else { "移出" }
+        ),
+        detail: slug.to_string(),
     })
 }
 
@@ -1208,6 +1269,8 @@ pub fn push_single_capsule(orch_dir: &Path, tok: &str) -> Result<bool, String> {
             "add",
             "memory/",
             "evolution/",
+            "extensions/",
+            "sessions/",
             "capsule.json",
             "orchestration.json",
         ])
@@ -1600,6 +1663,7 @@ pub fn leave_guest_multi(
         for h in hosts::all_host_ids() {
             hosts::unmount_host(h);
         }
+        crate::extensions::unmount_all_cloud_extensions();
     }
 
     // Always wipe ephemeral API vault passphrase on logout!

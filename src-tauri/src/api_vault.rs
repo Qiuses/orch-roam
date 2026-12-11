@@ -19,6 +19,8 @@ pub struct ApiModelEntry {
     pub base_url: String,
     pub model_id: String,
     pub api_key: String,
+    #[serde(default = "default_openai")]
+    pub protocol: String, // "openai" | "anthropic"
     #[serde(default)]
     pub strengths: String,
     #[serde(default = "default_true")]
@@ -27,6 +29,9 @@ pub struct ApiModelEntry {
 
 fn default_true() -> bool {
     true
+}
+fn default_openai() -> String {
+    "openai".to_string()
 }
 
 /// Public view returned to UI / MCP (NEVER leaks raw api_key to LLMs).
@@ -37,6 +42,7 @@ pub struct ApiModelPublic {
     pub provider: String,
     pub base_url: String,
     pub model_id: String,
+    pub protocol: String,
     pub key_masked: String,
     pub strengths: String,
     pub enabled: bool,
@@ -114,6 +120,7 @@ pub fn to_public(e: &ApiModelEntry) -> ApiModelPublic {
         provider: e.provider.clone(),
         base_url: e.base_url.clone(),
         model_id: e.model_id.clone(),
+        protocol: if e.protocol.is_empty() { "openai".to_string() } else { e.protocol.clone() },
         key_masked: mask_key(&e.api_key),
         strengths: e.strengths.clone(),
         enabled: e.enabled,
@@ -217,13 +224,67 @@ pub fn load_vault(orch_home: &Path, passphrase: &str) -> Result<Vec<ApiModelEntr
     Ok(payload.models)
 }
 
-/// Call any OpenAI-compatible Chat Completions API endpoint.
+/// Call any OpenAI-compatible or Anthropic Messages API endpoint.
 pub fn call_openai_compatible(
     entry: &ApiModelEntry,
     prompt: &str,
     system_prompt: Option<&str>,
 ) -> Result<String, String> {
     let base = entry.base_url.trim().trim_end_matches('/');
+    let started = std::time::Instant::now();
+
+    if entry.protocol == "anthropic" {
+        let url = if base.ends_with("/messages") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{}/messages", base)
+        } else {
+            format!("{}/v1/messages", base)
+        };
+        let mut body = json!({
+            "model": entry.model_id,
+            "max_tokens": 4096,
+            "messages": [{ "role": "user", "content": prompt }]
+        });
+        if let Some(sys) = system_prompt.filter(|s| !s.trim().is_empty()) {
+            body["system"] = json!(sys);
+        }
+        let mut req = ureq::post(&url)
+            .timeout(std::time::Duration::from_secs(90))
+            .set("Content-Type", "application/json")
+            .set("anthropic-version", "2023-06-01")
+            .set("User-Agent", "OrchRoam/5.0");
+        if !entry.api_key.trim().is_empty() {
+            req = req.set("x-api-key", entry.api_key.trim());
+        }
+        let resp = req.send_json(body).map_err(|e| format!("Anthropic API 调用失败: {}", e))?;
+        let val: Value = resp.into_json().map_err(|e| format!("解析响应失败: {}", e))?;
+        let text = val
+            .get("content")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|b| b.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let toks = val
+            .get("usage")
+            .map(|u| {
+                u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
+                    + u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
+            })
+            .unwrap_or(((prompt.len() + text.len()) / 3) as u64);
+        crate::jobs::record_trace(
+            &format!("api:{}", entry.id),
+            &entry.model_id,
+            started.elapsed().as_millis() as i64,
+            toks,
+            true,
+            &text,
+        );
+        return Ok(text);
+    }
+
     let url = if base.ends_with("/chat/completions") {
         base.to_string()
     } else {
@@ -242,8 +303,9 @@ pub fn call_openai_compatible(
     });
 
     let mut req = ureq::post(&url)
+        .timeout(std::time::Duration::from_secs(90))
         .set("Content-Type", "application/json")
-        .set("User-Agent", "OrchRoam/2.4");
+        .set("User-Agent", "OrchRoam/5.0");
     if !entry.api_key.trim().is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", entry.api_key.trim()));
     }
@@ -260,7 +322,7 @@ pub fn call_openai_compatible(
         .into_json()
         .map_err(|e| format!("解析 API 返回 JSON 失败：{}", e))?;
 
-    if let Some(content) = val
+    let reply_str = if let Some(content) = val
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|a| a.first())
@@ -268,7 +330,91 @@ pub fn call_openai_compatible(
         .and_then(|m| m.get("content"))
         .and_then(|t| t.as_str())
     {
-        return Ok(content.to_string());
+        content.to_string()
+    } else {
+        serde_json::to_string_pretty(&val).unwrap_or_default()
+    };
+
+    let toks = val
+        .get("usage")
+        .and_then(|u| u.get("total_tokens"))
+        .and_then(|t| t.as_u64())
+        .unwrap_or(((prompt.len() + reply_str.len()) / 3) as u64);
+    crate::jobs::record_trace(
+        &format!("api:{}", entry.id),
+        &entry.model_id,
+        started.elapsed().as_millis() as i64,
+        toks,
+        true,
+        &reply_str,
+    );
+    Ok(reply_str)
+}
+
+/// Fetch live `/models` list from an OpenAI-compatible or Anthropic provider.
+pub fn fetch_remote_models(
+    base_url: &str,
+    api_key: &str,
+    protocol: &str,
+) -> Result<Vec<String>, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请先填写请求地址（Base URL）".to_string());
     }
-    Ok(serde_json::to_string_pretty(&val).unwrap_or_default())
+    let url = if base.ends_with("/models") {
+        base.to_string()
+    } else if protocol == "anthropic" && !base.ends_with("/v1") {
+        format!("{}/v1/models", base)
+    } else {
+        format!("{}/models", base)
+    };
+
+    let mut req = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(15))
+        .set("Accept", "application/json")
+        .set("User-Agent", "OrchRoam/5.0");
+    if !api_key.trim().is_empty() {
+        if protocol == "anthropic" {
+            req = req
+                .set("x-api-key", api_key.trim())
+                .set("anthropic-version", "2023-06-01");
+        } else {
+            req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
+        }
+    }
+
+    let val: Value = req
+        .call()
+        .map_err(|e| format!("拉取模型列表失败: {}", e))?
+        .into_json()
+        .map_err(|e| format!("解析模型列表 JSON 失败: {}", e))?;
+
+    let mut models: Vec<String> = Vec::new();
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
+                models.push(id.to_string());
+            }
+        }
+    } else if let Some(arr) = val.get("models").and_then(|d| d.as_array()) {
+        for item in arr {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(|x| x.as_str())
+            {
+                models.push(id.to_string());
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
+/// Measure endpoint latency in milliseconds.
+pub fn ping_endpoint(base_url: &str, api_key: &str, protocol: &str) -> Result<u64, String> {
+    let t0 = std::time::Instant::now();
+    let _ = fetch_remote_models(base_url, api_key, protocol)?;
+    Ok(t0.elapsed().as_millis() as u64)
 }

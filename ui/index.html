@@ -14,35 +14,35 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v4.0</span></div>
-          <div class="brand-sub">随身个人 Agent · 零残留跨机漫游</div>
+          <div class="brand-name">OrchRoam <span class="brand-ver">v5.0</span></div>
+          <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 零残留跨机漫游</div>
         </div>
       </div>
-      <button id="btnOpenGuideLogin" class="btn btn-ghost btn-sm">新手帮助</button>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button id="btnLangLogin" class="lang-pill">中 / EN</button>
+        <button id="btnOpenGuideLogin" class="btn btn-ghost btn-sm" data-i18n="help">使用帮助</button>
+      </div>
     </header>
 
     <main class="login-center">
       <div class="login-hero">
-        <h1>连接你的个人记忆库</h1>
-        <p>一键登录 GitHub 自动发现全部个人仓库，零残留接入各大桌面 AI 软件。</p>
+        <h1 data-i18n="login_title">连接你的个人记忆库</h1>
+        <p data-i18n="login_sub">一键登录 GitHub 自动连接全部个人仓库，零残留接入各大桌面 AI 软件。</p>
       </div>
 
-      <!-- Primary Card: GitHub OAuth Device Flow -->
       <div class="card">
         <div class="card-title-row">
-          <h2>GitHub 一键登录</h2>
+          <h2 data-i18n="gh_login_title">GitHub 一键登录</h2>
           <span class="badge badge-green">推荐 · 10 秒完成</span>
         </div>
-        <p class="muted" style="margin-bottom:14px;">授权凭据仅存当前进程内存、登出立即销毁，绝不写入钥匙串。</p>
+        <p class="muted" style="margin-bottom:14px;">授权凭据仅存当前进程内存、登出自动销毁，绝不写入钥匙串。</p>
 
-        <!-- Step A: Idle -->
         <div id="oauthIdleWrap">
-          <button id="btnGithubOAuth" class="btn btn-primary btn-lg" style="width:100%;">
+          <button id="btnGithubOAuth" class="btn btn-primary btn-lg" style="width:100%;" data-i18n="gh_login_btn">
             使用 GitHub 账号一键登录
           </button>
         </div>
 
-        <!-- Step B: Pending Device Code -->
         <div id="oauthPendingWrap" class="hidden">
           <div class="code-box">
             <div class="muted">已复制配对码并打开 GitHub，在浏览器粘贴点击 Authorize 即可</div>
@@ -53,24 +53,16 @@
               <button id="btnManualPollOAuth" class="btn btn-secondary btn-sm">我已授权，立即检测</button>
               <button id="btnCancelOAuth" class="btn btn-ghost btn-sm" style="color:var(--red);">取消</button>
             </div>
-            <div>
-              <span class="poll-pill">
-                <span class="pulse-dot"></span>
-                <span id="oauthPollStatus">正在等待你在浏览器确认授权...</span>
-              </span>
-            </div>
+            <div><span class="poll-pill"><span class="pulse-dot"></span><span id="oauthPollStatus">正在等待你在浏览器确认授权...</span></span></div>
           </div>
         </div>
 
-        <!-- Step C: Authorized -> Pick Repos & Hosts -->
         <div id="oauthReposWrap" class="hidden">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
             <span id="oauthUserBadge" class="badge badge-green">已授权</span>
             <button id="btnRefreshOAuthRepos" class="btn btn-ghost btn-sm">刷新列表</button>
           </div>
-
           <div id="oauthReposList" class="list-rows" style="margin-bottom:12px;"></div>
-
           <div class="field">
             <label>没有合适的仓库？一键从空白模板新建私有仓库</label>
             <div class="input-row">
@@ -78,19 +70,16 @@
               <button id="btnCreateRepoFromTpl" class="btn btn-secondary btn-sm">新建私有库</button>
             </div>
           </div>
-
           <div class="field">
-            <label>默认启用的桌面主控（挂载后不强杀软件，可在工作台逐个操作）</label>
+            <label>默认启用的桌面主控（挂载后绝不强杀软件，可在工作台按需操作）</label>
             <div id="oauthHostsList" class="host-select-grid"></div>
           </div>
-
           <button id="btnMountSelectedRepos" class="btn btn-primary btn-lg" style="width:100%;">
             挂载所选仓库并进入工作台
           </button>
         </div>
       </div>
 
-      <!-- Secondary: Collapsible Manual Fine-Grained Token -->
       <details class="advanced-details">
         <summary>高级方式：手动填写单个仓库地址与 Fine-Grained Token</summary>
         <div class="field">
@@ -117,16 +106,18 @@
     </main>
   </div>
 
-  <!-- ==================== VIEW 2: DUAL-PANE DESKTOP WORKBENCH ==================== -->
+  <!-- ==================== VIEW 2: FLAGSHIP DUAL-PANE WORKBENCH ==================== -->
   <div id="view-app" class="app-shell hidden">
-    <!-- Left Sidebar -->
     <aside class="sidebar">
-      <div class="brand">
-        <div class="logo">OR</div>
-        <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v4.0</span></div>
-          <div class="brand-sub">个人 Agent 工作台</div>
+      <div class="brand-row">
+        <div class="brand">
+          <div class="logo">OR</div>
+          <div>
+            <div class="brand-name">OrchRoam <span class="brand-ver">v5.0</span></div>
+            <div class="brand-sub" data-i18n="app_sub">跨宿主异步工作台</div>
+          </div>
         </div>
+        <button id="btnLangApp" class="lang-pill" title="切换中/英文">中/EN</button>
       </div>
 
       <div class="sidebar-status">
@@ -135,51 +126,72 @@
       </div>
 
       <nav class="nav-list">
+        <div class="nav-group-label" data-i18n="grp_core">核心工作区</div>
         <button class="nav-item active" data-tab="workbench">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-          <span>工作台</span>
+          <span data-i18n="nav_workbench">工作台</span>
           <span id="navBadgeWorkbench" class="nav-badge amber hidden">!</span>
         </button>
+        <button class="nav-item" data-tab="jobs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span data-i18n="nav_jobs">委派任务</span>
+          <span id="navBadgeJobs" class="nav-badge blue hidden">0</span>
+        </button>
+
+        <div class="nav-group-label" data-i18n="grp_assets">资产与编排</div>
         <button class="nav-item" data-tab="repos">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-          <span>仓库与账号</span>
+          <span data-i18n="nav_repos">仓库与账号</span>
           <span id="navBadgeRepos" class="nav-badge">0</span>
         </button>
         <button class="nav-item" data-tab="orchestration">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span>编排策略</span>
+          <span data-i18n="nav_orch">编排策略</span>
         </button>
         <button class="nav-item" data-tab="engines">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
-          <span>模型与引擎</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/></svg>
+          <span data-i18n="nav_engines">模型与引擎</span>
+        </button>
+
+        <div class="nav-group-label" data-i18n="grp_roam">漫游扩展与记录</div>
+        <button class="nav-item" data-tab="extensions">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+          <span data-i18n="nav_ext">扩展中心</span>
+        </button>
+        <button class="nav-item" data-tab="sessions">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          <span data-i18n="nav_sessions">会话历史</span>
         </button>
         <button class="nav-item" data-tab="memory">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-7 7c0 2.38 1.19 4.47 3 5.74V17a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2.26c1.81-1.27 3-3.36 3-5.74a7 7 0 0 0-7-7z"/><line x1="9" y1="21" x2="15" y2="21"/></svg>
-          <span>记忆中心</span>
+          <span data-i18n="nav_memory">记忆中心</span>
           <span id="navBadgeMemory" class="nav-badge hidden">0</span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
-        <button id="btnOpenGuideSide" class="nav-item" style="padding:7px 10px;">
+        <div class="usage-mini">
+          <span data-i18n="usage_label">本次追踪</span>
+          <span id="sidebarUsageVal">0 次 · ~0 tok</span>
+        </div>
+        <button id="btnOpenGuideSide" class="nav-item" style="padding:6px 10px;">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-          <span>使用帮助</span>
+          <span data-i18n="help">使用帮助</span>
         </button>
-        <button id="btnOpenLogout" class="btn btn-danger-outline btn-sm" style="width:100%;justify-content:center;">
+        <button id="btnOpenLogout" class="btn btn-danger-outline btn-sm" style="width:100%;">
           <span id="logoutDirtyDot" class="dot dot-amber hidden" style="box-shadow:none;"></span>
-          <span>安全登出</span>
+          <span data-i18n="safe_logout">安全登出</span>
         </button>
       </div>
     </aside>
 
-    <!-- Right Main Canvas -->
     <main class="main-canvas">
-      <!-- PANEL 1: WORKBENCH (Host Readiness Center) -->
+      <!-- ==================== PANEL 1: WORKBENCH ==================== -->
       <section id="panel-workbench" class="canvas-inner">
         <div class="page-header">
           <div>
-            <h1>工作台</h1>
-            <p>按每个主控软件独立检测 MCP 服务与 Skill 状态，就绪后直接复制专属触发口令。</p>
+            <h1 data-i18n="nav_workbench">工作台</h1>
+            <p data-i18n="wb_sub">一键复制跨宿主触发口令，按主控独立检测 MCP 与 Skill 就绪状态。</p>
           </div>
           <div class="page-actions">
             <button id="btnRefreshAll" class="btn btn-secondary btn-sm">刷新状态</button>
@@ -187,40 +199,88 @@
           </div>
         </div>
 
+        <!-- Cospan-style Compact Quick Command Grid -->
+        <div class="card">
+          <div class="card-title-row">
+            <h2>快捷触发指令（点击任意格即复制）</h2>
+            <span class="muted">身份口令 + 本机已就绪点对点子引擎</span>
+          </div>
+          <div id="quickCmdGrid" class="cmd-grid"></div>
+        </div>
+
         <div class="health-strip">
-          <div class="metric-box">
-            <span class="metric-label">已连接时长</span>
-            <strong id="dashDuration" class="metric-val">00:00:00</strong>
-          </div>
-          <div class="metric-box">
-            <span class="metric-label">已挂载仓库</span>
-            <strong id="dashCapsuleCount" class="metric-val">0 个</strong>
-          </div>
-          <div class="metric-box">
-            <span class="metric-label">已就绪主控</span>
-            <strong id="dashReadyHosts" class="metric-val">0 / 4</strong>
-          </div>
-          <div class="metric-box">
-            <span class="metric-label">待同步变更</span>
-            <strong id="dashDirtyCount" class="metric-val">0 项</strong>
-          </div>
+          <div class="metric-box"><span class="metric-label">已连接时长</span><strong id="dashDuration" class="metric-val">00:00:00</strong></div>
+          <div class="metric-box"><span class="metric-label">已挂载仓库</span><strong id="dashCapsuleCount" class="metric-val">0 个</strong></div>
+          <div class="metric-box"><span class="metric-label">已就绪主控</span><strong id="dashReadyHosts" class="metric-val">0 / 4</strong></div>
+          <div class="metric-box"><span class="metric-label">待同步变更</span><strong id="dashDirtyCount" class="metric-val">0 项</strong></div>
         </div>
 
         <div>
-          <div class="card-title-row" style="margin-bottom:10px;">
+          <div class="card-title-row" style="margin-bottom:8px;">
             <h2>主控软件状态中心</h2>
-            <span class="muted">单点操作，绝不批量强杀运行中的桌面软件</span>
+            <span class="muted">单点安全操作，绝不批量强杀运行中的桌面软件</span>
           </div>
           <div id="hostCenterList" class="host-list"></div>
         </div>
       </section>
 
-      <!-- PANEL 2: REPOS & ACCOUNTS -->
+      <!-- ==================== PANEL 2: DELEGATED JOBS & SWARM BOARD ==================== -->
+      <section id="panel-jobs" class="canvas-inner hidden">
+        <div class="page-header">
+          <div>
+            <h1>委派任务与协作看板</h1>
+            <p>实时监控跨宿主异步派发、Swarm 分组进度、共享协作留言板与调用追踪。</p>
+          </div>
+          <div class="page-actions">
+            <div class="segmented" id="jobsFilterSeg">
+              <button class="seg-btn active" data-jfilter="running">运行中 <span id="jobsRunCnt">0</span></button>
+              <button class="seg-btn" data-jfilter="all">全部 <span id="jobsAllCnt">0</span></button>
+            </div>
+            <button id="btnClearJobs" class="btn btn-secondary btn-sm">清理已完成</button>
+            <button id="btnRefreshJobs" class="btn btn-secondary btn-sm">刷新</button>
+          </div>
+        </div>
+
+        <!-- Swarm Overview (Goal + Work Groups) -->
+        <div id="swarmOverviewCard" class="card hidden">
+          <div class="card-title-row">
+            <h2 id="swarmGoalTitle">当前协作目标</h2>
+            <span id="swarmGoalBadge" class="badge badge-blue">团队协作中</span>
+          </div>
+          <div id="swarmGroupsGrid" class="flow-groups"></div>
+        </div>
+
+        <!-- Delegated Jobs List -->
+        <div class="card">
+          <div class="card-title-row">
+            <h2>异步委派任务</h2>
+            <span class="muted">超时 3 分钟自动预警，支持一键换引擎/模型续跑</span>
+          </div>
+          <div id="jobsList" class="list-rows"></div>
+        </div>
+
+        <!-- Shared Collaboration Board -->
+        <div class="card">
+          <div class="card-title-row">
+            <h2>跨引擎共享协作留言板</h2>
+            <span class="muted">实时记录各角色派发简报、阶段汇报与异常告警</span>
+          </div>
+          <div id="boardFeed" class="board-feed"></div>
+        </div>
+
+        <!-- Request Trace & Token Telemetry -->
+        <details class="advanced-details">
+          <summary id="tracesSummaryTitle">调用追踪与用量明细（0 次调用 · ~0 tokens）</summary>
+          <div id="tracesList" class="list-rows"></div>
+        </details>
+      </section>
+
+      <!-- ==================== PANEL 3: REPOS & ACCOUNTS ==================== -->
       <section id="panel-repos" class="canvas-inner hidden">
         <div class="page-header">
           <div>
             <h1>仓库与账号</h1>
-            <p>支持同时挂载多个不同账号的私有仓库，自定义 <code>orch-</code> 专属口令随仓库漫游。</p>
+            <p>指定 1 个「核心身份库」，其余场景工作区可自由开关是否加入 <code>/orch-all</code>。</p>
           </div>
           <div class="page-actions">
             <button id="btnOpenAddAccount" class="btn btn-primary btn-sm">+ 添加账号 / 仓库</button>
@@ -230,26 +290,26 @@
         <div class="card">
           <div class="card-title-row">
             <h2>已登录的 GitHub 账号（仅存内存）</h2>
-            <span class="muted">各账号仓库独立使用各自凭据推送</span>
+            <span class="muted">各账号仓库使用独立凭据同步</span>
           </div>
           <div id="accountsList" class="list-rows"></div>
         </div>
 
         <div class="card">
           <div class="card-title-row">
-            <h2>已挂载的个人仓库</h2>
-            <span class="muted">修改 <code>orch-</code> 后缀会自动写入仓库 <code>capsule.json</code></span>
+            <h2>已挂载的个人仓库（核心身份 + 场景工作区）</h2>
+            <span class="muted">自定义 <code>orch-</code> 口令与联动开关自动写入仓库 <code>capsule.json</code></span>
           </div>
           <div id="dashCapsulesList" class="list-rows"></div>
         </div>
       </section>
 
-      <!-- PANEL 3: ORCHESTRATION STRATEGY -->
+      <!-- ==================== PANEL 4: ORCHESTRATION STRATEGY ==================== -->
       <section id="panel-orchestration" class="canvas-inner hidden">
         <div class="page-header">
           <div>
             <h1>编排策略</h1>
-            <p>底座能力内置于 OrchRoam 与 MCP，这里为每个仓库独立配置参数（保存至 <code>orchestration.json</code>）。</p>
+            <p>编排与多 Agent 调度底座内置于软件，按仓库独立保存参数至 <code>orchestration.json</code>。</p>
           </div>
           <div class="page-actions">
             <select id="orchCapsuleSelect" style="width:220px;"></select>
@@ -258,27 +318,12 @@
         </div>
 
         <div class="card">
-          <div class="card-title-row">
-            <h2>场景预设</h2>
-            <span class="muted">一键切换适合当前仓库的编排基线</span>
-          </div>
+          <div class="card-title-row"><h2>场景预设</h2></div>
           <div class="preset-grid" id="orchPresetGrid">
-            <button class="preset-card" data-preset="general">
-              <strong>通用个人助手</strong>
-              <span>轻量自然，按需调度子模型</span>
-            </button>
-            <button class="preset-card" data-preset="engineering">
-              <strong>软件工程双脑</strong>
-              <span>交叉审查 + 实测验收 + 禁自动提交</span>
-            </button>
-            <button class="preset-card" data-preset="writing">
-              <strong>内容写作与润色</strong>
-              <span>文风自然，关闭代码验收护栏</span>
-            </button>
-            <button class="preset-card" data-preset="research">
-              <strong>深度研究与核查</strong>
-              <span>事实核查优先，附来源与证据</span>
-            </button>
+            <button class="preset-card" data-preset="general"><strong>通用个人助手</strong><span>轻量自然，按需调度子模型</span></button>
+            <button class="preset-card" data-preset="engineering"><strong>软件工程双脑</strong><span>交叉审查 + 实测验收 + 禁自动提交</span></button>
+            <button class="preset-card" data-preset="writing"><strong>内容写作与润色</strong><span>文风自然，关闭代码验收护栏</span></button>
+            <button class="preset-card" data-preset="research"><strong>深度研究与核查</strong><span>事实核查优先，附来源与证据</span></button>
           </div>
 
           <div class="field">
@@ -291,96 +336,70 @@
           </div>
 
           <div class="form-grid-3" id="orchRolesWrap">
-            <div class="field">
-              <label>主力执行偏好</label>
-              <select id="orchBuilder"></select>
-            </div>
-            <div class="field">
-              <label>独立审查偏好</label>
-              <select id="orchReviewer"></select>
-            </div>
-            <div class="field">
-              <label>检索研究偏好</label>
-              <select id="orchResearcher"></select>
-            </div>
+            <div class="field"><label>主力执行偏好</label><select id="orchBuilder"></select></div>
+            <div class="field"><label>独立审查偏好</label><select id="orchReviewer"></select></div>
+            <div class="field"><label>检索研究偏好</label><select id="orchResearcher"></select></div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-title-row">
-            <h2>执行护栏与表达风格</h2>
-          </div>
-
+          <div class="card-title-row"><h2>执行护栏与表达风格</h2></div>
           <div class="switch-row">
-            <div class="switch-row-text">
-              <strong>调用子模型前先报模型</strong>
-              <span>派发子引擎前用一句话告知用户所选模型与任务分工</span>
-            </div>
+            <div class="switch-row-text"><strong>调用子模型前先报模型</strong><span>派发子引擎前告知所选模型与任务分工</span></div>
             <label class="toggle"><input id="orchReportFirst" type="checkbox" /><span class="toggle-slider"></span></label>
           </div>
-
           <div class="switch-row">
-            <div class="switch-row-text">
-              <strong>强制独立核查与测试验收</strong>
-              <span>凡涉及代码或文件修改，交付前必须独立检查 diff 与实测</span>
-            </div>
+            <div class="switch-row-text"><strong>强制独立核查与测试验收</strong><span>代码修改交付前必须核查 diff 并运行测试</span></div>
             <label class="toggle"><input id="orchRequireVerify" type="checkbox" /><span class="toggle-slider"></span></label>
           </div>
-
           <div class="switch-row">
-            <div class="switch-row-text">
-              <strong>禁止自动 git commit / push</strong>
-              <span>除非用户明确指示，主控与子模型均不得自行提交代码</span>
-            </div>
+            <div class="switch-row-text"><strong>禁止自动 git commit / push</strong><span>除非用户明确指令，禁止任何自动提交</span></div>
             <label class="toggle"><input id="orchForbidCommit" type="checkbox" /><span class="toggle-slider"></span></label>
           </div>
-
-          <div class="form-grid-3" style="margin-top:12px;">
+          <div class="form-grid-3" style="margin-top:10px;">
             <div class="field">
-              <label>验收返工上限（轮）</label>
-              <select id="orchMaxRework">
-                <option value="1">最多 1 轮</option>
-                <option value="2">最多 2 轮（推荐）</option>
-                <option value="3">最多 3 轮</option>
-              </select>
+              <label>返工上限（轮）</label>
+              <select id="orchMaxRework"><option value="1">最多 1 轮</option><option value="2">最多 2 轮</option><option value="3">最多 3 轮</option></select>
             </div>
-            <div class="field" style="grid-column: span 2;">
-              <label>沟通与输出风格</label>
-              <input id="orchStyle" type="text" placeholder="例如：简洁直接中文，结论先行" />
-            </div>
+            <div class="field" style="grid-column:span 2;"><label>沟通与输出风格</label><input id="orchStyle" type="text" /></div>
           </div>
+          <div class="field" style="margin-bottom:0;"><label>自定义补充规则（每行一条）</label><textarea id="orchCustomRules"></textarea></div>
+        </div>
 
-          <div class="field" style="margin-bottom:0;">
-            <label>本仓库自定义补充规则（每行一条，可选）</label>
-            <textarea id="orchCustomRules" placeholder="例如：所有技术方案先给对比表格再给推荐结论"></textarea>
+        <div class="card">
+          <div class="card-title-row">
+            <h2>Workflow 协作流水线预设（随仓库漫游）</h2>
+            <span class="muted">调用 <code>/orch-flow</code> 时可直接按模板编排</span>
           </div>
+          <div id="orchWorkflowsList" class="list-rows"></div>
         </div>
       </section>
 
-      <!-- PANEL 4: ENGINES & API MODELS -->
+      <!-- ==================== PANEL 5: MODELS & ENGINES (CC SWITCH STYLE) ==================== -->
       <section id="panel-engines" class="canvas-inner hidden">
         <div class="page-header">
           <div>
             <h1>模型与引擎</h1>
-            <p>管理本机可调用的子执行引擎（CLI）与 AES-256-GCM 二次加密 API 子模型。</p>
+            <p>管理本机子引擎（CLI）与二次加密 API 供应商（支持 20+ 厂商预设、测速与自动拉取模型列表）。</p>
           </div>
           <div class="page-actions">
             <button id="btnRefreshEngines" class="btn btn-secondary btn-sm">重新扫描</button>
+            <button id="btnOpenProviderMarket" class="btn btn-primary btn-sm">+ 添加供应商 / 模型</button>
           </div>
         </div>
 
         <div class="card">
           <div class="card-title-row">
             <h2>本机子引擎（Sub-Harnesses）</h2>
-            <span class="muted">自动屏蔽当前主控自身，杜绝递归调用</span>
+            <span class="muted">自动屏蔽当前主控自身防递归</span>
           </div>
           <div id="subHarnessGrid" class="engine-grid"></div>
         </div>
 
         <div class="card">
           <div class="card-title-row">
-            <h2>API 子模型（二次加密保险箱）</h2>
-            <button id="btnOpenAddApi" class="btn btn-primary btn-sm">+ 添加 API 模型</button>
+            <h2>API 子模型（AES-256-GCM 加密保险箱）</h2>
+            <span class="muted">支持 OpenAI & Anthropic 双协议，密文随仓库同步</span>
           </div>
           <div id="apiVaultLocked" class="hidden" style="margin-bottom:10px;">
             <p class="muted" style="margin-bottom:8px;">检测到云端加密库 <code>memory/api_vault.enc</code>，输入保险箱口令仅在内存中解锁：</p>
@@ -393,19 +412,101 @@
         </div>
       </section>
 
-      <!-- PANEL 5: MEMORY CENTER -->
+      <!-- ==================== PANEL 6: EXTENSIONS CENTER (CLOUD / LOCAL) ==================== -->
+      <section id="panel-extensions" class="canvas-inner hidden">
+        <div class="page-header">
+          <div>
+            <h1>扩展中心</h1>
+            <p>统一管理 Skills / MCP / 提示词 / 插件，严格区分「云端（按仓库漫游、登出零残留）」与「本机」。</p>
+          </div>
+          <div class="page-actions">
+            <div class="segmented" id="extScopeSeg">
+              <button class="seg-btn active" data-ext-scope="cloud">云端仓库</button>
+              <button class="seg-btn" data-ext-scope="local">本机原有</button>
+            </div>
+            <select id="extCapsuleSelect" style="width:190px;"></select>
+            <button id="btnAddExtItem" class="btn btn-primary btn-sm">+ 添加</button>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div class="segmented" id="extTypeSeg">
+            <button class="seg-btn active" data-ext-type="skills">Skills</button>
+            <button class="seg-btn" data-ext-type="mcps">MCP</button>
+            <button class="seg-btn" data-ext-type="prompts">提示词</button>
+            <button class="seg-btn" data-ext-type="plugins">插件</button>
+          </div>
+          <input id="extSearchInput" type="text" placeholder="搜索名称或描述..." style="max-width:260px;" />
+        </div>
+
+        <div class="card" id="extContentCard">加载中...</div>
+      </section>
+
+      <!-- ==================== PANEL 7: SESSIONS HISTORY (BIDIRECTIONAL GZIP) ==================== -->
+      <section id="panel-sessions" class="canvas-inner hidden">
+        <div class="page-header">
+          <div>
+            <h1>会话历史中心</h1>
+            <p>聚合浏览本机与云端聊天记录，支持 Gzip 无损压缩 / 智能瘦身同步到云端，以及一键还原到本地 Harness。</p>
+          </div>
+          <div class="page-actions">
+            <div class="segmented" id="sessScopeSeg">
+              <button class="seg-btn active" data-sess-scope="local">本机记录</button>
+              <button class="seg-btn" data-sess-scope="cloud">云端归档</button>
+            </div>
+            <select id="sessCapsuleSelect" class="hidden" style="width:190px;"></select>
+            <button id="btnRefreshSessions" class="btn btn-secondary btn-sm">刷新</button>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <select id="sessHostFilter" style="width:180px;">
+            <option value="all">全部本地宿主</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="codex">ChatGPT (Codex)</option>
+            <option value="workbuddy">WorkBuddy</option>
+          </select>
+          <input id="sessSearchInput" type="text" placeholder="搜索标题、目录、首条消息或会话 ID..." style="flex:1;min-width:200px;" />
+          <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;">
+            <input id="chkOnlyOrchSess" type="checkbox" /> 仅 Orchestrator
+          </label>
+          <button id="btnSelectAllSess" class="btn btn-ghost btn-sm">全选</button>
+          <div class="segmented" id="sessGroupSeg">
+            <button class="seg-btn active" data-sgroup="time">按时间</button>
+            <button class="seg-btn" data-sgroup="project">按项目</button>
+          </div>
+        </div>
+
+        <div id="sessionsListWrap" class="list-rows"></div>
+
+        <!-- Sticky Batch Sync Bar for Local Sessions -->
+        <div id="sessBatchBar" class="batch-bar hidden">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <strong id="sessSelectedCount">已选 0 条</strong>
+            <select id="sessTargetCapsule" style="width:180px;"></select>
+            <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;" title="剥离超过 32KB 的内联 base64 图片与超长工具日志再 Gzip">
+              <input id="chkSmartSlim" type="checkbox" checked /> 智能瘦身压缩
+            </label>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button id="btnSyncKeepLocal" class="btn btn-secondary btn-sm">同步云端（保留本地）</button>
+            <button id="btnSyncDelLocal" class="btn btn-primary btn-sm">同步云端并删除本地</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== PANEL 8: MEMORY CENTER ==================== -->
       <section id="panel-memory" class="canvas-inner hidden">
         <div class="page-header">
           <div>
             <h1>记忆中心</h1>
-            <p>查看各仓库沉淀的长期习惯与偏好，支持按仓库筛选、搜索与一键撤销误记。</p>
+            <p>支持按单仓库或「全部仓库」跨库检索长期习惯，一键撤销误记。</p>
           </div>
           <div class="page-actions">
-            <select id="memCapsuleSelect" style="width:200px;"></select>
+            <select id="memCapsuleSelect" style="width:210px;"></select>
             <button id="btnRefreshHabits" class="btn btn-secondary btn-sm">刷新</button>
           </div>
         </div>
-
         <div class="card">
           <div class="input-row" style="margin-bottom:12px;">
             <input id="memSearchInput" type="text" placeholder="输入关键词搜索记忆..." />
@@ -416,31 +517,141 @@
     </main>
   </div>
 
-  <!-- ==================== MODAL 1: ADD ACCOUNT / REPO ==================== -->
+  <!-- ==================== MODAL: CC SWITCH PROVIDER MARKET ==================== -->
+  <div id="providerMarketModal" class="modal-backdrop hidden">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3 id="marketModalTitle">添加供应商 / API 子模型</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="providerMarketModal">✕</button>
+      </div>
+
+      <!-- Step 1: Search + Category Directory -->
+      <div id="marketStepDir">
+        <div class="field">
+          <input id="marketSearchInput" type="text" placeholder="搜索名称或网址，例如 kimi、智谱、deepseek、openrouter..." />
+        </div>
+        <div class="market-layout">
+          <div class="market-cats" id="marketCats"></div>
+          <div class="market-grid" id="marketGrid"></div>
+        </div>
+      </div>
+
+      <!-- Step 2: Fill Only API Key Form -->
+      <div id="marketStepForm" class="hidden">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:10px;background:var(--surface-soft);margin-bottom:12px;">
+          <div>
+            <strong id="mFormTitle">DeepSeek</strong>
+            <div id="mFormHome" class="muted">https://platform.deepseek.com</div>
+          </div>
+          <button id="btnMarketBack" class="btn btn-secondary btn-sm">← 更换厂商</button>
+        </div>
+
+        <div class="form-grid-3" style="grid-template-columns:1fr 1fr;">
+          <div class="field"><label>调用 ID</label><input id="apiId" type="text" placeholder="deepseek-r1" /></div>
+          <div class="field"><label>显示名称</label><input id="apiName" type="text" placeholder="DeepSeek" /></div>
+        </div>
+
+        <div class="field">
+          <label>
+            <span>API Key *（只需填这里，下方配置已自动填充）</span>
+            <a id="mFormKeyLink" href="#" style="color:var(--accent);text-decoration:none;font-weight:600;">获取 API Key ↗</a>
+          </label>
+          <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" />
+        </div>
+
+        <div class="field">
+          <label>
+            <span>请求地址（Base URL）</span>
+            <button id="btnPingApi" class="btn btn-ghost btn-sm" style="padding:2px 6px;">测速</button>
+          </label>
+          <input id="apiUrl" type="text" />
+        </div>
+
+        <div class="field">
+          <label>
+            <span>模型名称（Model ID）</span>
+            <button id="btnFetchModels" class="btn btn-ghost btn-sm" style="padding:2px 6px;">一键获取模型列表</button>
+          </label>
+          <input id="apiModel" type="text" placeholder="例如 deepseek-reasoner" />
+          <select id="apiModelPicker" class="hidden" style="margin-top:6px;"></select>
+        </div>
+
+        <div class="field"><label>擅长场景</label><input id="apiStrengths" type="text" placeholder="深度推理与中文分析" /></div>
+
+        <details class="advanced-details" style="margin-bottom:10px;">
+          <summary>高级选项（协议格式）</summary>
+          <div class="field" style="margin-bottom:0;">
+            <label>上游协议格式</label>
+            <select id="apiProtocol">
+              <option value="openai">OpenAI Chat Completions 兼容</option>
+              <option value="anthropic">Anthropic Messages 原生</option>
+            </select>
+          </div>
+        </details>
+
+        <div id="apiNewPassWrap" class="field hidden">
+          <label>首次创建加密保险箱：请设置口令（至少 4 位，切勿遗忘）</label>
+          <input id="apiNewPass" type="password" placeholder="输入自定义保险箱口令..." autocomplete="off" />
+        </div>
+
+        <div class="modal-foot">
+          <button class="btn btn-secondary btn-sm" data-close-modal="providerMarketModal">取消</button>
+          <button id="btnSaveApiModel" class="btn btn-primary btn-sm">加密并添加</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: ADD EXTENSION ITEM ==================== -->
+  <div id="addExtModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="addExtTitle">添加到云端仓库</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="addExtModal">✕</button>
+      </div>
+      <div id="addExtBody"></div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary btn-sm" data-close-modal="addExtModal">取消</button>
+        <button id="btnSaveExtItem" class="btn btn-primary btn-sm">保存至云端仓库</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: SESSION PREVIEW ==================== -->
+  <div id="sessionPreviewModal" class="modal-backdrop hidden">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3 id="sessPreviewTitle">会话预览</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="sessionPreviewModal">✕</button>
+      </div>
+      <div id="sessPreviewBody" class="dirty-pre" style="max-height:52vh;">加载中...</div>
+      <div class="modal-foot">
+        <button id="btnCopySessContext" class="btn btn-secondary btn-sm">复制对话上下文摘要</button>
+        <button class="btn btn-primary btn-sm" data-close-modal="sessionPreviewModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: ADD ACCOUNT / REPO ==================== -->
   <div id="addAccountModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-head">
         <h3>添加账号或挂载新仓库</h3>
         <button class="btn btn-ghost btn-sm" data-close-modal="addAccountModal">✕</button>
       </div>
-
       <div class="segmented" style="margin-bottom:14px;">
         <button class="seg-btn active" data-add-mode="oauth">GitHub 一键授权（可切号）</button>
         <button class="seg-btn" data-add-mode="pat">手动单库 Token（挂载他人仓库）</button>
       </div>
-
-      <!-- Mode A: OAuth -->
       <div id="addModeOAuth">
-        <p class="muted" style="margin-bottom:10px;">如需登录**另一个 GitHub 账号**，请复制授权链接后在浏览器无痕窗口或切换账号后粘贴打开。</p>
-        <div id="addOAuthIdle">
-          <button id="btnAddOAuthStart" class="btn btn-primary" style="width:100%;">生成新账号配对码</button>
-        </div>
+        <p class="muted" style="margin-bottom:10px;">如需登录另一个 GitHub 账号，复制授权链接后在浏览器无痕窗口打开即可。</p>
+        <div id="addOAuthIdle"><button id="btnAddOAuthStart" class="btn btn-primary" style="width:100%;">生成新账号配对码</button></div>
         <div id="addOAuthPending" class="hidden">
           <div class="code-box">
             <div id="addOAuthCode" class="big-code">----</div>
             <div style="display:flex;justify-content:center;gap:6px;flex-wrap:wrap;">
               <button id="btnAddCopyCode" class="btn btn-secondary btn-sm">复制配对码</button>
-              <button id="btnAddCopyUrl" class="btn btn-secondary btn-sm">复制授权链接（无痕切号）</button>
+              <button id="btnAddCopyUrl" class="btn btn-secondary btn-sm">复制授权链接</button>
               <button id="btnAddOpenUrl" class="btn btn-primary btn-sm">打开授权页</button>
               <button id="btnAddManualPoll" class="btn btn-secondary btn-sm">立即检测</button>
             </div>
@@ -453,31 +664,22 @@
           <button id="btnConfirmAppendOAuth" class="btn btn-primary" style="width:100%;">追加挂载所选仓库</button>
         </div>
       </div>
-
-      <!-- Mode B: Manual PAT -->
       <div id="addModePat" class="hidden">
-        <p class="muted" style="margin-bottom:10px;">无需在浏览器切换 GitHub 账号，直接填入他人或小号的仓库地址与单库 Token 即可并存挂载。</p>
-        <div class="field">
-          <label>仓库地址</label>
-          <input id="addPatUrl" type="text" placeholder="https://github.com/他人用户名/仓库名.git" autocomplete="off" />
-        </div>
-        <div class="field">
-          <label>Fine-Grained Token</label>
-          <input id="addPatToken" type="password" placeholder="github_pat_..." autocomplete="off" />
-        </div>
+        <div class="field"><label>仓库地址</label><input id="addPatUrl" type="text" placeholder="https://github.com/他人用户名/仓库名.git" autocomplete="off" /></div>
+        <div class="field"><label>Fine-Grained Token</label><input id="addPatToken" type="password" placeholder="github_pat_..." autocomplete="off" /></div>
         <button id="btnConfirmAppendPat" class="btn btn-primary" style="width:100%;">追加挂载此仓库</button>
       </div>
     </div>
   </div>
 
-  <!-- ==================== MODAL 2: BILATERAL SKILL CONFLICT ==================== -->
+  <!-- ==================== MODAL: BILATERAL SKILL CONFLICT ==================== -->
   <div id="conflictModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-head">
         <h3>检测到触发口令重名冲突</h3>
         <button class="btn btn-ghost btn-sm" data-close-modal="conflictModal">✕</button>
       </div>
-      <p class="muted" style="margin-bottom:12px;">本机已挂载仓库与新加入仓库使用了相同的 <code>orch-</code> 口令后缀。你可以同时修改其中一个或两个的名称（修改会自动写入各自仓库的 <code>capsule.json</code>）。</p>
+      <p class="muted" style="margin-bottom:12px;">请修改其中一个或两个仓库的 <code>orch-</code> 后缀（自动写入各自仓库 <code>capsule.json</code>）。</p>
       <div id="conflictPairsContainer"></div>
       <div class="modal-foot">
         <button class="btn btn-secondary btn-sm" data-close-modal="conflictModal">取消</button>
@@ -486,7 +688,7 @@
     </div>
   </div>
 
-  <!-- ==================== MODAL 3: SAFE LOGOUT ==================== -->
+  <!-- ==================== MODAL: SAFE LOGOUT ==================== -->
   <div id="logoutModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-head">
@@ -494,22 +696,16 @@
         <button class="btn btn-ghost btn-sm" data-close-modal="logoutModal">✕</button>
       </div>
       <div id="logoutDirtyInfo" class="dirty-pre">检查变更中...</div>
-      <label class="radio-row">
-        <input id="chkLogoutPush" type="checkbox" checked />
-        <span><strong>将各仓库新记忆与策略无冲突推回云端</strong>（各账号自动使用对应 Token）</span>
-      </label>
-      <label class="radio-row">
-        <input id="chkKeepMcpSkill" type="checkbox" />
-        <span><strong>保留本机各主控的 MCP 与 Skill</strong>（常用自用电脑可勾选，他人电脑请勿勾选）</span>
-      </label>
-      <div style="margin-top:12px;">
+      <label class="radio-row"><input id="chkLogoutPush" type="checkbox" checked /><span><strong>将各仓库新记忆、扩展与压缩会话无冲突推回云端</strong></span></label>
+      <label class="radio-row"><input id="chkKeepMcpSkill" type="checkbox" /><span><strong>保留本机各主控的 MCP 与 Skill</strong>（他人电脑请勿勾选）</span></label>
+      <div style="margin-top:10px;">
         <div class="muted" style="font-weight:600;margin-bottom:4px;">本地 Orchestrator 对话记录处理：</div>
         <label class="radio-row"><input type="radio" name="chatClean" value="keep" /><span>保留所有本地对话记录</span></label>
         <label class="radio-row"><input type="radio" name="chatClean" value="current" checked /><span>清除本次登录期间的对话记录（推荐）</span></label>
         <label class="radio-row"><input type="radio" name="chatClean" value="all" /><span>彻底清除所有属于本账号的本地对话记录</span></label>
       </div>
       <div id="logoutTokenBox" class="field hidden" style="margin-top:10px;">
-        <label>补充推送 Token（仅当进程曾重启导致内存凭据清空时需要）</label>
+        <label>补充推送 Token</label>
         <input id="logoutTokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
       </div>
       <div class="modal-foot">
@@ -519,69 +715,28 @@
     </div>
   </div>
 
-  <!-- ==================== MODAL 4: ADD API MODEL ==================== -->
-  <div id="apiModelModal" class="modal-backdrop hidden">
-    <div class="modal">
-      <div class="modal-head">
-        <h3>添加 API 子模型（AES-256-GCM 加密）</h3>
-        <button class="btn btn-ghost btn-sm" data-close-modal="apiModelModal">✕</button>
-      </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
-        <button class="btn btn-secondary btn-sm" data-api-preset="openrouter">OpenRouter</button>
-        <button class="btn btn-secondary btn-sm" data-api-preset="deepseek">DeepSeek</button>
-        <button class="btn btn-secondary btn-sm" data-api-preset="openai">OpenAI</button>
-        <button class="btn btn-secondary btn-sm" data-api-preset="gemini">Gemini API</button>
-        <button class="btn btn-secondary btn-sm" data-api-preset="ollama">本地 Ollama</button>
-      </div>
-      <div class="form-grid-3" style="grid-template-columns:1fr 1fr;">
-        <div class="field"><label>调用 ID</label><input id="apiId" type="text" placeholder="deepseek-r1" /></div>
-        <div class="field"><label>显示名称</label><input id="apiName" type="text" placeholder="DeepSeek R1" /></div>
-      </div>
-      <div class="field"><label>Base URL（OpenAI 兼容）</label><input id="apiUrl" type="text" placeholder="https://api.deepseek.com/v1" /></div>
-      <div class="field"><label>模型名称（Model ID）</label><input id="apiModel" type="text" placeholder="deepseek-reasoner" /></div>
-      <div class="field"><label>API Key（仅以密文存入私有库）</label><input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" /></div>
-      <div class="field"><label>擅长场景</label><input id="apiStrengths" type="text" placeholder="深度推理与长文写作" /></div>
-      <div id="apiNewPassWrap" class="field hidden">
-        <label>首次创建保险箱：请设置加密口令（至少 4 位，切勿遗忘）</label>
-        <input id="apiNewPass" type="password" placeholder="输入自定义保险箱口令..." autocomplete="off" />
-      </div>
-      <div class="modal-foot">
-        <button class="btn btn-secondary btn-sm" data-close-modal="apiModelModal">取消</button>
-        <button id="btnSaveApiModel" class="btn btn-primary btn-sm">加密并保存</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- ==================== MODAL 5: HELP / GUIDE ==================== -->
+  <!-- ==================== MODAL: HELP & CLOSE GUARD ==================== -->
   <div id="guideModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head">
-        <h3>OrchRoam 快速上手指南</h3>
-        <button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button>
-      </div>
+      <div class="modal-head"><h3>OrchRoam v5.0 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
-        <li><strong>一键登录 GitHub</strong>：自动发现你账号下所有个人仓库；若还没有仓库，可直接在软件内从公开模板 <code>Qiuses/orchestrator-template</code> 一键新建私有库。</li>
-        <li><strong>主控状态中心按需生效</strong>：进入「工作台」后，每个桌面软件（WorkBuddy / Antigravity / ChatGPT 工作模式 / Claude Desktop）各自检测 MCP 与 Skill 状态，可单独重启或一键补装 Skill，绝不打断正在进行的对话。</li>
-        <li><strong>多账号 & 自定义口令</strong>：在「仓库与账号」可随时追加第二个 GitHub 账号或他人单库，自定义 <code>orch-</code> 后缀并随仓库保存。</li>
-        <li><strong>按仓库定制编排策略</strong>：在「编排策略」为不同仓库切换通用/工程双脑/写作/研究模式，参数存入 <code>orchestration.json</code> 随云端同步。</li>
+        <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
+        <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>
+        <li><strong>扩展与会话双向漫游</strong>：在「扩展中心」勾选同步 Skills/MCP/提示词/插件；在「会话历史」用 Gzip 压缩同步聊天记录到云端或还原到本地。</li>
       </ol>
       <div class="modal-foot">
-        <button class="btn btn-secondary btn-sm" data-open="https://github.com/Qiuses/orch-roam">查看 GitHub 文档</button>
+        <button class="btn btn-secondary btn-sm" data-open="https://github.com/Qiuses/orch-roam">GitHub 文档</button>
         <button class="btn btn-primary btn-sm" data-close-modal="guideModal">知道了</button>
       </div>
     </div>
   </div>
 
-  <!-- ==================== MODAL 6: CLOSE GUARD ==================== -->
   <div id="closeGuardModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head">
-        <h3>提醒：当前仍有仓库处于挂载状态</h3>
-        <button class="btn btn-ghost btn-sm" data-close-modal="closeGuardModal">✕</button>
-      </div>
+      <div class="modal-head"><h3>提醒：当前仍有仓库处于挂载状态</h3><button class="btn btn-ghost btn-sm" data-close-modal="closeGuardModal">✕</button></div>
       <p class="muted">直接关闭窗口会保留本机 MCP 配置且未将新记忆推回云端。若在他人电脑使用，请先点「前往安全登出」。</p>
       <div class="modal-foot">
-        <button id="btnGuardForceClose" class="btn btn-secondary btn-sm">仅关闭窗口（保持挂载）</button>
+        <button id="btnGuardForceClose" class="btn btn-secondary btn-sm">仅关闭窗口</button>
         <button id="btnGuardGoLogout" class="btn btn-danger btn-sm">前往安全登出</button>
       </div>
     </div>
