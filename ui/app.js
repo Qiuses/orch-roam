@@ -48,8 +48,20 @@ let sessCapsuleSlug = "";
 let sessCache = [];
 let sessAllLocalCache = [];
 let sessOpenGroups = new Set();
+let sessGroupsInitialized = false;
 let sessSelected = new Set();
 let lastPreviewText = "";
+
+// Memory Center 5-tab state
+let currentMemTab = "habits"; // "habits" | "procedures" | "decisions" | "pitfalls" | "evolution"
+let memSearchKw = "";
+let memProceduresCache = [];
+let memDecisionsCache = [];
+let memPitfallsCache = "";
+let memEvolutionsCache = [];
+
+// Create Repo Modal state
+let createRepoChoice = { role: "workspace", template: "engineering" };
 
 // ==================== I18N (中 / EN) ====================
 const I18N = {
@@ -370,7 +382,9 @@ function renderQuickCmdGrid(caps, subs) {
     items.push({ icon: shortId.slice(0, 3).toUpperCase(), cmd: `/orch-${shortId}`, desc: `点名委派 ${h.display_name}` });
   }
   for (const c of caps) {
-    items.push({ icon: "WS", cmd: `/${c.skill_name}`, desc: `聚焦 ${c.repo_name}` });
+    if (!c.is_default && c.role === "workspace" && c.enabled_in_all) {
+      items.push({ icon: "WS", cmd: `/${c.skill_name}`, desc: `聚焦 ${c.repo_name}` });
+    }
   }
   $("quickCmdGrid").innerHTML = items
     .map(
@@ -1117,7 +1131,13 @@ function renderExtensionsPanel() {
     `;
 
     card.querySelectorAll("[data-sk-tab]").forEach((b) => b.addEventListener("click", () => { extSkillTab = b.dataset.skTab; renderExtensionsPanel(); }));
-    $("ccsExtSearch")?.addEventListener("input", (e) => { extSearchKw = e.target.value; renderExtensionsPanel(); $("ccsExtSearch")?.focus(); });
+    $("ccsExtSearch")?.addEventListener("input", (e) => {
+      extSearchKw = e.target.value;
+      const q = extSearchKw.trim().toLowerCase();
+      card.querySelectorAll("tbody tr").forEach((tr) => {
+        tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? "" : "none";
+      });
+    });
     $("ccsSkillFilter")?.addEventListener("change", (e) => { extSkillFilter = e.target.value; renderExtensionsPanel(); });
     $("btnDismissExtBanner")?.addEventListener("click", () => { extBannerDismissed = true; renderExtensionsPanel(); });
     $("btnImportAllLocalSkills")?.addEventListener("click", async () => {
@@ -1194,7 +1214,13 @@ function renderExtensionsPanel() {
       </div>`}
     `;
 
-    $("ccsExtSearch")?.addEventListener("input", (e) => { extSearchKw = e.target.value; renderExtensionsPanel(); $("ccsExtSearch")?.focus(); });
+    $("ccsExtSearch")?.addEventListener("input", (e) => {
+      extSearchKw = e.target.value;
+      const q = extSearchKw.trim().toLowerCase();
+      card.querySelectorAll("tbody tr").forEach((tr) => {
+        tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? "" : "none";
+      });
+    });
     card.querySelectorAll("[data-mcp-host]").forEach((chk) => chk.addEventListener("change", async () => {
       try { showToast(await invoke("ext_toggle_any_mcp_host", { capsuleSlug: extCapsuleSlug, name: chk.dataset.mcpName, hostId: chk.dataset.mcpHost, enabled: chk.checked })); await loadExtensionsPanel(); }
       catch (e) { showToast(String(e), true); await loadExtensionsPanel(); }
@@ -1256,7 +1282,13 @@ function renderExtensionsPanel() {
 
     card.querySelectorAll("[data-pl-tab]").forEach((b) => b.addEventListener("click", () => { extPluginTab = b.dataset.plTab; renderExtensionsPanel(); }));
     $("ccsPluginHostSel")?.addEventListener("change", (e) => { extPluginHost = e.target.value; renderExtensionsPanel(); });
-    $("ccsExtSearch")?.addEventListener("input", (e) => { extSearchKw = e.target.value; renderExtensionsPanel(); $("ccsExtSearch")?.focus(); });
+    $("ccsExtSearch")?.addEventListener("input", (e) => {
+      extSearchKw = e.target.value;
+      const q = extSearchKw.trim().toLowerCase();
+      card.querySelectorAll(".ccs-plugin-card").forEach((el) => {
+        el.style.display = !q || el.textContent.toLowerCase().includes(q) ? "" : "none";
+      });
+    });
     card.querySelectorAll("[data-pl-inst]").forEach((b) => b.addEventListener("click", async () => {
       b.disabled = true; b.textContent = "安装中...";
       try { showToast(await invoke("ext_install_plugin", { installCmd: b.dataset.plInst })); await loadExtensionsPanel(); }
@@ -1419,6 +1451,7 @@ async function loadSessionsPanel() {
       sessCache = await invoke("sessions_list_cloud", { capsuleSlug: sessCapsuleSlug || null });
     }
     sessOpenGroups.clear();
+    sessGroupsInitialized = false;
     renderSessionsList();
   } catch (e) { $("sessionsListWrap").innerHTML = `<div class="muted" style="padding:16px;">${escapeHtml(e)}</div>`; }
 }
@@ -1442,7 +1475,7 @@ function renderSessionRow(s, showProjHint) {
     </div>
     <div class="ccs-sess-right">
       <div class="ccs-sess-actions">
-        ${isLocal ? "" : `<button class="btn btn-orange btn-sm" data-sess-restore="${escapeHtml(key)}">还原</button>`}
+        ${isLocal ? `<button class="btn btn-ghost btn-sm" data-sess-distill="${escapeHtml(key)}" title="从本条会话蒸馏过程记忆 / 进化建议">提炼</button>` : `<button class="btn btn-orange btn-sm" data-sess-restore="${escapeHtml(key)}">还原</button>`}
         <button class="btn btn-ghost btn-sm" data-sess-preview="${escapeHtml(key)}">预览</button>
         <button class="btn btn-ghost btn-sm" data-sess-del="${escapeHtml(key)}">删除</button>
       </div>
@@ -1473,8 +1506,9 @@ function renderSessionsList() {
       groups.get(k).items.push(s);
     }
     const groupArr = Array.from(groups.entries());
-    // Default expand the first project group (or all groups when searching)
-    if (sessOpenGroups.size === 0 && groupArr.length > 0) {
+    // Default expand only on initial load so clicking the first group collapses it cleanly!
+    if (!sessGroupsInitialized && groupArr.length > 0) {
+      sessGroupsInitialized = true;
       sessOpenGroups.add(groupArr[0][0]);
     }
     $("sessionsListWrap").innerHTML = groupArr
@@ -1516,6 +1550,18 @@ function renderSessionsList() {
     $("sessionPreviewModal").classList.remove("hidden");
     try { lastPreviewText = await invoke("sessions_preview", { scope: s.scope, filePath: s.file_path }); $("sessPreviewBody").textContent = lastPreviewText; }
     catch (e) { $("sessPreviewBody").textContent = String(e); }
+  }));
+  $("sessionsListWrap").querySelectorAll("[data-sess-distill]").forEach((b) => b.addEventListener("click", async () => {
+    const s = byKey.get(b.dataset.sessDistill);
+    if (!s) return;
+    b.disabled = true; b.textContent = "提炼中...";
+    try {
+      const targetCap = $("sessTargetCapsule")?.value || currentMemSlug || null;
+      const slugArg = targetCap && targetCap !== "__all__" ? targetCap : null;
+      const msg = await invoke("sessions_distill_evolution", { capsuleSlug: slugArg, scope: s.scope, filePath: s.file_path, title: s.title, apiModelId: null });
+      showToast(msg);
+      await loadHabits();
+    } catch (e) { showToast(String(e), true); } finally { b.disabled = false; b.textContent = "提炼"; }
   }));
   $("sessionsListWrap").querySelectorAll("[data-sess-restore]").forEach((b) => b.addEventListener("click", async () => {
     const s = byKey.get(b.dataset.sessRestore);
@@ -1606,45 +1652,277 @@ document.addEventListener("keydown", (e) => {
 });
 
 // Click backdrop to dismiss non-destructive modals
-["guideModal", "sessionPreviewModal", "providerMarketModal", "addExtModal", "capsuleDocModal"].forEach((id) => {
+["guideModal", "sessionPreviewModal", "providerMarketModal", "addExtModal", "capsuleDocModal", "createRepoModal", "doctorModal"].forEach((id) => {
   $(id)?.addEventListener("click", (e) => {
     if (e.target === $(id)) $(id).classList.add("hidden");
   });
 });
 
-// ==================== PANEL 8: MEMORY CENTER ====================
-async function loadHabits() {
-  if (!invoke) return;
-  try {
-    allHabitsCache = await invoke("list_habits", { capsuleSlug: currentMemSlug || "__all__" });
-    $("navBadgeMemory").classList.toggle("hidden", allHabitsCache.length === 0);
-    $("navBadgeMemory").textContent = String(allHabitsCache.length);
-    renderHabits();
-  } catch (e) { $("habitsList").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`; }
-}
+// ==================== IN-APP 5-TEMPLATE REPO CREATOR ====================
+const REPO_TEMPLATES = [
+  { role: "core", template: "core", title: "核心身份库（人）", desc: "PROFILE.md + 跨项目长期习惯 + 进化日志，决定 AI 认识你是谁" },
+  { role: "workspace", template: "engineering", title: "工程开发项目", desc: "PROJECT.md + ROADMAP.md + 踩坑录 + 过程记忆，默认工程双脑预设" },
+  { role: "workspace", template: "content", title: "内容创作 / 自媒体", desc: "账号定位 + STYLE_GUIDE 文风规范 + TOPICS 选题库，默认写作预设" },
+  { role: "workspace", template: "research", title: "深度研究 / 学习", desc: "研究课题 + SOURCES 信源笔记 + SYNTHESIS 阶段结论，默认研究预设" },
+  { role: "workspace", template: "blank", title: "通用空白项目", desc: "极简 PROJECT.md + ROADMAP.md + 过程记忆与决策记录" },
+];
 
-function renderHabits() {
-  const kw = ($("memSearchInput").value || "").trim().toLowerCase();
-  const list = kw ? allHabitsCache.filter((h) => (h.text + " " + h.category + " " + h.source_host).toLowerCase().includes(kw)) : allHabitsCache;
-  if (!list.length) {
-    $("habitsList").innerHTML = `<div class="empty-state"><strong>${kw ? "没有匹配的记忆条目" : "暂无已沉淀的长期习惯"}</strong>在对话中说「记住一个习惯：……」即可自动记录并跨主控实时同步。</div>`;
+function openCreateRepoModal(defaultRole, defaultTemplate) {
+  const accs = statusData?.accounts || [];
+  if (!accs.length) {
+    showToast("请先通过「+ 添加账号」登录至少一个 GitHub 账号", true);
+    $("btnOpenAddAccount")?.click();
     return;
   }
-  $("habitsList").innerHTML = list.map((h) => `<div class="item-row">
-    <div class="item-main">
-      <div class="item-title"><span class="badge">${escapeHtml(h.category)}</span><span>${escapeHtml(h.text)}</span></div>
-      <div class="item-meta">来源：${escapeHtml(h.source_host)} · ${escapeHtml(h.ts)} · v${h.ver}</div>
-    </div>
-    ${currentMemSlug === "__all__" ? "" : `<button class="btn btn-danger-outline btn-sm" data-del-habit="${escapeHtml(h.id)}">撤销</button>`}
+  createRepoChoice = { role: defaultRole, template: defaultTemplate };
+  $("createRepoModalTitle").textContent = defaultRole === "core" ? "新建核心身份库（私有 GitHub 仓库）" : "新建项目工作区（私有 GitHub 仓库）";
+  $("crAccountSelect").innerHTML = accs.map((a) => `<option value="${escapeHtml(a.id)}">@${escapeHtml(a.username)} (${a.auth_type})</option>`).join("");
+  $("crRepoName").value = "";
+  $("crSkillAlias").value = "";
+  renderCreateRepoTemplates();
+  $("createRepoModal").classList.remove("hidden");
+  $("crRepoName").focus();
+}
+
+function renderCreateRepoTemplates() {
+  $("crTemplateCards").innerHTML = REPO_TEMPLATES.map((t) => `<div class="tpl-card ${createRepoChoice.template === t.template ? "selected" : ""}" data-pick-tpl="${t.template}" data-pick-role="${t.role}">
+    <div class="tpl-card-title">${escapeHtml(t.title)}</div>
+    <div class="tpl-card-desc">${escapeHtml(t.desc)}</div>
   </div>`).join("");
-  $("habitsList").querySelectorAll("[data-del-habit]").forEach((b) => b.addEventListener("click", async () => {
-    try { showToast(await invoke("delete_habit", { target: b.dataset.delHabit, capsuleSlug: currentMemSlug })); await loadHabits(); await refreshStatus(); }
-    catch (e) { showToast(String(e), true); }
+  $("crTemplateCards").querySelectorAll("[data-pick-tpl]").forEach((el) => el.addEventListener("click", () => {
+    createRepoChoice = { role: el.dataset.pickRole, template: el.dataset.pickTpl };
+    renderCreateRepoTemplates();
   }));
 }
 
+$("btnNewCoreRepo")?.addEventListener("click", () => openCreateRepoModal("core", "core"));
+$("btnNewWorkspaceRepo")?.addEventListener("click", () => openCreateRepoModal("workspace", "engineering"));
+$("btnConfirmCreateRepo")?.addEventListener("click", async () => {
+  const btn = $("btnConfirmCreateRepo");
+  const repoName = $("crRepoName").value.trim();
+  if (!repoName) return showToast("请输入新仓库名称", true);
+  btn.disabled = true; btn.textContent = "创建并初始化模板中...";
+  try {
+    const res = await invoke("create_capsule_in_app", {
+      accountId: $("crAccountSelect").value || null,
+      repoName,
+      role: createRepoChoice.role,
+      template: createRepoChoice.template,
+      skillAlias: $("crSkillAlias").value.trim() || null,
+    });
+    showToast(res.message);
+    $("createRepoModal").classList.add("hidden");
+    await refreshStatus();
+  } catch (e) { showToast(String(e), true); } finally { btn.disabled = false; btn.textContent = "立即创建并挂载"; }
+});
+
+// ==================== ENVIRONMENT DOCTOR ====================
+async function runDoctorModal() {
+  $("doctorResults").innerHTML = `<div class="muted">正在全面扫描主控 MCP、Skill YAML、WorkBuddy 审批与记忆索引...</div>`;
+  $("doctorModal").classList.remove("hidden");
+  try {
+    const items = await invoke("doctor_run");
+    $("doctorResults").innerHTML = items.map((it) => {
+      const badge = it.status === "ok" ? '<span class="badge badge-green">正常</span>' : it.status === "error" ? '<span class="badge badge-red">异常</span>' : '<span class="badge badge-amber">提醒</span>';
+      return `<div class="item-row">
+        <div class="item-main">
+          <div class="item-title"><strong>${escapeHtml(it.label)}</strong>${badge}</div>
+          <div class="item-meta">${escapeHtml(it.detail)}</div>
+        </div>
+        ${it.fix_action ? `<button class="btn btn-orange btn-sm" data-doc-fix="${escapeHtml(it.fix_action)}">一键修复</button>` : ""}
+      </div>`;
+    }).join("");
+    $("doctorResults").querySelectorAll("[data-doc-fix]").forEach((b) => b.addEventListener("click", async () => {
+      b.disabled = true; b.textContent = "修复中...";
+      try { showToast(await invoke("doctor_fix", { action: b.dataset.docFix })); await runDoctorModal(); await refreshStatus(); }
+      catch (e) { showToast(String(e), true); b.disabled = false; b.textContent = "一键修复"; }
+    }));
+  } catch (e) { $("doctorResults").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`; }
+}
+$("btnRunDoctor")?.addEventListener("click", runDoctorModal);
+$("btnRerunDoctor")?.addEventListener("click", runDoctorModal);
+
+// ==================== PANEL 8: 5-TAB WHITE-BOX MEMORY & EVOLUTION CENTER ====================
+function effectiveMemSlug() {
+  if (currentMemSlug && currentMemSlug !== "__all__") return currentMemSlug;
+  const def = (statusData?.capsules || []).find((c) => c.is_default) || (statusData?.capsules || [])[0];
+  return def ? def.slug : null;
+}
+
+async function loadHabits() {
+  if (!invoke) return;
+  try {
+    const slug = effectiveMemSlug();
+    const [habits, procs, decs, pit, evos] = await Promise.all([
+      invoke("list_habits", { capsuleSlug: currentMemSlug || "__all__" }),
+      invoke("mem_list_procedures", { capsuleSlug: slug }),
+      invoke("mem_list_decisions", { capsuleSlug: slug }),
+      invoke("mem_read_pitfalls", { capsuleSlug: slug }),
+      invoke("mem_list_evolutions", { capsuleSlug: slug }),
+    ]);
+    allHabitsCache = habits || [];
+    memProceduresCache = procs || [];
+    memDecisionsCache = decs || [];
+    memPitfallsCache = pit || "";
+    memEvolutionsCache = evos || [];
+
+    const pendingEvo = memEvolutionsCache.filter((e) => e.status === "pending").length;
+    $("evoPendingBadge")?.classList.toggle("hidden", pendingEvo === 0);
+    if ($("evoPendingBadge")) $("evoPendingBadge").textContent = String(pendingEvo);
+
+    const totalBadge = allHabitsCache.length + pendingEvo;
+    $("navBadgeMemory").classList.toggle("hidden", totalBadge === 0);
+    $("navBadgeMemory").textContent = pendingEvo > 0 ? `${pendingEvo} 待审` : String(allHabitsCache.length);
+    renderMemoryTab();
+  } catch (e) { if ($("memTabBody")) $("memTabBody").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`; }
+}
+
+function renderMemoryTab() {
+  const body = $("memTabBody");
+  if (!body) return;
+  const slug = effectiveMemSlug();
+
+  if (currentMemTab === "habits") {
+    body.innerHTML = `
+      <div class="ccs-toolbar"><div class="ccs-search-wrap"><input id="memSearchInput" type="text" class="ccs-search" value="${escapeHtml(memSearchKw)}" placeholder="搜索个人习惯..." /></div><span class="muted">${allHabitsCache.length} 条习惯</span></div>
+      <div id="habitsList" class="list-rows"></div>`;
+    const draw = () => {
+      const kw = (memSearchKw || "").trim().toLowerCase();
+      const list = kw ? allHabitsCache.filter((h) => (h.text + " " + h.category + " " + h.source_host).toLowerCase().includes(kw)) : allHabitsCache;
+      $("habitsList").innerHTML = list.length
+        ? list.map((h) => `<div class="item-row"><div class="item-main"><div class="item-title"><span class="badge">${escapeHtml(h.category)}</span><span>${escapeHtml(h.text)}</span></div><div class="item-meta">来源：${escapeHtml(h.source_host)} · ${escapeHtml(h.ts)} · v${h.ver}</div></div>${currentMemSlug === "__all__" ? "" : `<button class="btn btn-danger-outline btn-sm" data-del-habit="${escapeHtml(h.id)}">撤销</button>`}</div>`).join("")
+        : `<div class="empty-state"><strong>暂无个人习惯</strong>在对话中说「记住一个习惯：……」即可自动记录并跨主控实时同步。</div>`;
+      $("habitsList").querySelectorAll("[data-del-habit]").forEach((b) => b.addEventListener("click", async () => {
+        try { showToast(await invoke("delete_habit", { target: b.dataset.delHabit, capsuleSlug: currentMemSlug })); await loadHabits(); await refreshStatus(); }
+        catch (e) { showToast(String(e), true); }
+      }));
+    };
+    draw();
+    $("memSearchInput").addEventListener("input", (e) => { memSearchKw = e.target.value; draw(); });
+    return;
+  }
+
+  if (currentMemTab === "procedures") {
+    body.innerHTML = `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;padding:12px;border-radius:10px;background:#fafafa;border:1px solid var(--border);">
+        <input id="newProcTitle" type="text" placeholder="过程记忆标题（如：排查 Antigravity Skill 报错）" />
+        <input id="newProcTrigger" type="text" placeholder="触发场景（遇到什么报错或任务时想起）" />
+        <input id="newProcSteps" type="text" placeholder="有效步骤（用分号 ; 分隔多步）" />
+        <div style="display:flex;gap:6px;"><input id="newProcVerify" type="text" placeholder="必须跑的验证手段" style="flex:1;" /><button id="btnAddProc" class="btn btn-orange btn-sm">+ 沉淀套路</button></div>
+      </div>
+      <div class="list-rows">${memProceduresCache.length ? memProceduresCache.map((p) => `<div class="item-row" style="opacity:${p.status === "archived" ? 0.55 : 1};">
+        <div class="item-main">
+          <div class="item-title"><strong>${escapeHtml(p.title)}</strong><span class="badge ${p.status === "archived" ? "" : "badge-green"}">${p.status === "archived" ? "已归档" : "生效中"}</span><span class="badge">命中 ${p.hits || 0} 次</span></div>
+          <div class="item-meta">触发：${escapeHtml(p.trigger)} · 步骤：${escapeHtml((p.steps || []).join(" → "))}${p.verify ? ` · 验证：${escapeHtml(p.verify)}` : ""}</div>
+        </div>
+        <div class="item-actions">
+          <button class="btn btn-ghost btn-sm" data-arch-proc="${escapeHtml(p.id)}" data-arch-val="${p.status !== "archived"}">${p.status === "archived" ? "恢复" : "归档"}</button>
+          <button class="btn btn-danger-outline btn-sm" data-del-proc="${escapeHtml(p.id)}">删除</button>
+        </div>
+      </div>`).join("") : `<div class="empty-state"><strong>暂无过程记忆（Procedure Memory）</strong>记录可复用的工程排查套路或写作工作流，也可在「会话」页一键提炼。</div>`}</div>`;
+    $("btnAddProc").addEventListener("click", async () => {
+      const title = $("newProcTitle").value.trim();
+      const trigger = $("newProcTrigger").value.trim() || title;
+      const steps = $("newProcSteps").value.split(/[;；]/).map((s) => s.trim()).filter(Boolean);
+      const verify = $("newProcVerify").value.trim();
+      if (!title || !steps.length) return showToast("请填写标题与至少一步执行步骤", true);
+      try {
+        await invoke("mem_upsert_procedure", { capsuleSlug: slug, item: { id: "", title, trigger, steps, verify, tags: [], status: "active", hits: 0, last_hit_at: "", created_at: "", source: "ui" } });
+        showToast("已沉淀过程记忆！"); await loadHabits(); await refreshStatus();
+      } catch (e) { showToast(String(e), true); }
+    });
+    body.querySelectorAll("[data-arch-proc]").forEach((b) => b.addEventListener("click", async () => {
+      showToast(await invoke("mem_archive_procedure", { capsuleSlug: slug, id: b.dataset.archProc, archived: b.dataset.archVal === "true" })); await loadHabits();
+    }));
+    body.querySelectorAll("[data-del-proc]").forEach((b) => b.addEventListener("click", async () => {
+      showToast(await invoke("mem_delete_procedure", { capsuleSlug: slug, id: b.dataset.delProc })); await loadHabits(); await refreshStatus();
+    }));
+    return;
+  }
+
+  if (currentMemTab === "decisions") {
+    body.innerHTML = `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;padding:12px;border-radius:10px;background:#fafafa;border:1px solid var(--border);">
+        <input id="newDecTitle" type="text" placeholder="最终采纳的决策" />
+        <input id="newDecReason" type="text" placeholder="决策理由" />
+        <input id="newDecRejected" type="text" placeholder="已明确否决的方案（分号 ; 分隔，防 AI 重提）" style="grid-column:1/3;" />
+        <div style="grid-column:1/3;text-align:right;"><button id="btnAddDec" class="btn btn-orange btn-sm">+ 记录决策与否决项</button></div>
+      </div>
+      <div class="list-rows">${memDecisionsCache.length ? memDecisionsCache.map((d) => `<div class="item-row" style="opacity:${d.status === "archived" ? 0.55 : 1};">
+        <div class="item-main">
+          <div class="item-title"><strong>${escapeHtml(d.decision)}</strong><span class="badge">${escapeHtml(d.date || "")}</span></div>
+          <div class="item-meta">理由：${escapeHtml(d.reason || "-")}</div>
+          ${(d.rejected || []).length ? `<div class="item-meta" style="color:#b91c1c;margin-top:3px;">⚠️ 已否决（严禁重提）：${escapeHtml(d.rejected.join("；"))}</div>` : ""}
+        </div>
+        <div class="item-actions">
+          <button class="btn btn-ghost btn-sm" data-arch-dec="${escapeHtml(d.id)}" data-arch-val="${d.status !== "archived"}">${d.status === "archived" ? "恢复" : "归档"}</button>
+          <button class="btn btn-danger-outline btn-sm" data-del-dec="${escapeHtml(d.id)}">删除</button>
+        </div>
+      </div>`).join("") : `<div class="empty-state"><strong>暂无架构/业务决策与否决记录</strong>把否掉的方案记在这里，AI 新开会话绝不再反复提议。</div>`}</div>`;
+    $("btnAddDec").addEventListener("click", async () => {
+      const decision = $("newDecTitle").value.trim();
+      const reason = $("newDecReason").value.trim();
+      const rejected = $("newDecRejected").value.split(/[;；]/).map((s) => s.trim()).filter(Boolean);
+      if (!decision) return showToast("请填写最终决策", true);
+      try { await invoke("mem_log_decision", { capsuleSlug: slug, decision, reason, rejected }); showToast("已记录决策与否决方案！"); await loadHabits(); await refreshStatus(); }
+      catch (e) { showToast(String(e), true); }
+    });
+    body.querySelectorAll("[data-arch-dec]").forEach((b) => b.addEventListener("click", async () => {
+      showToast(await invoke("mem_archive_decision", { capsuleSlug: slug, id: b.dataset.archDec, archived: b.dataset.archVal === "true" })); await loadHabits();
+    }));
+    body.querySelectorAll("[data-del-dec]").forEach((b) => b.addEventListener("click", async () => {
+      showToast(await invoke("mem_delete_decision", { capsuleSlug: slug, id: b.dataset.delDec })); await loadHabits(); await refreshStatus();
+    }));
+    return;
+  }
+
+  if (currentMemTab === "pitfalls") {
+    body.innerHTML = `
+      <div class="muted" style="font-size:12px;margin-bottom:8px;">直接编辑当前仓库的 <code>memory/pitfalls.md</code>，进入项目时 AI 自动优先避雷。</div>
+      <textarea id="pitfallsEditor" rows="12" style="font-family:var(--mono);font-size:12.5px;margin-bottom:10px;">${escapeHtml(memPitfallsCache)}</textarea>
+      <div style="text-align:right;"><button id="btnSavePitfalls" class="btn btn-orange btn-sm">保存踩坑录</button></div>`;
+    $("btnSavePitfalls").addEventListener("click", async () => {
+      try { showToast(await invoke("mem_save_pitfalls", { capsuleSlug: slug, content: $("pitfallsEditor").value })); await loadHabits(); await refreshStatus(); }
+      catch (e) { showToast(String(e), true); }
+    });
+    return;
+  }
+
+  // Evolution Queue Tab
+  const pending = memEvolutionsCache.filter((e) => e.status === "pending");
+  const history = memEvolutionsCache.filter((e) => e.status !== "pending");
+  body.innerHTML = `
+    <div class="muted" style="font-size:12px;margin-bottom:10px;">来自会话「一键提炼」或 AI 主动反思（<code>orch_propose_evolution</code>）的进化建议：点击「采纳」自动写入核心库或项目库并记入 <code>evolution_log.jsonl</code>。</div>
+    <div class="list-rows">
+      ${pending.length ? pending.map((e) => `<div class="item-row" style="border-color:#fed7aa;background:#fffaf5;">
+        <div class="item-main">
+          <div class="item-title"><span class="badge badge-amber">${e.scope === "core" ? "通用 → 核心身份库" : "领域 → 当前项目库"}</span><span class="badge">${escapeHtml(e.kind)}</span><strong>${escapeHtml(e.title)}</strong></div>
+          <div class="item-meta" style="margin-top:4px;">${escapeHtml(e.content || (e.steps || []).join(" → "))}</div>
+          <div class="item-meta">证据来源：${escapeHtml(e.evidence || "-")} · ${escapeHtml(e.created_at || "")}</div>
+        </div>
+        <div class="item-actions">
+          <button class="btn btn-orange btn-sm" data-evo-acc="${escapeHtml(e.id)}">采纳</button>
+          <button class="btn btn-ghost btn-sm" data-evo-rej="${escapeHtml(e.id)}">驳回</button>
+        </div>
+      </div>`).join("") : `<div class="empty-state"><strong>暂无待审进化建议</strong>可在「会话」页点击任意会话的「提炼」按钮自动蒸馏过程记忆与进化建议。</div>`}
+      ${history.length ? `<div class="muted" style="margin-top:12px;font-size:12px;">历史处理记录（${history.length} 条）</div>` + history.slice(-10).reverse().map((e) => `<div class="item-row" style="opacity:0.65;"><div class="item-main"><div class="item-title"><span class="badge ${e.status === "accepted" ? "badge-green" : ""}">${e.status === "accepted" ? "已采纳" : "已驳回"}</span><strong>${escapeHtml(e.title)}</strong></div><div class="item-meta">${escapeHtml(e.evidence || "")}</div></div></div>`).join("") : ""}
+    </div>`;
+  body.querySelectorAll("[data-evo-acc]").forEach((b) => b.addEventListener("click", async () => {
+    try { showToast(await invoke("mem_accept_evolution", { capsuleSlug: slug, id: b.dataset.evoAcc })); await loadHabits(); await refreshStatus(); }
+    catch (err) { showToast(String(err), true); }
+  }));
+  body.querySelectorAll("[data-evo-rej]").forEach((b) => b.addEventListener("click", async () => {
+    try { showToast(await invoke("mem_reject_evolution", { capsuleSlug: slug, id: b.dataset.evoRej })); await loadHabits(); }
+    catch (err) { showToast(String(err), true); }
+  }));
+}
+
+document.querySelectorAll("#memTabsBar .ccs-utab").forEach((b) => b.addEventListener("click", () => {
+  currentMemTab = b.dataset.memTab;
+  document.querySelectorAll("#memTabsBar .ccs-utab").forEach((x) => x.classList.toggle("active", x === b));
+  renderMemoryTab();
+}));
 $("memCapsuleSelect").addEventListener("change", (e) => { currentMemSlug = e.target.value; loadHabits(); });
-$("memSearchInput").addEventListener("input", renderHabits);
 $("btnRefreshHabits").addEventListener("click", loadHabits);
 
 // ==================== OAUTH DEVICE FLOW, ADD ACCOUNT & CONFLICTS ====================

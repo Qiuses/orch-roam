@@ -8,10 +8,9 @@ use crate::jobs;
 use crate::memory_store;
 use crate::orchestration;
 use crate::roam_ops::{read_capsules_registry, CapsulesRegistry, SKILL_ALL_NAME, SKILL_NAME};
-use chrono::Local;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -419,16 +418,81 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
         }),
         json!({
             "name": "orch_memory_log_decision",
-            "description": format!("{} 向 memory/decisions.jsonl 追加一条结构化决策或用户纠正。", tag),
+            "description": format!("{} 向 memory/decisions.jsonl 记录一条结构化决策与被否决方案（rejected 作为一等公民防 AI 重提）。", tag),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "domain": { "type": "string" },
-                    "rule": { "type": "string" },
-                    "trigger": { "type": "string" },
+                    "rule": { "type": "string", "description": "采纳的最终决策" },
+                    "trigger": { "type": "string", "description": "决策理由与背景" },
+                    "rejected": { "type": "array", "items": { "type": "string" }, "description": "已明确否决的备选方案与否决原因" },
                     "confidence": { "type": "string", "enum": ["high", "med", "low"] }
                 },
                 "required": ["domain", "rule", "trigger"]
+            }
+        }),
+        json!({
+            "name": "orch_memory_tree",
+            "description": format!("{} OpenViking 风格白盒目录树：查看核心身份库与全部已启用项目工作区的文件结构与 L0 一句话摘要。", tag),
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "orch_memory_read",
+            "description": format!("{} 按需渐进读取指定仓库文档（level=L0 一句话 / L1 结构概览 / L2 完整原文），自动记录白盒检索轨迹。", tag),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "capsule": { "type": "string", "description": "可选仓库 slug，省略为当前仓库" },
+                    "path": { "type": "string", "description": "相对路径，如 PROJECT.md / ROADMAP.md / memory/pitfalls.md" },
+                    "level": { "type": "string", "enum": ["L0", "L1", "L2"], "default": "L2" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "orch_memory_recall",
+            "description": format!("{} 按当前任务意图 1ms 本地混合召回最相关的 Top-K 记忆（过程记忆、被否决方案警告、踩坑录、习惯），不塞爆上下文。", tag),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "intent": { "type": "string", "description": "当前任务意图或关键词" },
+                    "top_k": { "type": "integer", "default": 5 }
+                },
+                "required": ["intent"]
+            }
+        }),
+        json!({
+            "name": "orch_memory_add_procedure",
+            "description": format!("{} 沉淀一条结构化「过程记忆（Procedure Memory）」：触发场景 → 有效步骤 → 必须跑的验证手段。", tag),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "trigger": { "type": "string" },
+                    "steps": { "type": "array", "items": { "type": "string" } },
+                    "verify": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["title", "trigger", "steps"]
+            }
+        }),
+        json!({
+            "name": "orch_propose_evolution",
+            "description": format!("{} Harness2 风格自进化提议：将本次任务反思出的通用改进（scope=core）或领域改进（scope=workspace）送入人类待审进化队列。", tag),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["core", "workspace"], "default": "workspace" },
+                    "kind": { "type": "string", "enum": ["habit", "procedure", "decision", "pitfall"] },
+                    "title": { "type": "string" },
+                    "content": { "type": "string" },
+                    "trigger": { "type": "string" },
+                    "steps": { "type": "array", "items": { "type": "string" } },
+                    "verify": { "type": "string" },
+                    "rejected": { "type": "array", "items": { "type": "string" } },
+                    "evidence": { "type": "string" }
+                },
+                "required": ["kind", "title", "content"]
             }
         }),
         json!({
@@ -812,6 +876,130 @@ fn handle_tool_call(
                 Err(e) => text_err(e),
             }
         }
+        "orch_memory_tree" => {
+            let mut trees = Vec::new();
+            if let Some(reg) = reg_opt {
+                for c in &reg.capsules {
+                    if c.slug == reg.default_slug || c.enabled_in_all {
+                        trees.push(memory_store::build_memory_tree(Path::new(&c.dir), &c.slug, &c.repo_name));
+                    }
+                }
+            } else {
+                trees.push(memory_store::build_memory_tree(orch_home, cap_slug, cap_slug));
+            }
+            jobs::record_trace("memory_tree", "L0", 1, 0, true, &format!("浏览 {} 个仓库目录树", trees.len()));
+            text_ok(trees.join("\n\n"))
+        }
+        "orch_memory_read" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let level = args.get("level").and_then(|v| v.as_str()).unwrap_or("L2");
+            match memory_store::read_memory_layered(orch_home, rel, level) {
+                Ok(content) => {
+                    let est_tok = (content.len() / 4) as u64;
+                    jobs::record_trace("memory_read", level, 1, est_tok, true, &format!("{}/{}", cap_slug, rel));
+                    text_ok(content)
+                }
+                Err(e) => text_err(e),
+            }
+        }
+        "orch_memory_recall" => {
+            let intent = args.get("intent").and_then(|v| v.as_str()).unwrap_or("");
+            let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            let mut targets = Vec::new();
+            if let Some(reg) = reg_opt {
+                for c in &reg.capsules {
+                    if c.slug == reg.default_slug || c.enabled_in_all {
+                        targets.push((c.slug.clone(), PathBuf::from(&c.dir)));
+                    }
+                }
+            } else {
+                targets.push((cap_slug.to_string(), orch_home.to_path_buf()));
+            }
+            let hits = memory_store::recall_memories(&targets, intent, top_k);
+            jobs::record_trace("memory_recall", "hybrid", 1, 0, true, &format!("intent='{}' -> {} hits", intent.chars().take(40).collect::<String>(), hits.len()));
+            if hits.is_empty() {
+                text_ok(format!("未命中与「{}」直接相关的历史过程记忆或否决方案。", intent))
+            } else {
+                let lines: Vec<String> = hits
+                    .into_iter()
+                    .map(|h| format!("[{}/{} · score={:.1}] {}\n{}", h.capsule, h.kind, h.score, h.title, h.body))
+                    .collect();
+                text_ok(lines.join("\n\n"))
+            }
+        }
+        "orch_memory_add_procedure" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let trigger = args.get("trigger").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let steps: Vec<String> = args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let verify = args.get("verify").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            match memory_store::upsert_procedure(
+                orch_home,
+                memory_store::ProcedureItem {
+                    id: String::new(),
+                    title,
+                    trigger,
+                    steps,
+                    verify,
+                    tags,
+                    status: "active".to_string(),
+                    hits: 0,
+                    last_hit_at: String::new(),
+                    created_at: String::new(),
+                    source: current_host.to_string(),
+                },
+            ) {
+                Ok(p) => text_ok(format!("已沉淀过程记忆 [{}]: {}", p.id, p.title)),
+                Err(e) => text_err(e),
+            }
+        }
+        "orch_propose_evolution" => {
+            let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("workspace").to_string();
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("procedure").to_string();
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let trigger = args.get("trigger").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let verify = args.get("verify").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let evidence = args.get("evidence").and_then(|v| v.as_str()).unwrap_or("对话反思").to_string();
+            let steps: Vec<String> = args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let rejected: Vec<String> = args
+                .get("rejected")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            match memory_store::add_evolution_proposal(
+                orch_home,
+                memory_store::EvolutionProposal {
+                    id: String::new(),
+                    created_at: String::new(),
+                    scope,
+                    kind,
+                    title,
+                    content,
+                    trigger,
+                    steps,
+                    verify,
+                    rejected,
+                    evidence,
+                    status: "pending".to_string(),
+                },
+            ) {
+                Ok(p) => text_ok(format!("已提交进化建议 [{}] 至待审队列（请在 OrchRoam 记忆中心确认采纳）：{}", p.id, p.title)),
+                Err(e) => text_err(e),
+            }
+        }
         "orch_job_spawn" => {
             let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -936,22 +1124,19 @@ fn handle_tool_call(
             let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("general").trim();
             let rule = args.get("rule").and_then(|v| v.as_str()).unwrap_or("").trim();
             let trigger = args.get("trigger").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let conf = args.get("confidence").and_then(|v| v.as_str()).unwrap_or("high");
-            let rec = json!({
-                "ts": Local::now().to_rfc3339(),
-                "domain": domain,
-                "trigger": trigger,
-                "rule": rule,
-                "confidence": conf,
-                "source_host": current_host
-            });
-            let path = orch_home.join("memory/decisions.jsonl");
-            match OpenOptions::new().create(true).append(true).open(&path) {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", rec);
-                    text_ok(format!("Logged decision in '{}': {}", domain, rule))
-                }
-                Err(e) => text_err(e.to_string()),
+            let rejected: Vec<String> = args
+                .get("rejected")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let reason = if domain.is_empty() || domain == "general" {
+                trigger.to_string()
+            } else {
+                format!("[{}] {}", domain, trigger)
+            };
+            match memory_store::log_decision_rich(orch_home, rule, &reason, rejected, current_host) {
+                Ok(d) => text_ok(format!("已记录决策 [{}]: {}（已否决项 {} 条）", d.id, d.decision, d.rejected.len())),
+                Err(e) => text_err(e),
             }
         }
         "orch_health" => {

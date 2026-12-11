@@ -515,3 +515,666 @@ pub fn semantic_merge_decisions(orch_home: &Path, local_lines: &[String]) -> Res
     }
     Ok(added)
 }
+
+// ==================== v5.2 ADVANCED MEMORY & EVOLUTION ENGINE ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcedureItem {
+    pub id: String,
+    pub title: String,
+    pub trigger: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub verify: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_active_status")]
+    pub status: String, // "active" | "archived"
+    #[serde(default)]
+    pub hits: u32,
+    #[serde(default)]
+    pub last_hit_at: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub decision: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub rejected: Vec<String>,
+    #[serde(default = "default_active_status")]
+    pub status: String, // "active" | "superseded" | "archived"
+    #[serde(default)]
+    pub hits: u32,
+    #[serde(default)]
+    pub source_host: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvolutionProposal {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub created_at: String,
+    /// "core" (general -> Core Identity) | "workspace" (domain -> Project Workspace)
+    #[serde(default = "default_ws_scope")]
+    pub scope: String,
+    /// "habit" | "procedure" | "decision" | "pitfall"
+    #[serde(default = "default_proc_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub verify: String,
+    #[serde(default)]
+    pub rejected: Vec<String>,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default = "default_pending_status")]
+    pub status: String, // "pending" | "accepted" | "rejected"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecalledMemory {
+    pub capsule: String,
+    pub kind: String, // "procedure" | "decision" | "pitfall" | "habit"
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub score: f32,
+}
+
+fn default_active_status() -> String {
+    "active".to_string()
+}
+fn default_ws_scope() -> String {
+    "workspace".to_string()
+}
+fn default_proc_kind() -> String {
+    "procedure".to_string()
+}
+fn default_pending_status() -> String {
+    "pending".to_string()
+}
+
+fn make_short_id(prefix: &str) -> String {
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) & 0xffffffff;
+    format!("{}-{:08x}", prefix, nanos)
+}
+
+fn read_jsonl<T: serde::de::DeserializeOwned>(p: &Path) -> Vec<T> {
+    let Ok(raw) = fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            if t.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<T>(t).ok()
+            }
+        })
+        .collect()
+}
+
+fn write_jsonl<T: Serialize>(p: &Path, items: &[T]) -> Result<(), String> {
+    let mut buf = String::new();
+    for it in items {
+        buf.push_str(&serde_json::to_string(it).map_err(|e| e.to_string())?);
+        buf.push('\n');
+    }
+    atomic_write(p, &buf)
+}
+
+// ---- Procedures ----
+pub fn list_procedures(dir: &Path) -> Vec<ProcedureItem> {
+    read_jsonl(&dir.join("memory/procedures.jsonl"))
+}
+
+pub fn upsert_procedure(dir: &Path, mut item: ProcedureItem) -> Result<ProcedureItem, String> {
+    let _lock = acquire_lock(dir)?;
+    let p = dir.join("memory/procedures.jsonl");
+    let mut list: Vec<ProcedureItem> = read_jsonl(&p);
+    if item.id.trim().is_empty() {
+        item.id = make_short_id("proc");
+    }
+    if item.created_at.trim().is_empty() {
+        item.created_at = Local::now().format("%Y-%m-%d").to_string();
+    }
+    if item.status.trim().is_empty() {
+        item.status = "active".to_string();
+    }
+    if let Some(pos) = list.iter().position(|x| x.id == item.id) {
+        list[pos] = item.clone();
+    } else {
+        list.push(item.clone());
+    }
+    write_jsonl(&p, &list)?;
+    Ok(item)
+}
+
+pub fn archive_procedure(dir: &Path, id: &str, archived: bool) -> Result<(), String> {
+    let _lock = acquire_lock(dir)?;
+    let p = dir.join("memory/procedures.jsonl");
+    let mut list: Vec<ProcedureItem> = read_jsonl(&p);
+    for it in &mut list {
+        if it.id == id {
+            it.status = if archived { "archived" } else { "active" }.to_string();
+        }
+    }
+    write_jsonl(&p, &list)
+}
+
+pub fn delete_procedure(dir: &Path, id: &str) -> Result<(), String> {
+    let _lock = acquire_lock(dir)?;
+    let p = dir.join("memory/procedures.jsonl");
+    let mut list: Vec<ProcedureItem> = read_jsonl(&p);
+    list.retain(|x| x.id != id);
+    write_jsonl(&p, &list)
+}
+
+// ---- Decisions & Rejected Alternatives ----
+pub fn list_decisions(dir: &Path) -> Vec<DecisionItem> {
+    let p = dir.join("memory/decisions.jsonl");
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(mut d) = serde_json::from_str::<DecisionItem>(t) {
+            if d.id.is_empty() {
+                d.id = format!("dec-legacy-{}", i + 1);
+            }
+            if d.status.is_empty() {
+                d.status = "active".to_string();
+            }
+            out.push(d);
+        }
+    }
+    out
+}
+
+pub fn log_decision_rich(
+    dir: &Path,
+    decision: &str,
+    reason: &str,
+    rejected: Vec<String>,
+    source_host: &str,
+) -> Result<DecisionItem, String> {
+    let _lock = acquire_lock(dir)?;
+    let p = dir.join("memory/decisions.jsonl");
+    let mut list = list_decisions(dir);
+    let item = DecisionItem {
+        id: make_short_id("dec"),
+        date: Local::now().format("%Y-%m-%d").to_string(),
+        decision: decision.trim().to_string(),
+        reason: reason.trim().to_string(),
+        rejected: rejected.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        status: "active".to_string(),
+        hits: 0,
+        source_host: source_host.to_string(),
+    };
+    list.push(item.clone());
+    write_jsonl(&p, &list)?;
+    Ok(item)
+}
+
+pub fn archive_decision(dir: &Path, id: &str, archived: bool) -> Result<(), String> {
+    let _lock = acquire_lock(dir)?;
+    let p = dir.join("memory/decisions.jsonl");
+    let mut list = list_decisions(dir);
+    for it in &mut list {
+        if it.id == id {
+            it.status = if archived { "archived" } else { "active" }.to_string();
+        }
+    }
+    write_jsonl(&p, &list)
+}
+
+pub fn delete_decision(dir: &Path, id: &str) -> Result<(), String> {
+    let _lock = acquire_lock(dir)?;
+    let p = dir.join("memory/decisions.jsonl");
+    let mut list = list_decisions(dir);
+    list.retain(|x| x.id != id);
+    write_jsonl(&p, &list)
+}
+
+// ---- Pitfalls ----
+pub fn read_pitfalls(dir: &Path) -> String {
+    fs::read_to_string(dir.join("memory/pitfalls.md")).unwrap_or_default()
+}
+
+pub fn save_pitfalls(dir: &Path, content: &str) -> Result<(), String> {
+    atomic_write(&dir.join("memory/pitfalls.md"), content)
+}
+
+// ---- Evolution Queue & Log (Harness2) ----
+pub fn list_evolution_proposals(dir: &Path) -> Vec<EvolutionProposal> {
+    read_jsonl(&dir.join("memory/evolution_queue.jsonl"))
+}
+
+pub fn add_evolution_proposal(dir: &Path, mut prop: EvolutionProposal) -> Result<EvolutionProposal, String> {
+    let _lock = acquire_lock(dir)?;
+    let p = dir.join("memory/evolution_queue.jsonl");
+    let mut list: Vec<EvolutionProposal> = read_jsonl(&p);
+    if prop.id.trim().is_empty() {
+        prop.id = make_short_id("evo");
+    }
+    if prop.created_at.trim().is_empty() {
+        prop.created_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    }
+    if prop.status.trim().is_empty() {
+        prop.status = "pending".to_string();
+    }
+    list.push(prop.clone());
+    write_jsonl(&p, &list)?;
+    Ok(prop)
+}
+
+pub fn accept_evolution_proposal(
+    queue_dir: &Path,
+    core_dir: &Path,
+    workspace_dir: &Path,
+    id: &str,
+) -> Result<String, String> {
+    let mut list: Vec<EvolutionProposal> = read_jsonl(&queue_dir.join("memory/evolution_queue.jsonl"));
+    let Some(pos) = list.iter().position(|x| x.id == id) else {
+        return Err(format!("未找到进化建议 {}", id));
+    };
+    let prop = list[pos].clone();
+    let target_dir = if prop.scope == "core" { core_dir } else { workspace_dir };
+    match prop.kind.as_str() {
+        "habit" => {
+            let text = if !prop.content.trim().is_empty() {
+                prop.content.trim()
+            } else {
+                prop.title.trim()
+            };
+            let _ = add_habit(target_dir, "编排与调度", text, &prop.evidence, "evolution")?;
+        }
+        "procedure" => {
+            upsert_procedure(
+                target_dir,
+                ProcedureItem {
+                    id: String::new(),
+                    title: prop.title.clone(),
+                    trigger: if prop.trigger.is_empty() { prop.title.clone() } else { prop.trigger.clone() },
+                    steps: if prop.steps.is_empty() && !prop.content.is_empty() {
+                        vec![prop.content.clone()]
+                    } else {
+                        prop.steps.clone()
+                    },
+                    verify: prop.verify.clone(),
+                    tags: vec!["evolution".to_string()],
+                    status: "active".to_string(),
+                    hits: 0,
+                    last_hit_at: String::new(),
+                    created_at: String::new(),
+                    source: prop.evidence.clone(),
+                },
+            )?;
+        }
+        "decision" => {
+            log_decision_rich(
+                target_dir,
+                if prop.title.is_empty() { &prop.content } else { &prop.title },
+                &prop.content,
+                prop.rejected.clone(),
+                "evolution",
+            )?;
+        }
+        "pitfall" => {
+            let cur = read_pitfalls(target_dir);
+            let date = Local::now().format("%Y-%m-%d").to_string();
+            let entry = format!("\n- [{}] **{}**：{}\n", date, prop.title.trim(), prop.content.trim());
+            save_pitfalls(target_dir, &(cur.trim_end().to_string() + &entry))?;
+        }
+        _ => {
+            let _ = add_habit(target_dir, "编排与调度", &prop.content, &prop.evidence, "evolution")?;
+        }
+    }
+
+    list[pos].status = "accepted".to_string();
+    write_jsonl(&queue_dir.join("memory/evolution_queue.jsonl"), &list)?;
+
+    // Append verifiable evolution log
+    let log_entry = serde_json::json!({
+        "ts": Local::now().to_rfc3339(),
+        "proposal_id": prop.id,
+        "scope": prop.scope,
+        "kind": prop.kind,
+        "title": prop.title,
+        "evidence": prop.evidence,
+        "action": "accepted"
+    });
+    let log_path = target_dir.join("memory/evolution_log.jsonl");
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(f, "{}", log_entry);
+    }
+
+    Ok(format!(
+        "已采纳「{}」并写入{}（已记入 evolution_log.jsonl）",
+        prop.title,
+        if prop.scope == "core" { "核心身份库" } else { "当前项目库" }
+    ))
+}
+
+pub fn reject_evolution_proposal(queue_dir: &Path, id: &str) -> Result<String, String> {
+    let p = queue_dir.join("memory/evolution_queue.jsonl");
+    let mut list: Vec<EvolutionProposal> = read_jsonl(&p);
+    for it in &mut list {
+        if it.id == id {
+            it.status = "rejected".to_string();
+        }
+    }
+    write_jsonl(&p, &list)?;
+    Ok("已驳回该进化建议".to_string())
+}
+
+// ---- L0 / L1 / L2 Progressive Disclosure & Memory Tree (OpenViking) ----
+fn extract_l0(raw: &str) -> String {
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("<!--") || t.starts_with("---") || t.starts_with('>') {
+            continue;
+        }
+        let clean = t.trim_start_matches('-').trim_start_matches('*').trim().replace("**", "");
+        if clean.chars().count() >= 4 {
+            return clean.chars().take(84).collect();
+        }
+    }
+    "（空文档）".to_string()
+}
+
+fn extract_l1(raw: &str) -> String {
+    let mut out = Vec::new();
+    let mut bullets_in_sec = 0usize;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            out.push(t.to_string());
+            bullets_in_sec = 0;
+        } else if (t.starts_with("- ") || t.starts_with("* ")) && bullets_in_sec < 3 {
+            out.push(t.chars().take(120).collect());
+            bullets_in_sec += 1;
+        }
+        if out.len() >= 22 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        raw.chars().take(600).collect()
+    } else {
+        out.join("\n")
+    }
+}
+
+pub fn read_memory_layered(dir: &Path, rel_path: &str, level: &str) -> Result<String, String> {
+    if rel_path.contains("..") || rel_path.starts_with('/') || rel_path.starts_with('\\') {
+        return Err("非法路径".to_string());
+    }
+    let p = dir.join(rel_path);
+    let raw = fs::read_to_string(&p).map_err(|e| format!("读取 {} 失败: {}", rel_path, e))?;
+    match level.to_uppercase().as_str() {
+        "L0" => Ok(extract_l0(&raw)),
+        "L1" => Ok(extract_l1(&raw)),
+        _ => Ok(raw),
+    }
+}
+
+pub fn build_memory_tree(dir: &Path, slug: &str, repo_name: &str) -> String {
+    let candidates = [
+        "PROFILE.md",
+        "PROJECT.md",
+        "ROADMAP.md",
+        "STYLE_GUIDE.md",
+        "TOPICS.md",
+        "SOURCES.md",
+        "SYNTHESIS.md",
+        "memory/habits.md",
+        "memory/pitfalls.md",
+        "memory/procedures.jsonl",
+        "memory/decisions.jsonl",
+        "memory/evolution_log.jsonl",
+    ];
+    let mut lines = vec![format!("📁 {} ({})", repo_name, slug)];
+    let mut index_entries = Vec::new();
+    for rel in candidates {
+        let p = dir.join(rel);
+        if !p.is_file() {
+            continue;
+        }
+        let l0 = if rel.ends_with(".jsonl") {
+            let cnt = fs::read_to_string(&p)
+                .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
+            format!("结构化记录 {} 条", cnt)
+        } else {
+            fs::read_to_string(&p)
+                .map(|s| extract_l0(&s))
+                .unwrap_or_default()
+        };
+        lines.push(format!("  ├─ {} — {}", rel, l0));
+        index_entries.push(serde_json::json!({ "path": rel, "l0": l0 }));
+    }
+    // Persist lightweight .orch-index.json
+    let idx_json = serde_json::json!({
+        "updated_at": Local::now().to_rfc3339(),
+        "slug": slug,
+        "repo": repo_name,
+        "files": index_entries
+    });
+    let _ = atomic_write(
+        &dir.join(".orch-index.json"),
+        &(serde_json::to_string_pretty(&idx_json).unwrap_or_default() + "\n"),
+    );
+    lines.join("\n")
+}
+
+// ---- Local 1ms Hybrid Recall (Keyword + Bigram + Hits + Rejected Boost) ----
+fn tokenize_query(q: &str) -> Vec<String> {
+    let lower = q.to_lowercase();
+    let mut toks = Vec::new();
+    for w in lower.split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c)) {
+        if w.is_empty() {
+            continue;
+        }
+        toks.push(w.to_string());
+        let chars: Vec<char> = w.chars().collect();
+        if chars.len() >= 2 && chars.iter().any(|c| ('\u{4e00}'..='\u{9fff}').contains(c)) {
+            for win in chars.windows(2) {
+                toks.push(win.iter().collect());
+            }
+        }
+    }
+    toks
+}
+
+fn score_text(tokens: &[String], title: &str, body: &str, hits: u32, boost: f32) -> f32 {
+    if tokens.is_empty() {
+        return 0.0;
+    }
+    let tl = title.to_lowercase();
+    let bl = body.to_lowercase();
+    let mut s = 0.0f32;
+    for t in tokens {
+        if tl.contains(t.as_str()) {
+            s += 3.0;
+        } else if bl.contains(t.as_str()) {
+            s += 1.2;
+        }
+    }
+    if s > 0.0 {
+        s += (hits as f32).min(10.0) * 0.15 + boost;
+    }
+    s
+}
+
+pub fn recall_memories(
+    capsules: &[(String, PathBuf)],
+    intent: &str,
+    top_k: usize,
+) -> Vec<RecalledMemory> {
+    let tokens = tokenize_query(intent);
+    let mut results = Vec::new();
+    for (slug, dir) in capsules {
+        // 1. Procedures (highest operational value)
+        for p in list_procedures(dir) {
+            if p.status != "active" {
+                continue;
+            }
+            let body = format!(
+                "触发场景：{}\n步骤：{}\n验证：{}",
+                p.trigger,
+                p.steps.join(" → "),
+                p.verify
+            );
+            let sc = score_text(&tokens, &p.title, &body, p.hits, 1.5);
+            if sc > 0.0 {
+                results.push(RecalledMemory {
+                    capsule: slug.clone(),
+                    kind: "procedure".to_string(),
+                    id: p.id,
+                    title: p.title,
+                    body,
+                    score: sc,
+                });
+            }
+        }
+        // 2. Decisions & Rejected Alternatives
+        for d in list_decisions(dir) {
+            if d.status != "active" {
+                continue;
+            }
+            let rej = if d.rejected.is_empty() {
+                String::new()
+            } else {
+                format!("\n⚠️ 已明确否决（严禁重提）：{}", d.rejected.join("；"))
+            };
+            let body = format!("理由：{}{}", d.reason, rej);
+            let boost = if d.rejected.is_empty() { 0.8 } else { 1.6 };
+            let sc = score_text(&tokens, &d.decision, &body, d.hits, boost);
+            if sc > 0.0 {
+                results.push(RecalledMemory {
+                    capsule: slug.clone(),
+                    kind: "decision".to_string(),
+                    id: d.id,
+                    title: d.decision,
+                    body,
+                    score: sc,
+                });
+            }
+        }
+        // 3. Pitfalls lines
+        for (idx, line) in read_pitfalls(dir).lines().enumerate() {
+            let t = line.trim();
+            if !t.starts_with("- ") {
+                continue;
+            }
+            let sc = score_text(&tokens, t, t, 0, 1.0);
+            if sc > 0.0 {
+                results.push(RecalledMemory {
+                    capsule: slug.clone(),
+                    kind: "pitfall".to_string(),
+                    id: format!("pit-{}", idx + 1),
+                    title: t.trim_start_matches("- ").chars().take(60).collect(),
+                    body: t.trim_start_matches("- ").to_string(),
+                    score: sc,
+                });
+            }
+        }
+        // 4. Habits
+        if let Ok(habits) = list_active_habits(dir) {
+            for h in habits {
+                let sc = score_text(&tokens, &h.category, &h.text, 0, 0.3);
+                if sc > 0.0 {
+                    results.push(RecalledMemory {
+                        capsule: slug.clone(),
+                        kind: "habit".to_string(),
+                        id: h.id,
+                        title: h.category,
+                        body: h.text,
+                        score: sc,
+                    });
+                }
+            }
+        }
+    }
+    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    results.truncate(top_k.max(1));
+    results
+}
+
+#[cfg(test)]
+mod v52_tests {
+    use super::*;
+
+    #[test]
+    fn test_procedure_decision_and_hybrid_recall() {
+        let tmp = std::env::temp_dir().join(format!("orch_v52_mem_{}", make_short_id("t")));
+        let _ = fs::create_dir_all(&tmp);
+        upsert_procedure(
+            &tmp,
+            ProcedureItem {
+                id: String::new(),
+                title: "排查 Antigravity Skill YAML 报错".to_string(),
+                trigger: "failed to parse frontmatter".to_string(),
+                steps: vec!["检查 description 是否含未加引号的方括号".to_string()],
+                verify: "cargo test 确认双引号转义".to_string(),
+                tags: vec!["yaml".to_string()],
+                status: "active".to_string(),
+                hits: 2,
+                last_hit_at: String::new(),
+                created_at: String::new(),
+                source: "test".to_string(),
+            },
+        )
+        .unwrap();
+        log_decision_rich(
+            &tmp,
+            "使用 rusqlite bundled 直读索引库",
+            "跨平台零外部依赖",
+            vec!["调用外部 sqlite3 CLI（Windows 缺失）".to_string()],
+            "test",
+        )
+        .unwrap();
+
+        let hits = recall_memories(&[("demo".to_string(), tmp.clone())], "YAML frontmatter 报错", 5);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].kind, "procedure");
+
+        let hits2 = recall_memories(&[("demo".to_string(), tmp.clone())], "sqlite3 Windows", 5);
+        assert!(!hits2.is_empty());
+        assert!(hits2[0].body.contains("已明确否决"));
+
+        let tree = build_memory_tree(&tmp, "demo", "Qiuses/demo");
+        assert!(tree.contains("memory/procedures.jsonl"));
+        assert!(tmp.join(".orch-index.json").is_file());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

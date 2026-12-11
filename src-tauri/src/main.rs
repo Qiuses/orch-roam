@@ -749,6 +749,275 @@ async fn jobs_retry(
 }
 
 #[tauri::command]
+async fn create_capsule_in_app(
+    account_id: Option<String>,
+    repo_name: String,
+    role: String,
+    template: String,
+    skill_alias: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ActionResult, String> {
+    let acc = {
+        let guard = state.accounts.lock().map_err(|_| "状态锁失败".to_string())?;
+        if let Some(ref aid) = account_id {
+            guard.get(aid).cloned()
+        } else {
+            guard.values().next().cloned()
+        }
+    }
+    .ok_or_else(|| "当前内存中没有已登录的 GitHub 账号凭据，请先通过「添加账号」重新授权".to_string())?;
+
+    let clean_name = repo_name.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("仓库名称不能为空".to_string());
+    }
+    let eff_role = if role == "workspace" { "workspace" } else { "core" }.to_string();
+    let eff_tpl = if eff_role == "core" { "core".to_string() } else { template };
+    let alias_override = skill_alias
+        .map(|s| orchestration::sanitize_alias(&s))
+        .filter(|s| !s.is_empty());
+
+    tauri::async_runtime::spawn_blocking(move || {
+        // 1. Create private repo on GitHub from template
+        let created = github_api::create_capsule_from_template(&acc.token, &clean_name)?;
+        // Brief wait so GitHub finishes populating template branch before clone
+        std::thread::sleep(std::time::Duration::from_millis(1800));
+
+        // 2. Append/mount into local guest workspace
+        let mut overrides = HashMap::new();
+        if let Some(ref al) = alias_override {
+            overrides.insert(created.clone_url.clone(), al.clone());
+        }
+        let app_res = roam_ops::append_capsules(
+            &[created.clone_url.clone()],
+            &acc.token,
+            &acc.id,
+            &acc.username,
+            &overrides,
+            &HashMap::new(),
+        )?;
+        if !app_res.ok {
+            return Err(app_res.message);
+        }
+
+        // 3. Scaffold selected practical template files into the mounted capsule
+        if let Some(reg) = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path()) {
+            if let Some(cap) = reg.capsules.iter().find(|c| c.repo_url == created.clone_url) {
+                let cap_dir = PathBuf::from(&cap.dir);
+                let _ = orchestration::scaffold_capsule_files(
+                    &cap_dir,
+                    &eff_role,
+                    &eff_tpl,
+                    &cap.repo_name,
+                    &cap.skill_alias,
+                );
+                let _ = memory_store::build_memory_tree(&cap_dir, &cap.slug, &cap.repo_name);
+                // Sync skills across mounted hosts immediately
+                let tuples: Vec<(String, String, String, PathBuf)> = reg
+                    .capsules
+                    .iter()
+                    .filter(|c| {
+                        if c.slug == reg.default_slug {
+                            return true;
+                        }
+                        let (r, _) = orchestration::detect_capsule_role(std::path::Path::new(&c.dir));
+                        r == "workspace" && c.enabled_in_all
+                    })
+                    .map(|c| (c.slug.clone(), c.skill.clone(), c.repo_name.clone(), PathBuf::from(&c.dir)))
+                    .collect();
+                for h in hosts::discover_hosts().into_iter().filter(|x| x.mounted) {
+                    let _ = hosts::sync_host_skills(&h.id, &reg.default_slug, &tuples);
+                }
+            }
+        }
+
+        Ok(ActionResult {
+            ok: true,
+            message: format!(
+                "已创建私有仓库 {} 并按「{}」模板初始化且自动挂载！",
+                created.full_name, eff_tpl
+            ),
+            detail: created.full_name,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// ==================== v5.2 WHITE-BOX MEMORY CENTER & DOCTOR ====================
+#[tauri::command]
+fn mem_list_procedures(capsule_slug: Option<String>) -> Vec<memory_store::ProcedureItem> {
+    memory_store::list_procedures(&capsule_dir_for_slug(capsule_slug.as_deref()))
+}
+
+#[tauri::command]
+fn mem_upsert_procedure(
+    capsule_slug: Option<String>,
+    item: memory_store::ProcedureItem,
+) -> Result<memory_store::ProcedureItem, String> {
+    memory_store::upsert_procedure(&capsule_dir_for_slug(capsule_slug.as_deref()), item)
+}
+
+#[tauri::command]
+fn mem_archive_procedure(capsule_slug: Option<String>, id: String, archived: bool) -> Result<String, String> {
+    memory_store::archive_procedure(&capsule_dir_for_slug(capsule_slug.as_deref()), &id, archived)?;
+    Ok(if archived { "已归档过程记忆" } else { "已恢复过程记忆" }.to_string())
+}
+
+#[tauri::command]
+fn mem_delete_procedure(capsule_slug: Option<String>, id: String) -> Result<String, String> {
+    memory_store::delete_procedure(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)?;
+    Ok("已删除过程记忆".to_string())
+}
+
+#[tauri::command]
+fn mem_list_decisions(capsule_slug: Option<String>) -> Vec<memory_store::DecisionItem> {
+    memory_store::list_decisions(&capsule_dir_for_slug(capsule_slug.as_deref()))
+}
+
+#[tauri::command]
+fn mem_log_decision(
+    capsule_slug: Option<String>,
+    decision: String,
+    reason: String,
+    rejected: Vec<String>,
+) -> Result<memory_store::DecisionItem, String> {
+    memory_store::log_decision_rich(
+        &capsule_dir_for_slug(capsule_slug.as_deref()),
+        &decision,
+        &reason,
+        rejected,
+        "orch-roam-ui",
+    )
+}
+
+#[tauri::command]
+fn mem_archive_decision(capsule_slug: Option<String>, id: String, archived: bool) -> Result<String, String> {
+    memory_store::archive_decision(&capsule_dir_for_slug(capsule_slug.as_deref()), &id, archived)?;
+    Ok(if archived { "已归档决策" } else { "已恢复决策" }.to_string())
+}
+
+#[tauri::command]
+fn mem_delete_decision(capsule_slug: Option<String>, id: String) -> Result<String, String> {
+    memory_store::delete_decision(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)?;
+    Ok("已删除决策".to_string())
+}
+
+#[tauri::command]
+fn mem_read_pitfalls(capsule_slug: Option<String>) -> String {
+    memory_store::read_pitfalls(&capsule_dir_for_slug(capsule_slug.as_deref()))
+}
+
+#[tauri::command]
+fn mem_save_pitfalls(capsule_slug: Option<String>, content: String) -> Result<String, String> {
+    memory_store::save_pitfalls(&capsule_dir_for_slug(capsule_slug.as_deref()), &content)?;
+    Ok("已保存项目踩坑录".to_string())
+}
+
+#[tauri::command]
+fn mem_list_evolutions(capsule_slug: Option<String>) -> Vec<memory_store::EvolutionProposal> {
+    memory_store::list_evolution_proposals(&capsule_dir_for_slug(capsule_slug.as_deref()))
+}
+
+#[tauri::command]
+fn mem_accept_evolution(capsule_slug: Option<String>, id: String) -> Result<String, String> {
+    let ws_dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let core_dir = active_orch_dir();
+    memory_store::accept_evolution_proposal(&ws_dir, &core_dir, &ws_dir, &id)
+}
+
+#[tauri::command]
+fn mem_reject_evolution(capsule_slug: Option<String>, id: String) -> Result<String, String> {
+    memory_store::reject_evolution_proposal(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)
+}
+
+#[tauri::command]
+async fn sessions_distill_evolution(
+    capsule_slug: Option<String>,
+    scope: String,
+    file_path: String,
+    title: String,
+    api_model_id: Option<String>,
+) -> Result<String, String> {
+    let target_dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let core_dir = active_orch_dir();
+    tauri::async_runtime::spawn_blocking(move || {
+        let preview = sessions::preview_session(&scope, &file_path)?;
+        let snippet: String = preview.chars().take(6000).collect();
+
+        // Try unlocked API sub-model if available; otherwise create a clean structured draft proposal
+        let mut created_count = 0usize;
+        if let Some(pass) = api_vault::load_ephemeral_passphrase() {
+            if let Ok(models) = api_vault::load_vault(&core_dir, &pass) {
+                let chosen = api_model_id
+                    .as_deref()
+                    .and_then(|id| models.iter().find(|m| m.id == id && m.enabled))
+                    .or_else(|| models.iter().find(|m| m.enabled));
+                if let Some(model) = chosen {
+                    let sys = "你是个人 Agent 记忆蒸馏器。请从下面这段对话摘录中，提炼 1~2 条最有复用价值的「过程记忆 / 被否决方案 / 个人习惯」，严格输出 JSON 数组，每项含字段：scope(\"core\"或\"workspace\")、kind(\"procedure\"|\"decision\"|\"pitfall\"|\"habit\")、title、content、trigger、steps(字符串数组)、verify、rejected(字符串数组)。不要输出多余解释。";
+                    let prompt = format!("会话标题：{}\n\n对话摘录：\n{}", title, snippet);
+                    if let Ok(resp) = api_vault::call_openai_compatible(model, &prompt, Some(sys)) {
+                        let json_slice = if let (Some(a), Some(b)) = (resp.find('['), resp.rfind(']')) {
+                            &resp[a..=b]
+                        } else {
+                            resp.as_str()
+                        };
+                        if let Ok(arr) = serde_json::from_str::<Vec<memory_store::EvolutionProposal>>(json_slice) {
+                            for mut p in arr {
+                                p.evidence = format!("会话蒸馏：{}", title);
+                                p.status = "pending".to_string();
+                                if memory_store::add_evolution_proposal(&target_dir, p).is_ok() {
+                                    created_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if created_count == 0 {
+            let draft = memory_store::EvolutionProposal {
+                id: String::new(),
+                created_at: String::new(),
+                scope: "workspace".to_string(),
+                kind: "procedure".to_string(),
+                title: format!("复盘：{}", title.chars().take(40).collect::<String>()),
+                content: snippet.chars().take(260).collect(),
+                trigger: title.clone(),
+                steps: vec!["请在「记忆中心 → 进化建议」完善关键步骤后点采纳".to_string()],
+                verify: String::new(),
+                rejected: vec![],
+                evidence: format!("会话摘要导入：{}", title),
+                status: "pending".to_string(),
+            };
+            memory_store::add_evolution_proposal(&target_dir, draft)?;
+            return Ok("未检测到已解锁的 API 模型，已将本次会话摘要生成 1 条待审进化草稿至「记忆中心 → 进化建议」".to_string());
+        }
+        Ok(format!(
+            "已通过 API 模型从会话「{}」提炼出 {} 条进化建议，请前往「记忆中心 → 进化建议」一键采纳！",
+            title, created_count
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn doctor_run() -> Result<Vec<roam_ops::DoctorCheckItem>, String> {
+    tauri::async_runtime::spawn_blocking(roam_ops::run_environment_doctor)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn doctor_fix(action: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || roam_ops::fix_doctor_issue(&action))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn jobs_clear_finished() -> usize {
     jobs::clear_finished_jobs()
 }
@@ -1123,6 +1392,23 @@ fn main() {
             set_capsule_role,
             list_capsule_docs,
             save_capsule_doc,
+            create_capsule_in_app,
+            mem_list_procedures,
+            mem_upsert_procedure,
+            mem_archive_procedure,
+            mem_delete_procedure,
+            mem_list_decisions,
+            mem_log_decision,
+            mem_archive_decision,
+            mem_delete_decision,
+            mem_read_pitfalls,
+            mem_save_pitfalls,
+            mem_list_evolutions,
+            mem_accept_evolution,
+            mem_reject_evolution,
+            sessions_distill_evolution,
+            doctor_run,
+            doctor_fix,
             sessions_list_local,
             sessions_list_cloud,
             sessions_sync_to_cloud,

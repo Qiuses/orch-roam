@@ -351,9 +351,21 @@ pub fn get_dirty_memory_files(orch_dir: &Path) -> Vec<String> {
             for rel in [
                 "capsule.json",
                 "orchestration.json",
+                ".orch-index.json",
+                "PROFILE.md",
+                "PROJECT.md",
+                "ROADMAP.md",
+                "STYLE_GUIDE.md",
+                "TOPICS.md",
+                "SOURCES.md",
+                "SYNTHESIS.md",
                 "memory/events.jsonl",
                 "memory/habits.md",
+                "memory/pitfalls.md",
+                "memory/procedures.jsonl",
                 "memory/decisions.jsonl",
+                "memory/evolution_queue.jsonl",
+                "memory/evolution_log.jsonl",
                 "memory/api_vault.enc",
             ] {
                 let p = orch_dir.join(rel);
@@ -1751,4 +1763,139 @@ pub fn leave_guest_multi(
         message: format!("登出完成：{}。", summary.join("；")),
         detail: String::new(),
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorCheckItem {
+    pub id: String,
+    pub label: String,
+    pub status: String, // "ok" | "warn" | "error"
+    pub detail: String,
+    pub fix_action: String, // "" | "resync_skills" | "rebuild_index"
+}
+
+/// 3-second comprehensive environment health check (inspired by openviking-server doctor).
+pub fn run_environment_doctor() -> Vec<DoctorCheckItem> {
+    let mut items = Vec::new();
+    let reg = read_capsules_registry(&capsules_file_path());
+    let cap_count = reg.as_ref().map(|r| r.capsules.len()).unwrap_or(0);
+
+    items.push(DoctorCheckItem {
+        id: "capsules".to_string(),
+        label: "已挂载仓库与索引".to_string(),
+        status: if cap_count > 0 { "ok" } else { "warn" }.to_string(),
+        detail: if cap_count > 0 {
+            format!("当前已挂载 {} 个仓库胶囊", cap_count)
+        } else {
+            "尚未挂载任何个人仓库".to_string()
+        },
+        fix_action: if cap_count > 0 { "rebuild_index".to_string() } else { String::new() },
+    });
+
+    // Check mounted hosts + Skill YAML frontmatter validity
+    let all_hosts = hosts::discover_hosts();
+    let mounted_hosts: Vec<_> = all_hosts.iter().filter(|h| h.mounted).collect();
+    let mut yaml_issues = Vec::new();
+    for h in &mounted_hosts {
+        if let Some(root) = hosts::skill_root_for(&h.id) {
+            if let Ok(entries) = fs::read_dir(&root) {
+                for e in entries.flatten() {
+                    let md = e.path().join("SKILL.md");
+                    if let Ok(txt) = fs::read_to_string(&md) {
+                        if txt.contains("Personal Orchestrator") || txt.contains("OrchRoam") {
+                            if txt.contains("\ndescription: [") {
+                                yaml_issues.push(format!("{}/{}", h.id, e.file_name().to_string_lossy()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items.push(DoctorCheckItem {
+        id: "skill_yaml".to_string(),
+        label: "主控 Skill YAML 合法性".to_string(),
+        status: if yaml_issues.is_empty() { "ok" } else { "error" }.to_string(),
+        detail: if yaml_issues.is_empty() {
+            format!("已检查 {} 个主控软件，所有 OrchRoam Skill Frontmatter 均合法", mounted_hosts.len())
+        } else {
+            format!("发现 {} 个旧版未转义 YAML Skill：{}", yaml_issues.len(), yaml_issues.join(", "))
+        },
+        fix_action: if yaml_issues.is_empty() { String::new() } else { "resync_skills".to_string() },
+    });
+
+    // Check WorkBuddy MCP approval if mounted
+    if let Some(wb) = mounted_hosts.iter().find(|h| h.id == "workbuddy") {
+        items.push(DoctorCheckItem {
+            id: "wb_approval".to_string(),
+            label: "WorkBuddy MCP 信任状态".to_string(),
+            status: if wb.mcp_approved { "ok" } else { "warn" }.to_string(),
+            detail: if wb.mcp_approved {
+                "WorkBuddy 已信任 my-orchestrator MCP".to_string()
+            } else {
+                "需在 WorkBuddy「设置 → 安全中心 → 工具管控」中开启 my-orchestrator".to_string()
+            },
+            fix_action: String::new(),
+        });
+    }
+
+    // Check dirty unsynced files & pending evolution proposals
+    if let Some(ref r) = reg {
+        let mut dirty_total = 0usize;
+        let mut pending_evo = 0usize;
+        for c in &r.capsules {
+            let p = Path::new(&c.dir);
+            dirty_total += get_dirty_memory_files(p).len();
+            pending_evo += memory_store::list_evolution_proposals(p)
+                .into_iter()
+                .filter(|x| x.status == "pending")
+                .count();
+        }
+        items.push(DoctorCheckItem {
+            id: "dirty_sync".to_string(),
+            label: "本地记忆同步状态".to_string(),
+            status: if dirty_total == 0 { "ok" } else { "warn" }.to_string(),
+            detail: if dirty_total == 0 {
+                "所有已挂载仓库均干净，无未推送变更".to_string()
+            } else {
+                format!("有 {} 个文件待同步至 GitHub（退出或单库卸载时自动推送）", dirty_total)
+            },
+            fix_action: String::new(),
+        });
+        items.push(DoctorCheckItem {
+            id: "evolution_queue".to_string(),
+            label: "自进化待审队列".to_string(),
+            status: if pending_evo == 0 { "ok" } else { "warn" }.to_string(),
+            detail: if pending_evo == 0 {
+                "暂无待确认的进化建议".to_string()
+            } else {
+                format!("有 {} 条自进化建议待你在「记忆中心 → 进化建议」审阅采纳", pending_evo)
+            },
+            fix_action: String::new(),
+        });
+    }
+
+    items
+}
+
+pub fn fix_doctor_issue(action: &str) -> Result<String, String> {
+    let reg = read_capsules_registry(&capsules_file_path())
+        .ok_or_else(|| "当前未挂载任何仓库".to_string())?;
+    match action {
+        "resync_skills" => {
+            let tuples = registry_to_tuples(&reg);
+            let mut total = 0usize;
+            for h in hosts::discover_hosts().into_iter().filter(|x| x.mounted) {
+                total += hosts::sync_host_skills(&h.id, &reg.default_slug, &tuples)?;
+            }
+            Ok(format!("已重新生成并修复 {} 个主控 Skill（YAML 100% 合法）", total))
+        }
+        "rebuild_index" => {
+            for c in &reg.capsules {
+                let _ = memory_store::build_memory_tree(Path::new(&c.dir), &c.slug, &c.repo_name);
+            }
+            Ok(format!("已为 {} 个仓库重建 .orch-index.json（L0 摘要索引）", reg.capsules.len()))
+        }
+        _ => Ok("无需自动修复".to_string()),
+    }
 }

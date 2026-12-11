@@ -684,7 +684,8 @@ pub fn sync_sessions_to_cloud(
         let orig_len = raw_bytes.len() as u64;
         total_orig += orig_len;
 
-        let to_compress = if smart_slim {
+        let is_binary_db = file_path.ends_with(".db") || file_path.ends_with(".sqlite");
+        let to_compress = if smart_slim && !is_binary_db {
             let txt = String::from_utf8_lossy(&raw_bytes);
             smart_slim_jsonl(&txt).into_bytes()
         } else {
@@ -791,12 +792,27 @@ pub fn restore_cloud_session_to_local(capsule_dir: &Path, host: &str, id: &str) 
 }
 
 pub fn preview_session(scope: &str, file_path: &str) -> Result<String, String> {
+    if file_path.trim().is_empty() {
+        return Ok("该会话记录仅存在于宿主索引库中，暂无本地独立文本日志文件。".to_string());
+    }
     let p = Path::new(file_path);
+    if !p.is_file() {
+        return Ok("未找到该会话的本地日志文件（可能已清理或仅保留摘要索引）。".to_string());
+    }
+    if file_path.ends_with(".db") || file_path.ends_with(".sqlite") {
+        let sz = p.metadata().map(|m| format_bytes(m.len())).unwrap_or_default();
+        return Ok(format!(
+            "该会话存储为 Antigravity 原生二进制 SQLite 数据库（{}，大小 {}）。\n\n支持直接勾选并 Gzip 无损压缩归档至云端仓库，暂不支持纯文本展开预览。",
+            p.file_name().and_then(|n| n.to_str()).unwrap_or("conversation.db"),
+            sz
+        ));
+    }
     let raw = if scope == "cloud" || file_path.ends_with(".gz") {
         let gz = fs::read(p).map_err(|e| format!("读取压缩文件失败: {}", e))?;
         String::from_utf8_lossy(&gunzip_bytes(&gz)?).to_string()
     } else {
-        fs::read_to_string(p).map_err(|e| format!("读取文件失败: {}", e))?
+        let bytes = fs::read(p).map_err(|e| format!("读取文件失败: {}", e))?;
+        String::from_utf8_lossy(&bytes).to_string()
     };
 
     let mut lines_out = Vec::new();

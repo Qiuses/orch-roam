@@ -194,6 +194,7 @@
             <p data-i18n="wb_sub">一键复制跨宿主触发口令，按主控独立检测 MCP 与 Skill 就绪状态。</p>
           </div>
           <div class="page-actions">
+            <button id="btnRunDoctor" class="btn btn-secondary btn-sm">一键体检</button>
             <button id="btnRefreshAll" class="btn btn-secondary btn-sm">刷新状态</button>
             <button id="btnQuickAddRepo" class="btn btn-primary btn-sm">+ 添加账号 / 仓库</button>
           </div>
@@ -296,6 +297,7 @@
             </div>
             <div style="display:flex;gap:6px;">
               <button id="btnEditCoreProfile" class="btn btn-secondary btn-sm">编辑身份画像</button>
+              <button id="btnNewCoreRepo" class="btn btn-orange btn-sm">+ 新建核心身份</button>
             </div>
           </div>
           <div class="core-selector-row">
@@ -312,7 +314,10 @@
               <span class="badge badge-accent">项目工作区（事）</span>
               <h2 style="margin:0;">我的项目工作区</h2>
             </div>
-            <span class="muted">打勾 = 启用并纳入 <code>/orch-all</code> 与主控口令，取消即收起</span>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span class="muted">打勾 = 启用并纳入 <code>/orch-all</code> 与主控口令</span>
+              <button id="btnNewWorkspaceRepo" class="btn btn-orange btn-sm">+ 新建项目</button>
+            </div>
           </div>
           <div id="dashWorkspacesGrid" class="workspace-grid"></div>
         </div>
@@ -508,23 +513,27 @@
         </div>
       </section>
 
-      <!-- ==================== PANEL 8: MEMORY CENTER ==================== -->
+      <!-- ==================== PANEL 8: WHITE-BOX MEMORY & EVOLUTION CENTER ==================== -->
       <section id="panel-memory" class="canvas-inner hidden">
         <div class="page-header">
           <div>
-            <h1>记忆中心</h1>
-            <p>支持按单仓库或「全部仓库」跨库检索长期习惯，一键撤销误记。</p>
+            <h1>记忆与进化中心</h1>
+            <p>白盒管理个人习惯、过程记忆（解题套路）、决策与被否决方案、项目踩坑录及自进化待审建议。</p>
           </div>
           <div class="page-actions">
             <select id="memCapsuleSelect" style="width:210px;"></select>
             <button id="btnRefreshHabits" class="btn btn-secondary btn-sm">刷新</button>
           </div>
         </div>
-        <div class="card">
-          <div class="input-row" style="margin-bottom:12px;">
-            <input id="memSearchInput" type="text" placeholder="输入关键词搜索记忆..." />
+        <div class="ccs-surface">
+          <div class="ccs-underline-tabs" id="memTabsBar">
+            <button class="ccs-utab active" data-mem-tab="habits">个人习惯</button>
+            <button class="ccs-utab" data-mem-tab="procedures">过程记忆</button>
+            <button class="ccs-utab" data-mem-tab="decisions">决策与否决</button>
+            <button class="ccs-utab" data-mem-tab="pitfalls">项目踩坑录</button>
+            <button class="ccs-utab" data-mem-tab="evolution">进化建议 <span id="evoPendingBadge" class="badge badge-amber hidden" style="margin-left:4px;">0</span></button>
           </div>
-          <div id="habitsList" class="list-rows"></div>
+          <div id="memTabBody">加载中...</div>
         </div>
       </section>
     </main>
@@ -626,6 +635,53 @@
       <div class="modal-foot">
         <button class="btn btn-secondary btn-sm" data-close-modal="addExtModal">取消</button>
         <button id="btnSaveExtItem" class="btn btn-primary btn-sm">保存至云端仓库</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: CREATE REPO WITH 5 TEMPLATES ==================== -->
+  <div id="createRepoModal" class="modal-backdrop hidden">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3 id="createRepoModalTitle">新建个人私有仓库</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="createRepoModal">✕</button>
+      </div>
+      <div class="field">
+        <label>归属 GitHub 账号</label>
+        <select id="crAccountSelect"></select>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div class="field">
+          <label>新仓库名称（英文/数字/连字符）</label>
+          <input id="crRepoName" type="text" placeholder="例如 my-saas-project 或 my-work-core" />
+        </div>
+        <div class="field">
+          <label>专属口令后缀（/orch- 后面的名字，可选）</label>
+          <input id="crSkillAlias" type="text" placeholder="留空则自动生成" />
+        </div>
+      </div>
+      <div class="field">
+        <label>选择实战模板（创建后自动写入全套结构化文件并挂载）</label>
+        <div id="crTemplateCards" class="tpl-grid"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost btn-sm" data-close-modal="createRepoModal">取消</button>
+        <button id="btnConfirmCreateRepo" class="btn btn-orange btn-sm">立即创建并挂载</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: ENVIRONMENT DOCTOR ==================== -->
+  <div id="doctorModal" class="modal-backdrop hidden">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3>一键环境体检（OrchRoam Doctor）</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="doctorModal">✕</button>
+      </div>
+      <div id="doctorResults" class="list-rows">体检中...</div>
+      <div class="modal-foot">
+        <button id="btnRerunDoctor" class="btn btn-secondary btn-sm">重新体检</button>
+        <button class="btn btn-primary btn-sm" data-close-modal="doctorModal">完成</button>
       </div>
     </div>
   </div>

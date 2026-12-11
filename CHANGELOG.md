@@ -1,5 +1,18 @@
 # Changelog
 
+## v5.2.0 (2026-12-11)
+- **软件内直达新建仓库 + 5 套实战模板全链路闭环**：
+  - 在「身份与项目工作区」页直接提供 **`+ 新建核心身份`** 与 **`+ 新建项目`** 入口，支持选定已登录 GitHub 账号、填仓库名与 `/orch-` 口令，并可视化点选 **5 套实战模板**（核心身份库 / 工程开发 / 内容创作 / 研究学习 / 通用项目），一键创建私有库、按模板初始化全套文件并自动挂载；
+  - 公开模板库 `Qiuses/orchestrator-template` 同步升级为最新 v5.2 核心库模板结构。
+- **融合 OpenViking + MemoraX + Harness2 的长期记忆与自进化引擎**：
+  - **L0 / L1 / L2 渐进加载与白盒目录树**：新增 `orch_memory_tree`（目录树 + L0 一句话摘要 + `.orch-index.json`）与 `orch_memory_read(level="L0"|"L1"|"L2")`，召回轨迹自动记入 `traces.jsonl`；
+  - **过程记忆 + 被否决方案一等公民 + 本地 1ms 混合召回**：新增 `memory/procedures.jsonl`（触发场景 / 步骤 / 验证）与 `orch_memory_add_procedure`；`orch_memory_log_decision` 支持 `rejected` 数组防 AI 重提已否决方案；新增 `orch_memory_recall(intent)` 1ms 精准召回 Top-K；
+  - **自进化反思闭环**：会话历史每条记录新增「提炼」按钮，调用保险箱 API 模型自动蒸馏出「通用 → 核心库 / 领域 → 项目库」进化建议，进入「记忆与进化中心」待审队列，一键采纳落盘并写入 `memory/evolution_log.jsonl`；
+  - **全白盒 5 标签「记忆与进化中心」**：`个人习惯 | 过程记忆 | 决策与否决 | 项目踩坑录 | 进化建议`，全面支持查改删与归档。
+- **工作台「一键体检（Doctor）」与 4 项细节修复**：
+  - 新增 3 秒一键体检（扫描主控 MCP、Skill YAML 合法性、WorkBuddy 审批、未同步脏文件与待审进化建议）并支持一键修复；
+  - 修复会话页第一个项目分组收不起来、修复「按时间 / 按项目」按钮竖排换行、修复 `.db` 二进制会话预览/同步报错、修复扩展中心搜索框打中文 IME 被打断、补全零 Git 模式脏文件白名单并对齐工作台快捷指令格。
+
 ## v5.1.0 (2026-12-11)
 - **1:1 复刻 CC Switch 会话历史中心（真实标题 + 可折叠项目层级）**：
   - 后端内置 `rusqlite`（零外部依赖）直接只读解析 Antigravity 原生索引库（`conversation_summaries.db`）、WorkBuddy 原生索引库（`workbuddy.db`）与 Codex `session_meta.cwd`，精准还原每条会话的真实标题、工作区路径（如 `~/Myself`）与相对时间（`5 小时前`、`3 天前`、`12月3日`）；
