@@ -596,6 +596,12 @@ fn handle_tool_call(
                 sections.push(active_prompts);
             }
 
+            let read_profile = |dir: &Path| -> String {
+                fs::read_to_string(dir.join("PROFILE.md"))
+                    .or_else(|_| fs::read_to_string(dir.join("memory/profile.md")))
+                    .unwrap_or_default()
+            };
+
             // If mode == "workspace" and this capsule is NOT core & enabled_in_all, inherit Core Identity!
             if mode == "workspace" {
                 if let Some(reg) = reg_opt {
@@ -608,10 +614,11 @@ fn handle_tool_call(
                         .unwrap_or(true);
                     if !is_core && this_enabled {
                         if let Some(core_cap) = reg.capsules.iter().find(|c| c.slug == reg.default_slug) {
-                            let cp = fs::read_to_string(Path::new(&core_cap.dir).join("memory/profile.md")).unwrap_or_default();
-                            let ch = fs::read_to_string(Path::new(&core_cap.dir).join("memory/habits.md")).unwrap_or_default();
+                            let core_dir = Path::new(&core_cap.dir);
+                            let cp = read_profile(core_dir);
+                            let ch = fs::read_to_string(core_dir.join("memory/habits.md")).unwrap_or_default();
                             sections.push(format!(
-                                "=== 继承的核心身份（{}） ===\n{}\n{}",
+                                "=== 继承的核心身份（{}） ===\n{}\n\n{}",
                                 core_cap.repo_name,
                                 cp.trim(),
                                 ch.trim()
@@ -621,26 +628,55 @@ fn handle_tool_call(
                 }
             }
 
-            let profile = fs::read_to_string(orch_home.join("memory/profile.md")).unwrap_or_default();
-            let habits = fs::read_to_string(orch_home.join("memory/habits.md")).unwrap_or_default();
-            sections.push(format!("=== 当前仓库记忆 ===\n{}\n\n{}", profile.trim(), habits.trim()));
+            let (cur_role, _cur_tpl) = orchestration::detect_capsule_role(orch_home);
+            if cur_role == "workspace" {
+                let mut ws_parts = Vec::new();
+                for (rel, title) in [
+                    ("PROJECT.md", "项目简报与约束"),
+                    ("ROADMAP.md", "当前进度与待办"),
+                    ("STYLE_GUIDE.md", "文风与排版规范"),
+                    ("TOPICS.md", "选题库"),
+                    ("SOURCES.md", "信源清单"),
+                    ("SYNTHESIS.md", "阶段结论"),
+                    ("memory/pitfalls.md", "项目踩坑录"),
+                    ("memory/habits.md", "项目补充约定"),
+                ] {
+                    if let Ok(txt) = fs::read_to_string(orch_home.join(rel)) {
+                        let t = txt.trim();
+                        if !t.is_empty() {
+                            ws_parts.push(format!("--- {} ({}) ---\n{}", title, rel, t));
+                        }
+                    }
+                }
+                sections.push(format!("=== 当前项目工作区档案 ===\n{}", ws_parts.join("\n\n")));
+            } else {
+                let profile = read_profile(orch_home);
+                let habits = fs::read_to_string(orch_home.join("memory/habits.md")).unwrap_or_default();
+                sections.push(format!("=== 当前核心身份与习惯 ===\n{}\n\n{}", profile.trim(), habits.trim()));
+            }
 
-            // If mode == "all", attach lightweight directory index of all enabled workspaces
+            // If mode == "all", attach lightweight directory index of all enabled project workspaces
             if mode == "all" {
                 if let Some(reg) = reg_opt {
                     let mut idx_lines = Vec::new();
                     for c in &reg.capsules {
                         if c.slug != reg.default_slug && c.enabled_in_all {
-                            let cfg = orchestration::load_orchestration(Path::new(&c.dir));
+                            let cdir = Path::new(&c.dir);
+                            let (crole, ctpl) = orchestration::detect_capsule_role(cdir);
+                            if crole != "workspace" {
+                                continue;
+                            }
+                            let summary = orchestration::extract_capsule_summary(cdir, &crole);
+                            let cfg = orchestration::load_orchestration(cdir);
                             idx_lines.push(format!(
-                                "- `{}` ({}) | 口令: `/{}` | 预设: `{}`",
-                                c.slug, c.repo_name, c.skill, cfg.preset
+                                "- `{}` ({}) | 口令: `/{}` | 模板: `{}` | 预设: `{}` | 简介: {}",
+                                c.slug, c.repo_name, c.skill, ctpl, cfg.preset, summary
                             ));
                         }
                     }
                     if !idx_lines.is_empty() {
                         sections.push(format!(
-                            "=== 已开启的联动场景工作区索引（按需用 orch_memory_search(scope=\"all\") 跨库只读检索） ===\n{}",
+                            "=== 已启用的项目工作区索引（按需用 orch_memory_search(scope=\"all\") 跨库只读检索） ===\n{}",
                             idx_lines.join("\n")
                         ));
                     }

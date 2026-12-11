@@ -57,6 +57,9 @@ pub struct CapsuleView {
     pub dir: String,
     pub account_id: String,
     pub owner_user: String,
+    pub role: String,
+    pub template: String,
+    pub summary_line: String,
     pub preset: String,
     pub size_human: String,
     pub dirty_count: usize,
@@ -455,6 +458,8 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
                 orchestration::sanitize_alias(&c.skill)
             };
             let orch_cfg = orchestration::load_orchestration(&p);
+            let (role, template) = orchestration::detect_capsule_role(&p);
+            let summary_line = orchestration::extract_capsule_summary(&p, &role);
             capsule_views.push(CapsuleView {
                 slug: c.slug.clone(),
                 skill_name: c.skill.clone(),
@@ -469,6 +474,9 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
                 } else {
                     c.repo_name.split('/').next().unwrap_or("").to_string()
                 },
+                role,
+                template,
+                summary_line,
                 preset: orch_cfg.preset,
                 size_human: format_bytes(sz),
                 dirty_count: d.len(),
@@ -686,6 +694,13 @@ fn clone_or_download_repo(url: &str, token: &str, dest_dir: &Path) -> Result<(),
 fn registry_to_tuples(reg: &CapsulesRegistry) -> Vec<(String, String, String, PathBuf)> {
     reg.capsules
         .iter()
+        .filter(|c| {
+            if c.slug == reg.default_slug {
+                return true;
+            }
+            let (role, _) = orchestration::detect_capsule_role(Path::new(&c.dir));
+            role == "workspace" && c.enabled_in_all
+        })
         .map(|c| (c.slug.clone(), c.skill.clone(), c.repo_name.clone(), PathBuf::from(&c.dir)))
         .collect()
 }
@@ -966,12 +981,15 @@ pub fn append_capsules(
         if let Some(c) = reg.capsules.iter_mut().find(|x| x.slug == *eslug) {
             c.skill_alias = new_alias.clone();
             c.skill = orchestration::full_skill_name(&new_alias);
+            let (role, template) = orchestration::detect_capsule_role(Path::new(&c.dir));
             let _ = orchestration::write_capsule_meta(
                 Path::new(&c.dir),
                 &orchestration::CapsuleMeta {
                     skill_alias: new_alias,
                     display_name: c.repo_name.clone(),
                     enabled_in_all: Some(c.enabled_in_all),
+                    role,
+                    template,
                 },
             );
         }
@@ -1009,12 +1027,15 @@ pub fn append_capsules(
             .unwrap_or(same_account);
 
         if item.overridden {
+            let (role, template) = orchestration::detect_capsule_role(&final_dir);
             let _ = orchestration::write_capsule_meta(
                 &final_dir,
                 &orchestration::CapsuleMeta {
                     skill_alias: item.alias.clone(),
                     display_name: item.repo_name.clone(),
                     enabled_in_all: Some(enabled_in_all),
+                    role,
+                    template,
                 },
             );
         }
@@ -1064,12 +1085,15 @@ pub fn rename_capsule_skill(slug: &str, new_alias_raw: &str) -> Result<ActionRes
     cap.skill = orchestration::full_skill_name(&new_alias);
     let repo_name = cap.repo_name.clone();
     let cap_dir = PathBuf::from(&cap.dir);
+    let (role, template) = orchestration::detect_capsule_role(&cap_dir);
     orchestration::write_capsule_meta(
         &cap_dir,
         &orchestration::CapsuleMeta {
             skill_alias: new_alias.clone(),
             display_name: repo_name.clone(),
             enabled_in_all: Some(cap.enabled_in_all),
+            role,
+            template,
         },
     )?;
     write_capsules_registry(&reg)?;
@@ -1094,23 +1118,62 @@ pub fn toggle_capsule_in_all(slug: &str, enabled: bool) -> Result<ActionResult, 
     };
     cap.enabled_in_all = enabled;
     let repo_name = cap.repo_name.clone();
+    let cap_dir = PathBuf::from(&cap.dir);
+    let (role, template) = orchestration::detect_capsule_role(&cap_dir);
     let _ = orchestration::write_capsule_meta(
-        Path::new(&cap.dir),
+        &cap_dir,
         &orchestration::CapsuleMeta {
             skill_alias: cap.skill_alias.clone(),
             display_name: repo_name.clone(),
             enabled_in_all: Some(enabled),
+            role,
+            template,
         },
     );
     write_capsules_registry(&reg)?;
+
+    let cap_tuples = registry_to_tuples(&reg);
+    for h in hosts::discover_hosts().into_iter().filter(|x| x.mounted) {
+        let _ = hosts::sync_host_skills(&h.id, &reg.default_slug, &cap_tuples);
+    }
+
     Ok(ActionResult {
         ok: true,
         message: format!(
-            "已将 {} {} /orch-all 联合工作区",
-            repo_name,
-            if enabled { "加入" } else { "移出" }
+            "已{}项目工作区 {}（已同步主控口令与 /orch-all 范围）",
+            if enabled { "启用" } else { "收起" },
+            repo_name
         ),
         detail: slug.to_string(),
+    })
+}
+
+pub fn set_capsule_role(slug: &str, role: &str, template: Option<&str>) -> Result<ActionResult, String> {
+    let eff_role = if role == "workspace" { "workspace" } else { "core" };
+    let mut reg = read_capsules_registry(&capsules_file_path())
+        .ok_or_else(|| "当前未找到多胶囊注册表".to_string())?;
+    let Some(cap) = reg.capsules.iter_mut().find(|c| c.slug == slug) else {
+        return Err(format!("未找到仓库 '{}'", slug));
+    };
+    let cap_dir = PathBuf::from(&cap.dir);
+    let (_, cur_tpl) = orchestration::detect_capsule_role(&cap_dir);
+    let eff_tpl = template.unwrap_or_else(|| if eff_role == "core" { "core" } else if cur_tpl == "core" { "blank" } else { &cur_tpl });
+    orchestration::scaffold_capsule_files(&cap_dir, eff_role, eff_tpl, &cap.repo_name, &cap.skill_alias)?;
+    let repo_name = cap.repo_name.clone();
+    write_capsules_registry(&reg)?;
+
+    let cap_tuples = registry_to_tuples(&reg);
+    for h in hosts::discover_hosts().into_iter().filter(|x| x.mounted) {
+        let _ = hosts::sync_host_skills(&h.id, &reg.default_slug, &cap_tuples);
+    }
+    Ok(ActionResult {
+        ok: true,
+        message: format!(
+            "已将 {} 设为「{}」并补齐对应模板文件",
+            repo_name,
+            if eff_role == "core" { "核心身份库" } else { "项目工作区" }
+        ),
+        detail: eff_role.to_string(),
     })
 }
 

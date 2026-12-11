@@ -15,6 +15,20 @@ pub struct CapsuleMeta {
     pub display_name: String,
     #[serde(default)]
     pub enabled_in_all: Option<bool>,
+    /// "core" (Personal Identity) | "workspace" (Project Workspace)
+    #[serde(default)]
+    pub role: String,
+    /// "core" | "engineering" | "content" | "research" | "blank"
+    #[serde(default)]
+    pub template: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapsuleDocItem {
+    pub rel_path: String,
+    pub label: String,
+    pub hint: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +293,259 @@ pub fn write_capsule_meta(dir: &Path, meta: &CapsuleMeta) -> Result<(), String> 
     let body = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())? + "\n";
     fs::write(dir.join(CAPSULE_META_FILE), body)
         .map_err(|e| format!("写入 {} 失败: {}", CAPSULE_META_FILE, e))
+}
+
+/// Detect whether a capsule is a Core Identity ("core") or Project Workspace ("workspace"),
+/// plus its template slug ("core" | "engineering" | "content" | "research" | "blank").
+/// Backward-compatible with legacy repos that have no `role` in `capsule.json`.
+pub fn detect_capsule_role(dir: &Path) -> (String, String) {
+    if let Some(meta) = read_capsule_meta(dir) {
+        if meta.role == "core" || meta.role == "workspace" {
+            let tpl = if !meta.template.is_empty() {
+                meta.template
+            } else if meta.role == "core" {
+                "core".to_string()
+            } else {
+                "blank".to_string()
+            };
+            return (meta.role, tpl);
+        }
+    }
+    if dir.join("PROJECT.md").is_file() {
+        let tpl = if dir.join("STYLE_GUIDE.md").is_file() {
+            "content"
+        } else if dir.join("SOURCES.md").is_file() {
+            "research"
+        } else if dir.join("memory").join("pitfalls.md").is_file() {
+            "engineering"
+        } else {
+            "blank"
+        };
+        return ("workspace".to_string(), tpl.to_string());
+    }
+    ("core".to_string(), "core".to_string())
+}
+
+pub fn extract_capsule_summary(dir: &Path, role: &str) -> String {
+    let target = if role == "workspace" {
+        dir.join("PROJECT.md")
+    } else {
+        dir.join("PROFILE.md")
+    };
+    let Ok(raw) = fs::read_to_string(&target) else {
+        return if role == "workspace" {
+            "点击「编辑档案」补充项目目标与当前进度".to_string()
+        } else {
+            "点击「编辑身份画像」补充个人背景与沟通风格".to_string()
+        };
+    };
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("<!--") || t.starts_with("---") {
+            continue;
+        }
+        let cleaned = t
+            .trim_start_matches('-')
+            .trim_start_matches('*')
+            .trim()
+            .replace("**", "");
+        if cleaned.chars().count() >= 4 {
+            return cleaned.chars().take(64).collect();
+        }
+    }
+    "已初始化，点击编辑完善内容".to_string()
+}
+
+pub fn scaffold_capsule_files(
+    dir: &Path,
+    role: &str,
+    template: &str,
+    repo_name: &str,
+    skill_alias: &str,
+) -> Result<(), String> {
+    fs::create_dir_all(dir.join("memory")).map_err(|e| e.to_string())?;
+    let eff_role = if role == "workspace" { "workspace" } else { "core" };
+    let eff_tpl = if eff_role == "core" {
+        "core"
+    } else {
+        match template {
+            "engineering" | "content" | "research" | "blank" => template,
+            _ => "blank",
+        }
+    };
+
+    let meta = CapsuleMeta {
+        skill_alias: sanitize_alias(skill_alias),
+        display_name: repo_name.split('/').last().unwrap_or(repo_name).to_string(),
+        enabled_in_all: Some(true),
+        role: eff_role.to_string(),
+        template: eff_tpl.to_string(),
+    };
+    write_capsule_meta(dir, &meta)?;
+
+    let preset_name = match eff_tpl {
+        "engineering" => "engineering",
+        "content" => "writing",
+        "research" => "research",
+        _ => "general",
+    };
+    save_orchestration(dir, &preset_config(preset_name))?;
+
+    let write_if_missing = |rel: &str, body: &str| -> Result<(), String> {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if !p.is_file() {
+            fs::write(&p, body).map_err(|e| format!("写入 {} 失败: {}", rel, e))?;
+        }
+        Ok(())
+    };
+
+    match eff_tpl {
+        "core" => {
+            write_if_missing(
+                "PROFILE.md",
+                &format!(
+                    "# 个人核心身份画像（{}）\n\n## 我是谁\n- 角色与领域：填写你的核心职业/身份（例如：全栈独立开发者 / 产品经理 / 研究者）\n- 当前重心：填写近期最关注的 1~2 件事\n\n## 沟通与输出偏好\n- 语言风格：简洁直接、结论先行、不铺垫不奉承\n- 格式偏好：优先给可执行方案和对比结论，少说车轱辘话\n\n## 雷区与底线\n- 不确定就直说，绝不编造事实、数据或链接\n- 未经明确允许，禁止自动执行破坏性操作或 git commit\n",
+                    meta.display_name
+                ),
+            )?;
+            write_if_missing(
+                "memory/habits.md",
+                "# 跨项目长期习惯\n\n> 记录「换个项目依然成立」的个人习惯；单项目细节请写到对应项目工作区。\n",
+            )?;
+            write_if_missing("memory/decisions.jsonl", "")?;
+        }
+        "engineering" => {
+            write_if_missing(
+                "PROJECT.md",
+                &format!(
+                    "# 项目简报：{}\n\n## 项目目标\n- 用一句话说明这个工程项目要解决什么问题\n\n## 技术栈与目录\n- 语言 / 框架：\n- 关键入口文件：\n- 测试与构建命令：\n\n## 核心架构约束（红线）\n- 严禁破坏的接口、数据格式或安全不变量：\n",
+                    meta.display_name
+                ),
+            )?;
+            write_if_missing(
+                "ROADMAP.md",
+                "# 迭代进度与待办\n\n## 当前里程碑\n- [ ] 待办 1：\n- [ ] 待办 2：\n\n## 已完成\n- [x] 初始化工程项目工作区\n",
+            )?;
+            write_if_missing(
+                "memory/pitfalls.md",
+                "# 项目踩坑录\n\n> 记录本项目已踩过的坑与根因，避免 AI 在后续迭代中重复犯错。\n",
+            )?;
+            write_if_missing("memory/decisions.jsonl", "")?;
+            // Remove template PROFILE.md if cloned from legacy template so role stays crisp
+            let _ = fs::remove_file(dir.join("PROFILE.md"));
+        }
+        "content" => {
+            write_if_missing(
+                "PROJECT.md",
+                &format!(
+                    "# 内容创作定位：{}\n\n## 账号 / 栏目定位\n- 目标受众：\n- 核心价值主张：\n- 发布平台（公众号 / 小红书 / B站 / X）：\n",
+                    meta.display_name
+                ),
+            )?;
+            write_if_missing(
+                "STYLE_GUIDE.md",
+                "# 文风与排版规范\n\n## 语言调性\n- 像真人聊天还是专业专栏：\n- 开头抓手偏好：\n\n## 禁用词与避坑\n- 禁用 AI 腔词汇（如「总而言之」「赋能」「值得注意」等）\n\n## 范文参考\n- 粘贴 1~2 段你最满意的文字风格样本\n",
+            )?;
+            write_if_missing(
+                "TOPICS.md",
+                "# 选题库与发布日历\n\n## 筹备中\n- [ ] 选题 1：\n\n## 已发布\n",
+            )?;
+            write_if_missing("ROADMAP.md", "# 创作计划\n\n- [ ] 完善账号定位与文风样本\n")?;
+            write_if_missing("memory/decisions.jsonl", "")?;
+            let _ = fs::remove_file(dir.join("PROFILE.md"));
+        }
+        "research" => {
+            write_if_missing(
+                "PROJECT.md",
+                &format!(
+                    "# 研究课题：{}\n\n## 核心研究问题\n- 本课题希望回答的 1~3 个核心问题：\n\n## 核心假设\n- 待验证的初始判断：\n",
+                    meta.display_name
+                ),
+            )?;
+            write_if_missing(
+                "SOURCES.md",
+                "# 信源清单与已读笔记\n\n## 一手权威信源\n- \n\n## 待核查资料\n- \n",
+            )?;
+            write_if_missing(
+                "SYNTHESIS.md",
+                "# 阶段性结论与开放问题\n\n## 已确认结论\n- \n\n## 尚未解决的分歧与疑问\n- \n",
+            )?;
+            write_if_missing("ROADMAP.md", "# 研究进度\n\n- [ ] 收集一手资料并建立基线判断\n")?;
+            write_if_missing("memory/decisions.jsonl", "")?;
+            let _ = fs::remove_file(dir.join("PROFILE.md"));
+        }
+        _ => {
+            write_if_missing(
+                "PROJECT.md",
+                &format!(
+                    "# 项目简报：{}\n\n## 目标与背景\n- 说明这个工作区的核心目标与使用场景\n\n## 关键约定\n- \n",
+                    meta.display_name
+                ),
+            )?;
+            write_if_missing("ROADMAP.md", "# 当前进度与待办\n\n- [ ] 下一步行动：\n")?;
+            write_if_missing("memory/decisions.jsonl", "")?;
+            let _ = fs::remove_file(dir.join("PROFILE.md"));
+        }
+    }
+    Ok(())
+}
+
+pub fn list_capsule_docs(dir: &Path, role: &str, template: &str) -> Vec<CapsuleDocItem> {
+    let specs: Vec<(&str, &str, &str)> = if role == "core" {
+        vec![
+            ("PROFILE.md", "个人身份画像", "决定 AI 认识你是谁、用什么语气和你说话"),
+            ("memory/habits.md", "跨项目长期习惯", "换任何项目都生效的个人工作习惯"),
+        ]
+    } else {
+        match template {
+            "engineering" => vec![
+                ("PROJECT.md", "项目简报与架构约束", "项目目标、技术栈与不可触碰的红线"),
+                ("ROADMAP.md", "当前迭代与待办", "AI 进项目后第一眼看到的下一步任务"),
+                ("memory/pitfalls.md", "项目踩坑录", "记录已踩过的坑，防止 AI 重复犯错"),
+            ],
+            "content" => vec![
+                ("PROJECT.md", "账号定位与受众", "目标读者、平台与内容主线"),
+                ("STYLE_GUIDE.md", "文风与排版规范", "语气样本、禁用词与结构模板"),
+                ("TOPICS.md", "选题库与排期", "待写选题与已发布内容跟踪"),
+            ],
+            "research" => vec![
+                ("PROJECT.md", "研究课题与假设", "核心研究问题与待验证假设"),
+                ("SOURCES.md", "信源清单与笔记", "权威一手信源与已读摘要"),
+                ("SYNTHESIS.md", "阶段结论与疑问", "已沉淀结论和开放待查问题"),
+            ],
+            _ => vec![
+                ("PROJECT.md", "项目简报", "项目背景、目标与关键约定"),
+                ("ROADMAP.md", "当前进度与待办", "阶段里程碑与下一步行动"),
+            ],
+        }
+    };
+
+    specs
+        .into_iter()
+        .map(|(rel, label, hint)| {
+            let content = fs::read_to_string(dir.join(rel)).unwrap_or_default();
+            CapsuleDocItem {
+                rel_path: rel.to_string(),
+                label: label.to_string(),
+                hint: hint.to_string(),
+                content,
+            }
+        })
+        .collect()
+}
+
+pub fn save_capsule_doc(dir: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    if rel_path.contains("..") || rel_path.starts_with('/') || rel_path.starts_with('\\') {
+        return Err("非法文件路径".to_string());
+    }
+    let p = dir.join(rel_path);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&p, content).map_err(|e| format!("保存 {} 失败: {}", rel_path, e))
 }
 
 pub fn load_orchestration(dir: &Path) -> OrchestrationConfig {

@@ -3,8 +3,10 @@ use chrono::{DateTime, Local, TimeZone};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -70,9 +72,147 @@ fn format_ts_label(ms: i64) -> String {
         } else if diff < 86400 * 7 {
             return format!("{} 天前", diff / 86400);
         }
-        return dt.format("%m-%d %H:%M").to_string();
+        return dt.format("%-m月%-d日").to_string();
     }
     "-".to_string()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn normalize_project_path(raw: &str) -> (String, String) {
+    let mut cleaned = raw.trim().to_string();
+    if cleaned.is_empty() {
+        return ("未知目录".to_string(), String::new());
+    }
+    // workspace_uris may be JSON array or comma/newline separated file:// URIs
+    if cleaned.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(&cleaned) {
+            cleaned = arr.into_iter().next().unwrap_or_default();
+        }
+    } else if let Some(first) = cleaned.split(&[',', '\n', ';'][..]).next() {
+        cleaned = first.trim().to_string();
+    }
+    if let Some(rest) = cleaned.strip_prefix("file://") {
+        cleaned = percent_decode(rest);
+    }
+    let cleaned = cleaned.trim_end_matches('/').to_string();
+    if cleaned.is_empty() {
+        return ("未知目录".to_string(), String::new());
+    }
+    let home_str = home_dir().to_string_lossy().trim_end_matches('/').to_string();
+    let display_path = if cleaned == home_str {
+        "~".to_string()
+    } else if let Some(sub) = cleaned.strip_prefix(&format!("{}/", home_str)) {
+        format!("~/{}", sub)
+    } else {
+        cleaned.clone()
+    };
+    let name = if cleaned == "/" {
+        "/".to_string()
+    } else {
+        Path::new(&cleaned)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&display_path)
+            .to_string()
+    };
+    (name, display_path)
+}
+
+fn parse_iso_to_ms(s: &str) -> i64 {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt.timestamp_millis();
+    }
+    let normalized = trimmed.replacen(' ', "T", 1);
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
+        return dt.timestamp_millis();
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return if n > 10_000_000_000 { n } else { n * 1000 };
+    }
+    0
+}
+
+fn extract_codex_meta(path: &Path) -> (String, String, String, String, bool) {
+    let Ok(mut f) = fs::File::open(path) else {
+        return ("未知目录".to_string(), String::new(), "未命名会话".to_string(), String::new(), false);
+    };
+    let mut buf = vec![0u8; 49152];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    let txt = String::from_utf8_lossy(&buf);
+
+    let is_orch = txt.contains("my-orchestrator")
+        || txt.contains("orch_bootstrap_context")
+        || txt.contains("/orch-")
+        || txt.contains("$orch-")
+        || txt.contains("/my-orch");
+
+    let mut cwd = String::new();
+    let mut title = String::new();
+    for line in txt.lines().take(40) {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if cwd.is_empty() {
+                if let Some(c) = v
+                    .get("payload")
+                    .and_then(|p| p.get("cwd"))
+                    .and_then(|x| x.as_str())
+                    .or_else(|| v.get("cwd").and_then(|x| x.as_str()))
+                {
+                    cwd = c.to_string();
+                }
+            }
+            if title.is_empty() {
+                let role = v
+                    .get("payload")
+                    .and_then(|p| p.get("role"))
+                    .and_then(|x| x.as_str())
+                    .or_else(|| v.get("role").and_then(|x| x.as_str()))
+                    .unwrap_or("");
+                if role == "user" || v.get("type").and_then(|t| t.as_str()) == Some("event_msg") {
+                    if let Some(s) = find_first_user_text(&v) {
+                        let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if clean.chars().count() >= 2 && !clean.starts_with('<') {
+                            title = clean.chars().take(72).collect();
+                        }
+                    }
+                }
+            }
+            if !cwd.is_empty() && !title.is_empty() {
+                break;
+            }
+        }
+    }
+    if title.is_empty() {
+        let (t, _, _) = extract_head_snippet(path);
+        title = t;
+    }
+    let (pname, ppath) = normalize_project_path(&cwd);
+    let preview: String = title.chars().take(120).collect();
+    (pname, ppath, title, preview, is_orch)
 }
 
 fn extract_head_snippet(path: &Path) -> (String, String, bool) {
@@ -166,45 +306,128 @@ pub fn list_local_sessions(host_filter: Option<&str>) -> Vec<SessionItem> {
             .unwrap_or(true)
     };
 
-    // 1. Antigravity
+    // 1. Antigravity — read native SQLite conversation_summaries.db first for exact titles & workspace hierarchy
     if allow("antigravity") {
-        let brain = home_dir().join(".gemini/antigravity/brain");
-        if let Ok(entries) = fs::read_dir(&brain) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if !p.is_dir() {
-                    continue;
+        let agy_root = home_dir().join(".gemini/antigravity");
+        let db_path = agy_root.join("conversation_summaries.db");
+        let mut loaded_from_db = false;
+        if db_path.is_file() {
+            if let Ok(conn) = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let sql = "SELECT conversation_id, title, preview, workspace_uris, last_modified_time FROM conversation_summaries WHERE nesting_depth = 0 ORDER BY last_modified_time DESC LIMIT 500";
+                if let Ok(mut stmt) = conn.prepare(sql) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0).unwrap_or_default(),
+                            row.get::<_, String>(1).unwrap_or_default(),
+                            row.get::<_, String>(2).unwrap_or_default(),
+                            row.get::<_, String>(3).unwrap_or_default(),
+                            row.get::<_, String>(4).unwrap_or_default(),
+                        ))
+                    }) {
+                        loaded_from_db = true;
+                        for r in rows.flatten() {
+                            let (cid, raw_title, raw_preview, ws_uris, ts_str) = r;
+                            if cid.is_empty() {
+                                continue;
+                            }
+                            let transcript = agy_root
+                                .join("brain")
+                                .join(&cid)
+                                .join(".system_generated/logs/transcript.jsonl");
+                            let conv_db = agy_root.join("conversations").join(format!("{}.db", cid));
+                            let file_path = if transcript.is_file() {
+                                transcript.clone()
+                            } else if conv_db.is_file() {
+                                conv_db
+                            } else {
+                                transcript.clone()
+                            };
+                            let sz = file_path.metadata().map(|m| m.len()).unwrap_or(0);
+                            let mut ms = parse_iso_to_ms(&ts_str);
+                            if ms == 0 {
+                                ms = mod_ms_of(&file_path);
+                            }
+                            let (project_name, project_path) = normalize_project_path(&ws_uris);
+                            let title = if !raw_title.trim().is_empty() {
+                                raw_title.trim().to_string()
+                            } else if !raw_preview.trim().is_empty() {
+                                raw_preview.trim().chars().take(72).collect()
+                            } else {
+                                cid.clone()
+                            };
+                            let preview = if !raw_preview.trim().is_empty() {
+                                raw_preview.trim().chars().take(120).collect()
+                            } else {
+                                title.clone()
+                            };
+                            let is_orch = title.contains("orch")
+                                || title.contains("Orchestrator")
+                                || preview.contains("my-orchestrator")
+                                || preview.contains("/orch-");
+                            items.push(SessionItem {
+                                id: cid,
+                                host: "antigravity".to_string(),
+                                scope: "local".to_string(),
+                                project_name,
+                                project_path,
+                                title,
+                                preview,
+                                updated_at_ms: ms,
+                                updated_label: format_ts_label(ms),
+                                size_bytes: sz,
+                                size_human: format_bytes(sz),
+                                compressed_bytes: 0,
+                                compressed_human: String::new(),
+                                is_orchestrator: is_orch,
+                                file_path: file_path.to_string_lossy().to_string(),
+                            });
+                        }
+                    }
                 }
-                let log = p.join(".system_generated/logs/transcript.jsonl");
-                if !log.is_file() {
-                    continue;
+            }
+        }
+        if !loaded_from_db {
+            let brain = agy_root.join("brain");
+            if let Ok(entries) = fs::read_dir(&brain) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let log = p.join(".system_generated/logs/transcript.jsonl");
+                    if !log.is_file() {
+                        continue;
+                    }
+                    let id = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                    let sz = log.metadata().map(|m| m.len()).unwrap_or(0);
+                    let ms = mod_ms_of(&log);
+                    let (title, preview, is_orch) = extract_head_snippet(&log);
+                    items.push(SessionItem {
+                        id,
+                        host: "antigravity".to_string(),
+                        scope: "local".to_string(),
+                        project_name: "未知目录".to_string(),
+                        project_path: String::new(),
+                        title,
+                        preview,
+                        updated_at_ms: ms,
+                        updated_label: format_ts_label(ms),
+                        size_bytes: sz,
+                        size_human: format_bytes(sz),
+                        compressed_bytes: 0,
+                        compressed_human: String::new(),
+                        is_orchestrator: is_orch,
+                        file_path: log.to_string_lossy().to_string(),
+                    });
                 }
-                let id = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-                let sz = log.metadata().map(|m| m.len()).unwrap_or(0);
-                let ms = mod_ms_of(&log);
-                let (title, preview, is_orch) = extract_head_snippet(&log);
-                items.push(SessionItem {
-                    id,
-                    host: "antigravity".to_string(),
-                    scope: "local".to_string(),
-                    project_name: "Antigravity".to_string(),
-                    project_path: p.to_string_lossy().to_string(),
-                    title,
-                    preview,
-                    updated_at_ms: ms,
-                    updated_label: format_ts_label(ms),
-                    size_bytes: sz,
-                    size_human: format_bytes(sz),
-                    compressed_bytes: 0,
-                    compressed_human: String::new(),
-                    is_orchestrator: is_orch,
-                    file_path: log.to_string_lossy().to_string(),
-                });
             }
         }
     }
 
-    // 2. Codex
+    // 2. Codex — parse real cwd from session_meta + first user message
     if allow("codex") {
         let sessions = home_dir().join(".codex/sessions");
         let mut files = Vec::new();
@@ -213,19 +436,13 @@ pub fn list_local_sessions(host_filter: Option<&str>) -> Vec<SessionItem> {
             let id = f.file_stem().and_then(|s| s.to_str()).unwrap_or("codex").to_string();
             let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
             let ms = mod_ms_of(&f);
-            let (title, preview, is_orch) = extract_head_snippet(&f);
-            let parent_name = f
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("Codex")
-                .to_string();
+            let (project_name, project_path, title, preview, is_orch) = extract_codex_meta(&f);
             items.push(SessionItem {
                 id,
                 host: "codex".to_string(),
                 scope: "local".to_string(),
-                project_name: format!("Codex / {}", parent_name),
-                project_path: f.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                project_name,
+                project_path,
                 title,
                 preview,
                 updated_at_ms: ms,
@@ -240,47 +457,122 @@ pub fn list_local_sessions(host_filter: Option<&str>) -> Vec<SessionItem> {
         }
     }
 
-    // 3. WorkBuddy
+    // 3. WorkBuddy — read native SQLite workbuddy.db sessions table + map local jsonl files
     if allow("workbuddy") {
-        let projects = workbuddy_dir().join("projects");
-        if let Ok(proj_entries) = fs::read_dir(&projects) {
-            for proj in proj_entries.flatten() {
-                let pdir = proj.path();
-                if !pdir.is_dir() {
-                    continue;
+        let mut file_map: HashMap<String, PathBuf> = HashMap::new();
+        let mut all_wb_files = Vec::new();
+        collect_jsonl_recursive(&workbuddy_dir().join("projects"), &mut all_wb_files, 2);
+        collect_jsonl_recursive(
+            &workbuddy_dir().join("space-history/conversations"),
+            &mut all_wb_files,
+            2,
+        );
+        for f in &all_wb_files {
+            if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
+                file_map.insert(stem.to_string(), f.clone());
+            }
+        }
+
+        let wb_db = workbuddy_dir().join("workbuddy.db");
+        let mut loaded_from_db = false;
+        if wb_db.is_file() {
+            if let Ok(conn) = Connection::open_with_flags(
+                &wb_db,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let sql = "SELECT id, cwd, COALESCE(NULLIF(custom_title,''), title, ''), COALESCE(last_activity_at, updated_at, created_at) FROM sessions WHERE deleted_at IS NULL ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC LIMIT 500";
+                if let Ok(mut stmt) = conn.prepare(sql) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0).unwrap_or_default(),
+                            row.get::<_, String>(1).unwrap_or_default(),
+                            row.get::<_, String>(2).unwrap_or_default(),
+                            row.get::<_, i64>(3).unwrap_or(0),
+                        ))
+                    }) {
+                        loaded_from_db = true;
+                        for r in rows.flatten() {
+                            let (sid, cwd, raw_title, raw_ts) = r;
+                            if sid.is_empty() {
+                                continue;
+                            }
+                            let ms = if raw_ts > 10_000_000_000 { raw_ts } else { raw_ts * 1000 };
+                            let (project_name, project_path) = normalize_project_path(&cwd);
+                            let matched_file = file_map.get(&sid).cloned();
+                            let sz = matched_file
+                                .as_ref()
+                                .and_then(|p| p.metadata().ok())
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let title = if !raw_title.trim().is_empty() {
+                                raw_title.trim().to_string()
+                            } else if let Some(ref mf) = matched_file {
+                                extract_head_snippet(mf).0
+                            } else {
+                                sid.clone()
+                            };
+                            let is_orch = title.contains("orch")
+                                || title.contains("Orchestrator")
+                                || project_path.contains("Orchestrator");
+                            items.push(SessionItem {
+                                id: sid,
+                                host: "workbuddy".to_string(),
+                                scope: "local".to_string(),
+                                project_name,
+                                project_path,
+                                title: title.clone(),
+                                preview: title,
+                                updated_at_ms: ms,
+                                updated_label: format_ts_label(ms),
+                                size_bytes: sz,
+                                size_human: format_bytes(sz),
+                                compressed_bytes: 0,
+                                compressed_human: String::new(),
+                                is_orchestrator: is_orch,
+                                file_path: matched_file
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                            });
+                        }
+                    }
                 }
-                let pname = pdir.file_name().and_then(|n| n.to_str()).unwrap_or("WorkBuddy").to_string();
-                let mut files = Vec::new();
-                collect_jsonl_recursive(&pdir, &mut files, 1);
-                for f in files {
-                    let id = f.file_stem().and_then(|s| s.to_str()).unwrap_or("wb").to_string();
-                    let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    let ms = mod_ms_of(&f);
-                    let (title, preview, is_orch) = extract_head_snippet(&f);
-                    items.push(SessionItem {
-                        id,
-                        host: "workbuddy".to_string(),
-                        scope: "local".to_string(),
-                        project_name: pname.clone(),
-                        project_path: pdir.to_string_lossy().to_string(),
-                        title,
-                        preview,
-                        updated_at_ms: ms,
-                        updated_label: format_ts_label(ms),
-                        size_bytes: sz,
-                        size_human: format_bytes(sz),
-                        compressed_bytes: 0,
-                        compressed_human: String::new(),
-                        is_orchestrator: is_orch,
-                        file_path: f.to_string_lossy().to_string(),
-                    });
-                }
+            }
+        }
+        if !loaded_from_db {
+            for f in all_wb_files {
+                let id = f.file_stem().and_then(|s| s.to_str()).unwrap_or("wb").to_string();
+                let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
+                let ms = mod_ms_of(&f);
+                let (title, preview, is_orch) = extract_head_snippet(&f);
+                let pname = f
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("WorkBuddy")
+                    .to_string();
+                items.push(SessionItem {
+                    id,
+                    host: "workbuddy".to_string(),
+                    scope: "local".to_string(),
+                    project_name: pname,
+                    project_path: f.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                    title,
+                    preview,
+                    updated_at_ms: ms,
+                    updated_label: format_ts_label(ms),
+                    size_bytes: sz,
+                    size_human: format_bytes(sz),
+                    compressed_bytes: 0,
+                    compressed_human: String::new(),
+                    is_orchestrator: is_orch,
+                    file_path: f.to_string_lossy().to_string(),
+                });
             }
         }
     }
 
     items.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-    items.truncate(200);
+    items.truncate(500);
     items
 }
 

@@ -753,6 +753,55 @@ fn jobs_clear_finished() -> usize {
     jobs::clear_finished_jobs()
 }
 
+// ==================== CAPSULE ROLE & DOC EDITOR ====================
+#[tauri::command]
+fn set_capsule_role(
+    slug: String,
+    role: String,
+    template: Option<String>,
+) -> Result<ActionResult, String> {
+    roam_ops::set_capsule_role(&slug, &role, template.as_deref())
+}
+
+#[tauri::command]
+fn list_capsule_docs(slug: String) -> Result<Vec<orchestration::CapsuleDocItem>, String> {
+    let dir = capsule_dir_for_slug(Some(&slug));
+    let (role, tpl) = orchestration::detect_capsule_role(&dir);
+    Ok(orchestration::list_capsule_docs(&dir, &role, &tpl))
+}
+
+#[tauri::command]
+fn save_capsule_doc(slug: String, rel_path: String, content: String) -> Result<String, String> {
+    let dir = capsule_dir_for_slug(Some(&slug));
+    orchestration::save_capsule_doc(&dir, &rel_path, &content)?;
+    Ok(format!("已保存 {}", rel_path))
+}
+
+#[tauri::command]
+fn ext_toggle_any_skill_host(
+    capsule_slug: Option<String>,
+    name: String,
+    host_id: String,
+    enabled: bool,
+) -> Result<String, String> {
+    extensions::toggle_any_skill_host(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &host_id, enabled)
+}
+
+#[tauri::command]
+fn ext_toggle_any_mcp_host(
+    capsule_slug: Option<String>,
+    name: String,
+    host_id: String,
+    enabled: bool,
+) -> Result<String, String> {
+    extensions::toggle_any_mcp_host(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &host_id, enabled)
+}
+
+#[tauri::command]
+fn ext_save_local_prompt(host_id: String, content: String) -> Result<String, String> {
+    extensions::save_local_prompt_file(&host_id, &content)
+}
+
 // ==================== EXTENSIONS CENTER (CLOUD / LOCAL) ====================
 #[tauri::command]
 async fn extensions_list(capsule_slug: Option<String>) -> Result<ExtensionsSnapshot, String> {
@@ -1057,17 +1106,23 @@ fn main() {
             ext_save_skill,
             ext_import_skill,
             ext_toggle_skill_host,
+            ext_toggle_any_skill_host,
             ext_delete_skill,
             ext_save_mcp,
             ext_import_mcp,
             ext_toggle_mcp_host,
+            ext_toggle_any_mcp_host,
             ext_delete_mcp,
             ext_save_prompt,
             ext_toggle_prompt,
             ext_delete_prompt,
+            ext_save_local_prompt,
             ext_save_plugin,
             ext_delete_plugin,
             ext_install_plugin,
+            set_capsule_role,
+            list_capsule_docs,
+            save_capsule_doc,
             sessions_list_local,
             sessions_list_cloud,
             sessions_sync_to_cloud,

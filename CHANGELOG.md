@@ -1,5 +1,18 @@
 # Changelog
 
+## v5.1.0 (2026-12-11)
+- **1:1 复刻 CC Switch 会话历史中心（真实标题 + 可折叠项目层级）**：
+  - 后端内置 `rusqlite`（零外部依赖）直接只读解析 Antigravity 原生索引库（`conversation_summaries.db`）、WorkBuddy 原生索引库（`workbuddy.db`）与 Codex `session_meta.cwd`，精准还原每条会话的真实标题、工作区路径（如 `~/Myself`）与相对时间（`5 小时前`、`3 天前`、`12月3日`）；
+  - 前端 1:1 复刻 CC Switch 布局：顶部 `[宿主 数量 ▾] + 搜索框 + [按时间 | 按项目]`，默认「按项目」呈现灰底可折叠项目分组条与白底扁平列表，完整保留 Gzip 压缩/智能瘦身同步云端与一键还原到本地能力。
+- **1:1 复刻 CC Switch 扩展中心 4 大模块（Skills / MCP / 插件 / 提示词）**：
+  - **Skills & MCP**：合并展示云端漫游与本机全部条目，表头使用彩色宿主图标 + 实时数量计数、CC Switch 标志性橙色圆角勾选框矩阵（支持云端与本机条目跨宿主直切）、未纳入云端的本机 Skill 顶部提醒横幅 + 一键全部收入云端；
+  - **插件**：`已安装 · N` / `云端漫游清单 · M` 下划线标签 + 宿主筛选 + 橙色 Toggle 开关 + 一键恢复安装；
+  - **提示词**：按「云端随仓库漫游」或各宿主原生文件（`AGENTS.md` / `USER.md` / `CLAUDE.md`）切换编辑与一键收入云端。
+- **核心身份库（人）与项目工作区（事）彻底分离 + 4 套实战模板**：
+  - `capsule.json` 显式区分 `role: "core" | "workspace"` 与 4 套实战模板（工程开发 / 内容创作 / 研究学习 / 通用项目），支持同账号创建多个核心身份库、多账号自由混搭；
+  - 「身份与项目工作区」重构为**顶部下拉单选 1 个生效核心身份 + 底部网格多选打勾启用项目工作区**（一处勾选同时控制 `/orch-all` 与主控口令），并内置可视化文档编辑器直接编辑 `PROFILE.md`、`PROJECT.md`、`ROADMAP.md`、`STYLE_GUIDE.md`、`memory/pitfalls.md`；
+  - `orch_bootstrap_context` 进入项目工作区时自动拼装「继承的核心身份画像 + 本项目完整业务档案」。
+
 ## v5.0.1 (2026-12-11)
 - **修复 Antigravity 加载全部 OrchRoam Skill 报 YAML 解析错误**：`SKILL.md` 的 YAML frontmatter `description` 字段统一使用双引号安全转义（修复原未加引号的 `[OrchRoam]` 被 YAML 解析为数组导致 `failed to parse frontmatter: yaml: line 1: did not find expected key` 的问题）。
 - **修复 WorkBuddy 已信任 MCP 但仍显示「需信任 MCP 服务」且右下角 Toast 循环弹窗**：统一 `hosts.rs`、`roam_ops.rs` 与前端轮询对 `~/.workbuddy/mcp-approvals.json` 的判定逻辑，正确识别 WorkBuddy 真实的毫秒时间戳审批格式；同时为前端轮询增加去重防抖保护，并修复引导步骤列表中的双序号显示瑕疵。

@@ -26,17 +26,28 @@ let apiVaultState = { exists: false, unlocked: true, models: [] };
 let jobsFilter = "running";
 let jobsSnap = null;
 
-// Extensions state
-let extScope = "cloud";
+// Extensions state (CC Switch parity)
 let extType = "skills";
 let extCapsuleSlug = "";
 let extSnap = null;
+let extSkillTab = "installed"; // "installed" | "cloud"
+let extSkillFilter = "all"; // "all" | "cloud" | "local" | "warning"
+let extSearchKw = "";
+let extBannerDismissed = false;
+let extPluginTab = "installed"; // "installed" | "cloud"
+let extPluginHost = "antigravity";
+let extPromptTarget = "cloud"; // "cloud" | "antigravity" | "workbuddy" | "codex" | "claude"
 
-// Sessions state
+// Capsule Doc Editor state
+let capDocState = { slug: "", docs: [], activeIdx: 0 };
+
+// Sessions state (CC Switch parity)
 let sessScope = "local";
-let sessGroup = "time";
+let sessGroup = "project";
 let sessCapsuleSlug = "";
 let sessCache = [];
+let sessAllLocalCache = [];
+let sessOpenGroups = new Set();
 let sessSelected = new Set();
 let lastPreviewText = "";
 
@@ -582,7 +593,48 @@ $("btnClearJobs").addEventListener("click", async () => {
   await loadJobsBoard(false);
 });
 
-// ==================== PANEL 3: REPOS & ACCOUNTS ====================
+// ==================== PANEL 3: CORE IDENTITY & PROJECT WORKSPACES ====================
+const TPL_LABELS = {
+  core: "核心身份",
+  engineering: "工程开发",
+  content: "内容创作",
+  research: "研究学习",
+  blank: "通用项目",
+};
+
+async function openCapsuleDocEditor(slug, repoName) {
+  try {
+    const docs = await invoke("list_capsule_docs", { slug });
+    capDocState = { slug, docs: docs || [], activeIdx: 0 };
+    $("capDocModalTitle").textContent = `编辑档案 · ${repoName}`;
+    renderCapsuleDocEditor();
+    $("capsuleDocModal").classList.remove("hidden");
+  } catch (e) { showToast(String(e), true); }
+}
+
+function renderCapsuleDocEditor() {
+  const { docs, activeIdx } = capDocState;
+  $("capDocTabs").innerHTML = docs.map((d, i) => `<button class="ccs-utab ${i === activeIdx ? "active" : ""}" data-doc-tab="${i}">${escapeHtml(d.label)} <span class="muted" style="font-size:11px;">(${escapeHtml(d.rel_path)})</span></button>`).join("");
+  $("capDocTabs").querySelectorAll("[data-doc-tab]").forEach((b) => b.addEventListener("click", () => {
+    if (docs[capDocState.activeIdx]) docs[capDocState.activeIdx].content = $("capDocTextarea").value;
+    capDocState.activeIdx = parseInt(b.dataset.docTab, 10);
+    renderCapsuleDocEditor();
+  }));
+  const cur = docs[activeIdx];
+  $("capDocHint").textContent = cur ? cur.hint : "";
+  $("capDocTextarea").value = cur ? cur.content : "";
+}
+
+$("btnSaveCapDoc").addEventListener("click", async () => {
+  const cur = capDocState.docs[capDocState.activeIdx];
+  if (!cur) return;
+  cur.content = $("capDocTextarea").value;
+  try {
+    showToast(await invoke("save_capsule_doc", { slug: capDocState.slug, relPath: cur.rel_path, content: cur.content }));
+    await refreshStatus();
+  } catch (e) { showToast(String(e), true); }
+});
+
 function renderAccountsAndCapsules(accounts, caps) {
   $("accountsList").innerHTML = accounts.length
     ? accounts.map((a) => `<div class="item-row"><div class="item-main"><div class="item-title"><strong>@${escapeHtml(a.username)}</strong><span class="badge badge-blue">${a.auth_type === "oauth" ? "GitHub OAuth" : "Fine-Grained Token"}</span><span class="badge">${a.repo_count} 仓库</span></div><div class="item-meta">凭据仅存内存，登出即销毁</div></div><div class="item-actions"><button class="btn btn-danger-outline btn-sm" data-logout-acc="${escapeHtml(a.id)}">登出此账号</button></div></div>`).join("")
@@ -594,46 +646,90 @@ function renderAccountsAndCapsules(accounts, caps) {
     catch (e) { showToast(String(e), true); btn.disabled = false; }
   }));
 
-  $("dashCapsulesList").innerHTML = caps.map((c) => `<div class="item-row">
-    <div class="item-main">
-      <div class="item-title">
-        <strong>${escapeHtml(c.repo_name)}</strong>
-        ${c.is_default ? '<span class="badge badge-green">当前核心身份 (/orch-core)</span>' : ""}
-        <span class="badge">${escapeHtml(c.preset || "general")}</span>
-        ${c.dirty_count > 0 ? `<span class="badge badge-amber">${c.dirty_count} 待同步</span>` : ""}
-      </div>
-      <div class="item-meta">所属 @${escapeHtml(c.owner_user || "-")} · ${escapeHtml(c.size_human)}</div>
-      <div class="alias-editor">
-        <span class="alias-prefix">口令：orch-</span>
-        <input type="text" class="alias-input" data-alias-input="${escapeHtml(c.slug)}" value="${escapeHtml(c.skill_alias)}" />
-        <button class="btn btn-secondary btn-sm" data-alias-save="${escapeHtml(c.slug)}">保存</button>
-      </div>
-    </div>
-    <div class="item-actions">
-      ${c.is_default ? "" : `<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-right:4px;" title="开启后将在 /orch-all 联合工作区中联动此仓库"><span>/orch-all</span><span class="toggle"><input type="checkbox" data-cap-in-all="${escapeHtml(c.slug)}" ${c.enabled_in_all ? "checked" : ""} /><span class="toggle-slider"></span></span></label>`}
-      ${c.is_default ? "" : `<button class="btn btn-primary btn-sm" data-set-default="${escapeHtml(c.slug)}">设为核心身份</button>`}
-      <button class="btn btn-secondary btn-sm" data-open-cap-dir="${escapeHtml(c.slug)}">目录</button>
-      <button class="btn btn-danger-outline btn-sm" data-unmount-cap="${escapeHtml(c.slug)}">卸载</button>
-    </div>
-  </div>`).join("");
+  // 1. Top Core Identity dropdown (all core repos, plus active default if none explicitly marked core)
+  const coreCaps = caps.filter((c) => c.role === "core" || c.is_default);
+  const activeCore = caps.find((c) => c.is_default) || coreCaps[0];
+  $("coreIdentitySelect").innerHTML = coreCaps.length
+    ? coreCaps.map((c) => `<option value="${escapeHtml(c.slug)}" ${c.is_default ? "selected" : ""}>${escapeHtml(c.repo_name)} (@${escapeHtml(c.owner_user || "-")})</option>`).join("")
+    : `<option value="">暂无核心身份库</option>`;
+  $("coreIdentityMeta").textContent = activeCore
+    ? `口令：/orch-core（纯身份）· /orch-all（身份 + 已勾选项目）· ${activeCore.size_human}${activeCore.dirty_count > 0 ? ` · ${activeCore.dirty_count} 待同步` : ""}`
+    : "";
+  $("coreIdentitySummary").textContent = activeCore
+    ? (activeCore.summary_line || "点击右上角「编辑身份画像」补充你的个人背景与沟通偏好。")
+    : "请先挂载一个核心身份库。";
+  $("btnEditCoreProfile").onclick = () => {
+    if (activeCore) openCapsuleDocEditor(activeCore.slug, activeCore.repo_name);
+  };
+  $("coreIdentitySelect").onchange = async (e) => {
+    const slug = e.target.value;
+    if (!slug) return;
+    try { showToast((await invoke("switch_default_capsule", { slug })).message); await refreshStatus(); }
+    catch (err) { showToast(String(err), true); }
+  };
 
-  $("dashCapsulesList").querySelectorAll("[data-alias-save]").forEach((btn) => btn.addEventListener("click", async () => {
+  // 2. Bottom Project Workspaces Grid (checkbox-driven multi-select)
+  const wsCaps = caps.filter((c) => !c.is_default && c.role === "workspace");
+  const otherCoreCaps = caps.filter((c) => !c.is_default && c.role !== "workspace");
+  const gridItems = [...wsCaps, ...otherCoreCaps];
+
+  if (!gridItems.length) {
+    $("dashWorkspacesGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>还没有挂载项目工作区</strong>点击右上角「+ 添加账号 / 新建仓库」创建工程开发、内容创作或研究学习项目库；或在任意仓库上切换角色。</div>`;
+    return;
+  }
+
+  $("dashWorkspacesGrid").innerHTML = gridItems.map((c) => {
+    const isWs = c.role === "workspace";
+    const tplLabel = TPL_LABELS[c.template] || (isWs ? "通用项目" : "核心身份");
+    return `<div class="ws-card ${isWs && c.enabled_in_all ? "enabled" : ""}">
+      <div class="ws-card-top">
+        <div style="display:flex;align-items:flex-start;gap:9px;min-width:0;">
+          ${isWs ? `<input type="checkbox" class="ccs-chk" style="margin-top:2px;" data-cap-in-all="${escapeHtml(c.slug)}" ${c.enabled_in_all ? "checked" : ""} title="打勾即启用此项目（加入 /orch-all 并同步专属口令）" />` : `<span class="badge badge-green" style="margin-top:1px;">备选身份</span>`}
+          <div style="min-width:0;">
+            <div style="font-weight:600;font-size:13.5px;color:#0f172a;word-break:break-all;">${escapeHtml(c.repo_name)}</div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:3px;">
+              <span class="badge">${escapeHtml(tplLabel)}</span>
+              <span class="badge">@${escapeHtml(c.owner_user || "-")}</span>
+              ${c.dirty_count > 0 ? `<span class="badge badge-amber">${c.dirty_count} 待同步</span>` : ""}
+            </div>
+          </div>
+        </div>
+        <button class="btn btn-secondary btn-sm" data-edit-doc="${escapeHtml(c.slug)}" data-edit-name="${escapeHtml(c.repo_name)}">编辑档案</button>
+      </div>
+      <div class="ws-card-summary">${escapeHtml(c.summary_line || "点击「编辑档案」填写项目目标与当前进度")}</div>
+      <div class="alias-editor" style="margin-top:0;">
+        <span class="alias-prefix">/orch-</span>
+        <input type="text" class="alias-input" data-alias-input="${escapeHtml(c.slug)}" value="${escapeHtml(c.skill_alias)}" />
+        <button class="btn btn-ghost btn-sm" data-alias-save="${escapeHtml(c.slug)}">改名</button>
+      </div>
+      <div class="ws-card-foot">
+        <div style="display:flex;gap:5px;">
+          <button class="btn btn-ghost btn-sm" data-toggle-role="${escapeHtml(c.slug)}" data-next-role="${isWs ? "core" : "workspace"}">${isWs ? "转为核心身份" : "转为项目工作区"}</button>
+          <button class="btn btn-ghost btn-sm" data-open-cap-dir="${escapeHtml(c.slug)}">目录</button>
+        </div>
+        <button class="btn btn-danger-outline btn-sm" data-unmount-cap="${escapeHtml(c.slug)}">卸载</button>
+      </div>
+    </div>`;
+  }).join("");
+
+  $("dashWorkspacesGrid").querySelectorAll("[data-edit-doc]").forEach((b) => b.addEventListener("click", () => openCapsuleDocEditor(b.dataset.editDoc, b.dataset.editName)));
+  $("dashWorkspacesGrid").querySelectorAll("[data-alias-save]").forEach((btn) => btn.addEventListener("click", async () => {
     const slug = btn.dataset.aliasSave;
-    const val = $("dashCapsulesList").querySelector(`[data-alias-input="${CSS.escape(slug)}"]`)?.value.trim();
+    const val = $("dashWorkspacesGrid").querySelector(`[data-alias-input="${CSS.escape(slug)}"]`)?.value.trim();
     if (!val) return;
     try { showToast((await invoke("rename_capsule_skill", { slug, newAlias: val })).message); await refreshStatus(); }
     catch (e) { showToast(String(e), true); }
   }));
-  $("dashCapsulesList").querySelectorAll("[data-cap-in-all]").forEach((chk) => chk.addEventListener("change", async () => {
+  $("dashWorkspacesGrid").querySelectorAll("[data-cap-in-all]").forEach((chk) => chk.addEventListener("change", async () => {
     try { showToast((await invoke("toggle_capsule_in_all", { slug: chk.dataset.capInAll, enabled: chk.checked })).message); await refreshStatus(); }
     catch (e) { showToast(String(e), true); }
   }));
-  $("dashCapsulesList").querySelectorAll("[data-set-default]").forEach((btn) => btn.addEventListener("click", async () => {
-    try { showToast((await invoke("switch_default_capsule", { slug: btn.dataset.setDefault })).message); await refreshStatus(); }
+  $("dashWorkspacesGrid").querySelectorAll("[data-toggle-role]").forEach((btn) => btn.addEventListener("click", async () => {
+    try { showToast((await invoke("set_capsule_role", { slug: btn.dataset.toggleRole, role: btn.dataset.nextRole, template: null })).message); await refreshStatus(); }
     catch (e) { showToast(String(e), true); }
   }));
-  $("dashCapsulesList").querySelectorAll("[data-open-cap-dir]").forEach((btn) => btn.addEventListener("click", () => invoke("open_guest_folder", { capsuleSlug: btn.dataset.openCapDir })));
-  $("dashCapsulesList").querySelectorAll("[data-unmount-cap]").forEach((btn) => btn.addEventListener("click", async () => {
+  $("dashWorkspacesGrid").querySelectorAll("[data-open-cap-dir]").forEach((btn) => btn.addEventListener("click", () => invoke("open_guest_folder", { capsuleSlug: btn.dataset.openCapDir })));
+  $("dashWorkspacesGrid").querySelectorAll("[data-unmount-cap]").forEach((btn) => btn.addEventListener("click", async () => {
     btn.disabled = true;
     try { showToast((await invoke("unmount_single_capsule", { slug: btn.dataset.unmountCap, pushToCloud: true })).message); await refreshStatus(); }
     catch (e) { showToast(String(e), true); btn.disabled = false; }
@@ -899,7 +995,31 @@ $("btnSaveApiModel").addEventListener("click", async () => {
   } catch (e) { showToast(String(e), true); }
 });
 
-// ==================== PANEL 6: EXTENSIONS CENTER (CLOUD / LOCAL) ====================
+// ==================== PANEL 6: EXTENSIONS CENTER (CC SWITCH 1:1 PARITY) ====================
+const HOST_META = {
+  workbuddy: {
+    label: "WorkBuddy",
+    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="2" y="2" width="20" height="20" rx="5" fill="#10b981"/><path d="M7 9l2.5 6L12 10.5 14.5 15 17 9" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  },
+  antigravity: {
+    label: "Antigravity",
+    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 3L4 20h4.2l1.6-3.8h4.4L15.8 20H20L12 3zm-1 10l1-2.6L13 13h-2z" fill="#3b82f6"/></svg>`,
+  },
+  codex: {
+    label: "Codex",
+    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9.5" stroke="#18181b" stroke-width="1.8"/><path d="M8.5 9.5L11 12l-2.5 2.5M12.5 14.5h3" stroke="#18181b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  },
+  claude: {
+    label: "Claude",
+    icon: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9.5" fill="#d97757"/><path d="M12 6.5v11M7.2 9.2l9.6 5.6M16.8 9.2l-9.6 5.6" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  },
+};
+
+function hostHeadHtml(hid, count) {
+  const m = HOST_META[hid] || { label: hid, icon: hid };
+  return `<div class="ccs-host-head" title="${escapeHtml(m.label)}">${m.icon}<span class="host-cnt">${count}</span></div>`;
+}
+
 async function loadExtensionsPanel() {
   if (!invoke || !extCapsuleSlug) return;
   try {
@@ -909,105 +1029,333 @@ async function loadExtensionsPanel() {
 }
 
 function safetyBadge(st, notes) {
-  if (st === "warning") return `<span class="badge badge-amber" title="${escapeHtml((notes || []).join("；"))}">敏感命令提示</span>`;
-  return `<span class="badge badge-green">已体检</span>`;
+  if (st === "warning") return `<span class="badge badge-amber" title="${escapeHtml((notes || []).join("；"))}">安全提示</span>`;
+  return "";
 }
 
 function renderExtensionsPanel() {
   if (!extSnap) return;
-  const kw = ($("extSearchInput").value || "").trim().toLowerCase();
-  const isCloud = extScope === "cloud";
-  $("extCapsuleSelect").classList.toggle("hidden", !isCloud);
-  $("btnAddExtItem").classList.toggle("hidden", !isCloud);
-
+  const addLabels = { skills: "+ 添加 Skill", mcps: "+ 添加 MCP", plugins: "+ 添加插件清单", prompts: "+ 添加提示词" };
+  $("btnAddExtItem").textContent = addLabels[extType] || "+ 添加";
   const card = $("extContentCard");
+  const kw = (extSearchKw || "").trim().toLowerCase();
+
+  // ---- 1. SKILLS (CC Switch Matrix) ----
   if (extType === "skills") {
-    const list = (isCloud ? extSnap.cloud_skills : extSnap.local_skills).filter((x) => !kw || (x.name + " " + x.description).toLowerCase().includes(kw));
-    if (!list.length) {
-      card.innerHTML = `<div class="empty-state"><strong>${isCloud ? "当前云端仓库暂无扩展 Skill" : "本机暂无可导入的独立 Skill"}</strong>${isCloud ? "可切到「本机原有」一键收入已有 Skill，或点右上角「+ 添加」。" : ""}</div>`;
-      return;
+    const cloudMap = new Map((extSnap.cloud_skills || []).map((s) => [s.name, s]));
+    const mergedMap = new Map();
+    for (const s of extSnap.cloud_skills || []) mergedMap.set(s.name, { ...s, isCloud: true });
+    for (const s of extSnap.local_skills || []) {
+      if (!mergedMap.has(s.name)) mergedMap.set(s.name, { ...s, isCloud: false });
     }
-    if (isCloud) {
-      card.innerHTML = `<table class="matrix-table"><thead><tr><th>Skill 名称与安全体检</th><th class="center">WorkBuddy</th><th class="center">Antigravity</th><th class="center">Codex</th><th class="center">操作</th></tr></thead><tbody>${list.map((s) => `<tr>
-        <td><strong>${escapeHtml(s.name)}</strong> ${safetyBadge(s.safety_status, s.safety_notes)}<div class="item-meta">${escapeHtml(s.description)}</div></td>
-        ${["workbuddy", "antigravity", "codex"].map((h) => `<td class="center"><input type="checkbox" class="matrix-chk" data-sk-name="${escapeHtml(s.name)}" data-sk-host="${h}" ${s.hosts.includes(h) ? "checked" : ""} /></td>`).join("")}
-        <td class="center"><button class="btn btn-danger-outline btn-sm" data-sk-del="${escapeHtml(s.name)}">删除</button></td>
-      </tr>`).join("")}</tbody></table>`;
-      card.querySelectorAll("[data-sk-host]").forEach((chk) => chk.addEventListener("change", async () => {
-        try { showToast(await invoke("ext_toggle_skill_host", { capsuleSlug: extCapsuleSlug, name: chk.dataset.skName, hostId: chk.dataset.skHost, enabled: chk.checked })); await loadExtensionsPanel(); }
-        catch (e) { showToast(String(e), true); await loadExtensionsPanel(); }
-      }));
-      card.querySelectorAll("[data-sk-del]").forEach((b) => b.addEventListener("click", async () => {
-        showToast(await invoke("ext_delete_skill", { capsuleSlug: extCapsuleSlug, name: b.dataset.skDel })); await loadExtensionsPanel(); await refreshStatus();
-      }));
-    } else {
-      card.innerHTML = `<div class="list-rows">${list.map((s) => `<div class="item-row"><div class="item-main"><div class="item-title"><strong>${escapeHtml(s.name)}</strong>${safetyBadge(s.safety_status, s.safety_notes)}<span class="badge">本机：${escapeHtml(s.hosts.join(", "))}</span></div><div class="item-meta">${escapeHtml(s.description)}</div></div><button class="btn btn-primary btn-sm" data-imp-sk="${escapeHtml(s.name)}" data-imp-host="${escapeHtml(s.source_host)}">收入云端仓库</button></div>`).join("")}</div>`;
-      card.querySelectorAll("[data-imp-sk]").forEach((b) => b.addEventListener("click", async () => {
-        try { showToast(await invoke("ext_import_skill", { capsuleSlug: extCapsuleSlug, hostId: b.dataset.impHost, name: b.dataset.impSk })); await loadExtensionsPanel(); await refreshStatus(); }
-        catch (e) { showToast(String(e), true); }
-      }));
-    }
-  } else if (extType === "mcps") {
-    const list = (isCloud ? extSnap.cloud_mcps : extSnap.local_mcps).filter((x) => !kw || (x.name + " " + x.command).toLowerCase().includes(kw));
-    if (!list.length) { card.innerHTML = `<div class="empty-state"><strong>暂无${isCloud ? "云端" : "本机"}扩展 MCP</strong></div>`; return; }
-    if (isCloud) {
-      card.innerHTML = `<table class="matrix-table"><thead><tr><th>MCP 名称与启动命令</th><th class="center">WorkBuddy</th><th class="center">Antigravity</th><th class="center">Claude</th><th class="center">操作</th></tr></thead><tbody>${list.map((m) => `<tr>
-        <td><strong>${escapeHtml(m.name)}</strong> ${safetyBadge(m.safety_status, m.safety_notes)}<div class="item-meta"><code>${escapeHtml(m.command)} ${escapeHtml((m.args || []).join(" "))}</code></div></td>
-        ${["workbuddy", "antigravity", "claude"].map((h) => `<td class="center"><input type="checkbox" class="matrix-chk" data-mcp-name="${escapeHtml(m.name)}" data-mcp-host="${h}" ${m.hosts.includes(h) ? "checked" : ""} /></td>`).join("")}
-        <td class="center"><button class="btn btn-danger-outline btn-sm" data-mcp-del="${escapeHtml(m.name)}">删除</button></td>
-      </tr>`).join("")}</tbody></table>`;
-      card.querySelectorAll("[data-mcp-host]").forEach((chk) => chk.addEventListener("change", async () => {
-        try { showToast(await invoke("ext_toggle_mcp_host", { capsuleSlug: extCapsuleSlug, name: chk.dataset.mcpName, hostId: chk.dataset.mcpHost, enabled: chk.checked })); await loadExtensionsPanel(); }
-        catch (e) { showToast(String(e), true); await loadExtensionsPanel(); }
-      }));
-      card.querySelectorAll("[data-mcp-del]").forEach((b) => b.addEventListener("click", async () => {
-        showToast(await invoke("ext_delete_mcp", { capsuleSlug: extCapsuleSlug, name: b.dataset.mcpDel })); await loadExtensionsPanel(); await refreshStatus();
-      }));
-    } else {
-      card.innerHTML = `<div class="list-rows">${list.map((m) => `<div class="item-row"><div class="item-main"><div class="item-title"><strong>${escapeHtml(m.name)}</strong>${safetyBadge(m.safety_status, m.safety_notes)}<span class="badge">${escapeHtml(m.hosts.join(", "))}</span></div><div class="item-meta"><code>${escapeHtml(m.command)}</code></div></div><button class="btn btn-primary btn-sm" data-imp-mcp="${escapeHtml(m.name)}" data-imp-host="${escapeHtml(m.source_host)}">收入云端仓库</button></div>`).join("")}</div>`;
-      card.querySelectorAll("[data-imp-mcp]").forEach((b) => b.addEventListener("click", async () => {
-        try { showToast(await invoke("ext_import_mcp", { capsuleSlug: extCapsuleSlug, hostId: b.dataset.impHost, name: b.dataset.impMcp })); await loadExtensionsPanel(); await refreshStatus(); }
-        catch (e) { showToast(String(e), true); }
-      }));
-    }
-  } else if (extType === "prompts") {
-    const list = (isCloud ? extSnap.cloud_prompts : extSnap.local_prompts).filter((x) => !kw || (x.title + " " + x.content).toLowerCase().includes(kw));
-    if (!list.length) { card.innerHTML = `<div class="empty-state"><strong>暂无${isCloud ? "云端" : "本机"}提示词</strong>启用的云端提示词会自动随仓库注入运行时宪章。</div>`; return; }
-    card.innerHTML = `<div class="list-rows">${list.map((p) => `<div class="item-row"><div class="item-main"><div class="item-title"><strong>${escapeHtml(p.title)}</strong>${p.target_host ? `<span class="badge">${escapeHtml(p.target_host)}</span>` : ""}</div><div class="item-meta">${escapeHtml(p.content.slice(0, 140))}</div></div><div class="item-actions">${isCloud ? `<label class="toggle"><input type="checkbox" data-pr-toggle="${escapeHtml(p.id)}" ${p.enabled ? "checked" : ""} /><span class="toggle-slider"></span></label><button class="btn btn-danger-outline btn-sm" data-pr-del="${escapeHtml(p.id)}">删除</button>` : `<button class="btn btn-primary btn-sm" data-imp-pr="${escapeHtml(p.id)}">收入云端</button>`}</div></div>`).join("")}</div>`;
-    card.querySelectorAll("[data-pr-toggle]").forEach((c) => c.addEventListener("change", async () => { showToast(await invoke("ext_toggle_prompt", { capsuleSlug: extCapsuleSlug, id: c.dataset.prToggle, enabled: c.checked })); await refreshStatus(); }));
-    card.querySelectorAll("[data-pr-del]").forEach((b) => b.addEventListener("click", async () => { showToast(await invoke("ext_delete_prompt", { capsuleSlug: extCapsuleSlug, id: b.dataset.prDel })); await loadExtensionsPanel(); await refreshStatus(); }));
-    card.querySelectorAll("[data-imp-pr]").forEach((b) => b.addEventListener("click", async () => {
-      const p = extSnap.local_prompts.find((x) => x.id === b.dataset.impPr);
-      if (p) { showToast(await invoke("ext_save_prompt", { capsuleSlug: extCapsuleSlug, entry: { ...p, id: "", scope: "cloud" } })); await loadExtensionsPanel(); await refreshStatus(); }
+    const allSkills = Array.from(mergedMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const unmanagedLocal = (extSnap.local_skills || []).filter((s) => !cloudMap.has(s.name));
+
+    let list = extSkillTab === "cloud" ? allSkills.filter((s) => s.isCloud) : allSkills;
+    if (extSkillFilter === "cloud") list = list.filter((s) => s.isCloud);
+    else if (extSkillFilter === "local") list = list.filter((s) => !s.isCloud);
+    else if (extSkillFilter === "warning") list = list.filter((s) => s.safety_status === "warning");
+    if (kw) list = list.filter((s) => (s.name + " " + s.description).toLowerCase().includes(kw));
+
+    const hostIds = ["workbuddy", "antigravity", "codex"];
+    const counts = Object.fromEntries(hostIds.map((h) => [h, allSkills.filter((s) => (s.hosts || []).includes(h)).length]));
+
+    card.innerHTML = `
+      <div class="ccs-underline-tabs">
+        <button class="ccs-utab ${extSkillTab === "installed" ? "active" : ""}" data-sk-tab="installed">已安装 ${allSkills.length}</button>
+        <button class="ccs-utab ${extSkillTab === "cloud" ? "active" : ""}" data-sk-tab="cloud">云端仓库 ${cloudMap.size}</button>
+      </div>
+      <div class="ccs-toolbar">
+        <div class="ccs-search-wrap">
+          <input id="ccsExtSearch" type="text" class="ccs-search" value="${escapeHtml(extSearchKw)}" placeholder="搜索名称、目录、描述或仓库" />
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <select id="ccsSkillFilter" style="width:120px;height:32px;font-size:12px;">
+            <option value="all" ${extSkillFilter === "all" ? "selected" : ""}>筛选：全部</option>
+            <option value="cloud" ${extSkillFilter === "cloud" ? "selected" : ""}>仅云端漫游</option>
+            <option value="local" ${extSkillFilter === "local" ? "selected" : ""}>仅本机未管</option>
+            <option value="warning" ${extSkillFilter === "warning" ? "selected" : ""}>安全提示</option>
+          </select>
+          <span class="muted" style="font-size:12px;">${list.length} 个 Skill</span>
+        </div>
+      </div>
+      ${!extBannerDismissed && unmanagedLocal.length > 0 ? `<div class="ccs-info-banner">
+        <span>ⓘ 本机有 <strong>${unmanagedLocal.length}</strong> 个 Skill 尚未收入当前云端仓库管理。</span>
+        <div style="display:flex;gap:8px;">
+          <button id="btnImportAllLocalSkills" class="btn btn-secondary btn-sm">一键全部收入云端</button>
+          <button id="btnDismissExtBanner" class="btn btn-ghost btn-sm">忽略</button>
+        </div>
+      </div>` : ""}
+      ${!list.length ? `<div class="empty-state"><strong>暂无匹配的 Skill</strong>点击右上角「+ 添加 Skill」或从本机导入。</div>` : `
+      <div class="ccs-table-wrap">
+        <table class="ccs-table">
+          <thead>
+            <tr>
+              <th class="chk-col"></th>
+              <th>名称</th>
+              ${hostIds.map((h) => `<th class="host-col">${hostHeadHtml(h, counts[h])}</th>`).join("")}
+              <th class="act-col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${list.map((s) => `<tr>
+              <td class="center"><input type="checkbox" class="ccs-chk" ${s.isCloud ? "checked" : ""} disabled title="${s.isCloud ? "已由云端仓库漫游管理" : "仅本机存在"}" /></td>
+              <td>
+                <div><span class="ccs-item-name">${escapeHtml(s.name)}</span><span class="ccs-item-src ${s.isCloud ? "cloud" : ""}">${s.isCloud ? "云端漫游" : "本地"}</span> ${safetyBadge(s.safety_status, s.safety_notes)}</div>
+                <div class="ccs-item-desc" title="${escapeHtml(s.description)}">${escapeHtml(s.description)}</div>
+              </td>
+              ${hostIds.map((h) => `<td class="center"><input type="checkbox" class="ccs-chk" data-sk-name="${escapeHtml(s.name)}" data-sk-host="${h}" ${(s.hosts || []).includes(h) ? "checked" : ""} /></td>`).join("")}
+              <td class="act-cell">
+                ${s.isCloud
+                  ? `<button class="btn btn-ghost btn-sm" data-sk-del="${escapeHtml(s.name)}" title="从云端仓库删除">删除</button>`
+                  : `<button class="btn btn-ghost btn-sm" data-imp-sk="${escapeHtml(s.name)}" data-imp-host="${escapeHtml(s.source_host || (s.hosts && s.hosts[0]) || "antigravity")}" title="收入当前云端仓库随身漫游">收入云端</button>`}
+              </td>
+            </tr>`).join("")}
+          </tbody>
+        </table>
+      </div>`}
+    `;
+
+    card.querySelectorAll("[data-sk-tab]").forEach((b) => b.addEventListener("click", () => { extSkillTab = b.dataset.skTab; renderExtensionsPanel(); }));
+    $("ccsExtSearch")?.addEventListener("input", (e) => { extSearchKw = e.target.value; renderExtensionsPanel(); $("ccsExtSearch")?.focus(); });
+    $("ccsSkillFilter")?.addEventListener("change", (e) => { extSkillFilter = e.target.value; renderExtensionsPanel(); });
+    $("btnDismissExtBanner")?.addEventListener("click", () => { extBannerDismissed = true; renderExtensionsPanel(); });
+    $("btnImportAllLocalSkills")?.addEventListener("click", async () => {
+      let ok = 0;
+      for (const s of unmanagedLocal) {
+        try { await invoke("ext_import_skill", { capsuleSlug: extCapsuleSlug, hostId: s.source_host || (s.hosts && s.hosts[0]) || "antigravity", name: s.name }); ok++; } catch (_) {}
+      }
+      showToast(`已将 ${ok} 个本机 Skill 收入当前云端仓库！`);
+      await loadExtensionsPanel(); await refreshStatus();
+    });
+    card.querySelectorAll("[data-sk-host]").forEach((chk) => chk.addEventListener("change", async () => {
+      try { showToast(await invoke("ext_toggle_any_skill_host", { capsuleSlug: extCapsuleSlug, name: chk.dataset.skName, hostId: chk.dataset.skHost, enabled: chk.checked })); await loadExtensionsPanel(); }
+      catch (e) { showToast(String(e), true); await loadExtensionsPanel(); }
     }));
-  } else {
-    const list = (isCloud ? extSnap.cloud_plugins : extSnap.local_plugins).filter((x) => !kw || (x.name + " " + x.description).toLowerCase().includes(kw));
-    if (!list.length) { card.innerHTML = `<div class="empty-state"><strong>暂无${isCloud ? "云端漫游清单" : "本机已装"}插件</strong>云端以轻量清单保存插件来源与安装命令，换新电脑一键恢复。</div>`; return; }
-    card.innerHTML = `<div class="list-rows">${list.map((p) => `<div class="item-row"><div class="item-main"><div class="item-title"><strong>${escapeHtml(p.name)}</strong><span class="badge">${escapeHtml(p.host)}</span>${isCloud ? (p.installed_locally ? '<span class="badge badge-green">本机已装</span>' : '<span class="badge badge-amber">本机未装</span>') : ""}</div><div class="item-meta">${escapeHtml(p.description || p.install_cmd || p.source_url)}</div></div><div class="item-actions">${isCloud ? `${!p.installed_locally && p.install_cmd ? `<button class="btn btn-primary btn-sm" data-pl-inst="${escapeHtml(p.install_cmd)}">一键安装</button>` : ""}<button class="btn btn-danger-outline btn-sm" data-pl-del="${escapeHtml(p.id)}">移除</button>` : `<button class="btn btn-primary btn-sm" data-imp-pl="${escapeHtml(p.id)}">加入云端清单</button>`}</div></div>`).join("")}</div>`;
+    card.querySelectorAll("[data-imp-sk]").forEach((b) => b.addEventListener("click", async () => {
+      try { showToast(await invoke("ext_import_skill", { capsuleSlug: extCapsuleSlug, hostId: b.dataset.impHost, name: b.dataset.impSk })); await loadExtensionsPanel(); await refreshStatus(); }
+      catch (e) { showToast(String(e), true); }
+    }));
+    card.querySelectorAll("[data-sk-del]").forEach((b) => b.addEventListener("click", async () => {
+      try { showToast(await invoke("ext_delete_skill", { capsuleSlug: extCapsuleSlug, name: b.dataset.skDel })); await loadExtensionsPanel(); await refreshStatus(); }
+      catch (e) { showToast(String(e), true); }
+    }));
+    return;
+  }
+
+  // ---- 2. MCP (CC Switch Matrix) ----
+  if (extType === "mcps") {
+    const cloudMap = new Map((extSnap.cloud_mcps || []).map((m) => [m.name, m]));
+    const mergedMap = new Map();
+    for (const m of extSnap.cloud_mcps || []) mergedMap.set(m.name, { ...m, isCloud: true });
+    for (const m of extSnap.local_mcps || []) {
+      if (!mergedMap.has(m.name)) mergedMap.set(m.name, { ...m, isCloud: false });
+    }
+    const allMcps = Array.from(mergedMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const list = kw ? allMcps.filter((m) => (m.name + " " + m.command + " " + (m.args || []).join(" ")).toLowerCase().includes(kw)) : allMcps;
+    const hostIds = ["workbuddy", "antigravity", "claude"];
+    const counts = Object.fromEntries(hostIds.map((h) => [h, allMcps.filter((m) => (m.hosts || []).includes(h)).length]));
+
+    card.innerHTML = `
+      <div class="ccs-toolbar">
+        <div class="ccs-search-wrap">
+          <input id="ccsExtSearch" type="text" class="ccs-search" value="${escapeHtml(extSearchKw)}" placeholder="搜索名称、命令或地址" />
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <span class="muted" style="font-size:12px;">${list.length} 个 MCP</span>
+          <span class="muted" style="font-size:11.5px;">直接改应用配置里的同名项会被覆盖</span>
+        </div>
+      </div>
+      ${!list.length ? `<div class="empty-state"><strong>暂无 MCP 服务</strong>点击右上角「+ 添加 MCP」添加随仓库漫游的 MCP。</div>` : `
+      <div class="ccs-table-wrap">
+        <table class="ccs-table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              ${hostIds.map((h) => `<th class="host-col">${hostHeadHtml(h, counts[h])}</th>`).join("")}
+              <th class="act-col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${list.map((m) => `<tr>
+              <td>
+                <div><span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${(m.hosts || []).length ? "#10b981" : "#94a3b8"};margin-right:6px;"></span><span class="ccs-item-name">${escapeHtml(m.name)}</span><span class="ccs-item-src ${m.isCloud ? "cloud" : ""}">${m.isCloud ? "云端漫游" : "本地"}</span> ${safetyBadge(m.safety_status, m.safety_notes)}</div>
+                <div class="ccs-item-cmd" title="${escapeHtml(m.command + " " + (m.args || []).join(" "))}">${escapeHtml(m.command)} ${escapeHtml((m.args || []).join(" "))}</div>
+              </td>
+              ${hostIds.map((h) => `<td class="center"><input type="checkbox" class="ccs-chk" data-mcp-name="${escapeHtml(m.name)}" data-mcp-host="${h}" ${(m.hosts || []).includes(h) ? "checked" : ""} /></td>`).join("")}
+              <td class="act-cell">
+                ${m.isCloud
+                  ? `<button class="btn btn-ghost btn-sm" data-mcp-del="${escapeHtml(m.name)}">删除</button>`
+                  : `<button class="btn btn-ghost btn-sm" data-imp-mcp="${escapeHtml(m.name)}" data-imp-host="${escapeHtml(m.source_host || (m.hosts && m.hosts[0]) || "workbuddy")}">收入云端</button>`}
+              </td>
+            </tr>`).join("")}
+          </tbody>
+        </table>
+      </div>`}
+    `;
+
+    $("ccsExtSearch")?.addEventListener("input", (e) => { extSearchKw = e.target.value; renderExtensionsPanel(); $("ccsExtSearch")?.focus(); });
+    card.querySelectorAll("[data-mcp-host]").forEach((chk) => chk.addEventListener("change", async () => {
+      try { showToast(await invoke("ext_toggle_any_mcp_host", { capsuleSlug: extCapsuleSlug, name: chk.dataset.mcpName, hostId: chk.dataset.mcpHost, enabled: chk.checked })); await loadExtensionsPanel(); }
+      catch (e) { showToast(String(e), true); await loadExtensionsPanel(); }
+    }));
+    card.querySelectorAll("[data-imp-mcp]").forEach((b) => b.addEventListener("click", async () => {
+      try { showToast(await invoke("ext_import_mcp", { capsuleSlug: extCapsuleSlug, hostId: b.dataset.impHost, name: b.dataset.impMcp })); await loadExtensionsPanel(); await refreshStatus(); }
+      catch (e) { showToast(String(e), true); }
+    }));
+    card.querySelectorAll("[data-mcp-del]").forEach((b) => b.addEventListener("click", async () => {
+      try { showToast(await invoke("ext_delete_mcp", { capsuleSlug: extCapsuleSlug, name: b.dataset.mcpDel })); await loadExtensionsPanel(); await refreshStatus(); }
+      catch (e) { showToast(String(e), true); }
+    }));
+    return;
+  }
+
+  // ---- 3. PLUGINS (CC Switch Card List) ----
+  if (extType === "plugins") {
+    const localList = (extSnap.local_plugins || []).filter((p) => extPluginHost === "all" || p.host === extPluginHost);
+    const cloudList = extSnap.cloud_plugins || [];
+    const baseList = extPluginTab === "installed" ? localList : cloudList;
+    const list = kw ? baseList.filter((p) => (p.name + " " + p.description).toLowerCase().includes(kw)) : baseList;
+
+    card.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);margin-bottom:12px;">
+        <div class="ccs-underline-tabs" style="border-bottom:none;margin-bottom:0;">
+          <button class="ccs-utab ${extPluginTab === "installed" ? "active" : ""}" data-pl-tab="installed">已安装 · ${localList.length}</button>
+          <button class="ccs-utab ${extPluginTab === "cloud" ? "active" : ""}" data-pl-tab="cloud">云端漫游清单 · ${cloudList.length}</button>
+        </div>
+        <select id="ccsPluginHostSel" style="width:145px;height:30px;font-size:12px;margin-bottom:6px;">
+          <option value="antigravity" ${extPluginHost === "antigravity" ? "selected" : ""}>Antigravity</option>
+          <option value="claude" ${extPluginHost === "claude" ? "selected" : ""}>Claude Code</option>
+          <option value="all" ${extPluginHost === "all" ? "selected" : ""}>全部宿主</option>
+        </select>
+      </div>
+      <div class="ccs-toolbar">
+        <div class="ccs-search-wrap">
+          <input id="ccsExtSearch" type="text" class="ccs-search" value="${escapeHtml(extSearchKw)}" placeholder="搜索插件" />
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <span class="muted" style="font-size:12px;">${list.length} 个插件</span>
+          <span class="muted" style="font-size:11.5px;">改动在新的会话中生效。</span>
+        </div>
+      </div>
+      ${!list.length ? `<div class="empty-state"><strong>暂无${extPluginTab === "installed" ? "已安装" : "云端漫游清单"}插件</strong>云端以轻量清单保存插件来源与安装命令，换新电脑一键恢复。</div>` : `
+      <div class="ccs-table-wrap">
+        ${list.map((p) => `<div class="ccs-plugin-card">
+          <div style="min-width:0;flex:1;">
+            <div><span class="ccs-item-name">${escapeHtml(p.name)}</span><span class="ccs-plugin-ver">${escapeHtml(p.version || "")}</span>${extPluginTab === "cloud" ? (p.installed_locally ? '<span class="badge badge-green" style="margin-left:8px;">本机已装</span>' : '<span class="badge badge-amber" style="margin-left:8px;">本机未装</span>') : ""}</div>
+            <div class="ccs-item-desc">${escapeHtml(p.description || p.install_cmd || p.source_url || "无描述")}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
+            ${extPluginTab === "installed"
+              ? `<button class="btn btn-ghost btn-sm" data-imp-pl="${escapeHtml(p.id)}">加入云端清单</button><label class="ccs-switch"><input type="checkbox" ${p.enabled ? "checked" : ""} disabled /><span class="ccs-slider"></span></label>`
+              : `${!p.installed_locally && p.install_cmd ? `<button class="btn btn-orange btn-sm" data-pl-inst="${escapeHtml(p.install_cmd)}">一键安装</button>` : ""}<button class="btn btn-ghost btn-sm" data-pl-del="${escapeHtml(p.id)}">移除</button>`}
+          </div>
+        </div>`).join("")}
+      </div>`}
+    `;
+
+    card.querySelectorAll("[data-pl-tab]").forEach((b) => b.addEventListener("click", () => { extPluginTab = b.dataset.plTab; renderExtensionsPanel(); }));
+    $("ccsPluginHostSel")?.addEventListener("change", (e) => { extPluginHost = e.target.value; renderExtensionsPanel(); });
+    $("ccsExtSearch")?.addEventListener("input", (e) => { extSearchKw = e.target.value; renderExtensionsPanel(); $("ccsExtSearch")?.focus(); });
     card.querySelectorAll("[data-pl-inst]").forEach((b) => b.addEventListener("click", async () => {
       b.disabled = true; b.textContent = "安装中...";
-      try { showToast(await invoke("ext_install_plugin", { installCmd: b.dataset.plInst })); await loadExtensionsPanel(); } catch (e) { showToast(String(e), true); b.disabled = false; b.textContent = "一键安装"; }
+      try { showToast(await invoke("ext_install_plugin", { installCmd: b.dataset.plInst })); await loadExtensionsPanel(); }
+      catch (e) { showToast(String(e), true); b.disabled = false; b.textContent = "一键安装"; }
     }));
-    card.querySelectorAll("[data-pl-del]").forEach((b) => b.addEventListener("click", async () => { showToast(await invoke("ext_delete_plugin", { capsuleSlug: extCapsuleSlug, id: b.dataset.plDel })); await loadExtensionsPanel(); await refreshStatus(); }));
+    card.querySelectorAll("[data-pl-del]").forEach((b) => b.addEventListener("click", async () => {
+      try { showToast(await invoke("ext_delete_plugin", { capsuleSlug: extCapsuleSlug, id: b.dataset.plDel })); await loadExtensionsPanel(); await refreshStatus(); }
+      catch (e) { showToast(String(e), true); }
+    }));
     card.querySelectorAll("[data-imp-pl]").forEach((b) => b.addEventListener("click", async () => {
-      const p = extSnap.local_plugins.find((x) => x.id === b.dataset.impPl);
+      const p = (extSnap.local_plugins || []).find((x) => x.id === b.dataset.impPl);
       if (p) { showToast(await invoke("ext_save_plugin", { capsuleSlug: extCapsuleSlug, entry: { ...p, scope: "cloud" } })); await loadExtensionsPanel(); await refreshStatus(); }
     }));
+    return;
   }
+
+  // ---- 4. PROMPTS (CC Switch Target Host + Cloud Roaming) ----
+  const targetPaths = {
+    cloud: "随当前云端仓库漫游（自动注入运行时宪章）",
+    antigravity: "目标文件 ~/.gemini/config/AGENTS.md",
+    workbuddy: "目标文件 ~/.workbuddy/USER.md",
+    codex: "目标文件 ~/.codex/AGENTS.md",
+    claude: "目标文件 ~/.claude/CLAUDE.md",
+  };
+  const isCloudPrompt = extPromptTarget === "cloud";
+  const localMatch = (extSnap.local_prompts || []).find((p) => p.target_host === extPromptTarget);
+  const cloudPrompts = extSnap.cloud_prompts || [];
+
+  card.innerHTML = `
+    <div class="ccs-toolbar" style="margin-bottom:14px;">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+        <select id="ccsPromptTargetSel" style="width:190px;height:34px;font-size:12.5px;font-weight:500;">
+          <option value="cloud" ${extPromptTarget === "cloud" ? "selected" : ""}>云端漫游提示词 (${cloudPrompts.length})</option>
+          <option value="antigravity" ${extPromptTarget === "antigravity" ? "selected" : ""}>Antigravity (${(extSnap.local_prompts || []).filter((x) => x.target_host === "antigravity").length})</option>
+          <option value="workbuddy" ${extPromptTarget === "workbuddy" ? "selected" : ""}>WorkBuddy (${(extSnap.local_prompts || []).filter((x) => x.target_host === "workbuddy").length})</option>
+          <option value="codex" ${extPromptTarget === "codex" ? "selected" : ""}>Codex (${(extSnap.local_prompts || []).filter((x) => x.target_host === "codex").length})</option>
+          <option value="claude" ${extPromptTarget === "claude" ? "selected" : ""}>Claude (${(extSnap.local_prompts || []).filter((x) => x.target_host === "claude").length})</option>
+        </select>
+        <span class="muted" style="font-size:12px;">${escapeHtml(targetPaths[extPromptTarget] || "")}${!isCloudPrompt ? (localMatch ? " · 文件已存在" : " · 文件不存在") : ""}</span>
+      </div>
+    </div>
+    ${isCloudPrompt
+      ? (!cloudPrompts.length
+          ? `<div class="ccs-prompt-empty"><strong>当前仓库还没有云端提示词</strong><p>启用的云端提示词会自动随仓库注入运行时宪章，换电脑免配置即刻生效。</p><button class="btn btn-secondary btn-sm" id="btnPromptEmptyAdd">+ 添加提示词</button></div>`
+          : `<div class="ccs-table-wrap">${cloudPrompts.map((p) => `<div class="ccs-plugin-card">
+              <div style="min-width:0;flex:1;">
+                <div class="ccs-item-name">${escapeHtml(p.title)} <span class="ccs-item-src cloud">云端漫游</span></div>
+                <div class="ccs-item-desc">${escapeHtml(p.content.slice(0, 160))}</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <label class="ccs-switch"><input type="checkbox" data-pr-toggle="${escapeHtml(p.id)}" ${p.enabled ? "checked" : ""} /><span class="ccs-slider"></span></label>
+                <button class="btn btn-ghost btn-sm" data-pr-del="${escapeHtml(p.id)}">删除</button>
+              </div>
+            </div>`).join("")}</div>`)
+      : (!localMatch
+          ? `<div class="ccs-prompt-empty"><strong>${escapeHtml(HOST_META[extPromptTarget]?.label || extPromptTarget)} 还没有本机提示词</strong><p>保存后将直接写入 ${escapeHtml(targetPaths[extPromptTarget].replace("目标文件 ", ""))}。</p><button class="btn btn-secondary btn-sm" id="btnInitLocalPrompt">+ 创建本机提示词</button></div>`
+          : `<div>
+              <textarea id="localPromptEditor" rows="12" style="font-family:var(--mono);font-size:12.5px;margin-bottom:10px;">${escapeHtml(localMatch.content)}</textarea>
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <button class="btn btn-secondary btn-sm" id="btnImpLocalPrompt">收入当前云端仓库</button>
+                <button class="btn btn-orange btn-sm" id="btnSaveLocalPrompt">保存到本机文件</button>
+              </div>
+            </div>`)}
+  `;
+
+  $("ccsPromptTargetSel")?.addEventListener("change", (e) => { extPromptTarget = e.target.value; renderExtensionsPanel(); });
+  $("btnPromptEmptyAdd")?.addEventListener("click", () => $("btnAddExtItem").click());
+  $("btnInitLocalPrompt")?.addEventListener("click", async () => {
+    try { showToast(await invoke("ext_save_local_prompt", { hostId: extPromptTarget, content: "# 全局提示词\n\n" })); await loadExtensionsPanel(); }
+    catch (e) { showToast(String(e), true); }
+  });
+  $("btnSaveLocalPrompt")?.addEventListener("click", async () => {
+    try { showToast(await invoke("ext_save_local_prompt", { hostId: extPromptTarget, content: $("localPromptEditor").value })); await loadExtensionsPanel(); }
+    catch (e) { showToast(String(e), true); }
+  });
+  $("btnImpLocalPrompt")?.addEventListener("click", async () => {
+    try {
+      showToast(await invoke("ext_save_prompt", { capsuleSlug: extCapsuleSlug, entry: { id: "", title: `${HOST_META[extPromptTarget]?.label || extPromptTarget} 全局提示词`, content: $("localPromptEditor").value, enabled: true, scope: "cloud", target_host: extPromptTarget } }));
+      await loadExtensionsPanel(); await refreshStatus();
+    } catch (e) { showToast(String(e), true); }
+  });
+  card.querySelectorAll("[data-pr-toggle]").forEach((c) => c.addEventListener("change", async () => {
+    showToast(await invoke("ext_toggle_prompt", { capsuleSlug: extCapsuleSlug, id: c.dataset.prToggle, enabled: c.checked }));
+    await refreshStatus();
+  }));
+  card.querySelectorAll("[data-pr-del]").forEach((b) => b.addEventListener("click", async () => {
+    showToast(await invoke("ext_delete_prompt", { capsuleSlug: extCapsuleSlug, id: b.dataset.prDel }));
+    await loadExtensionsPanel(); await refreshStatus();
+  }));
 }
 
-document.querySelectorAll("#extScopeSeg .seg-btn").forEach((b) => b.addEventListener("click", () => {
-  extScope = b.dataset.extScope;
-  document.querySelectorAll("#extScopeSeg .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
-  renderExtensionsPanel();
-}));
 document.querySelectorAll("#extTypeSeg .seg-btn").forEach((b) => b.addEventListener("click", () => {
   extType = b.dataset.extType;
+  extSearchKw = "";
   document.querySelectorAll("#extTypeSeg .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
   renderExtensionsPanel();
 }));
 $("extCapsuleSelect").addEventListener("change", (e) => { extCapsuleSlug = e.target.value; loadExtensionsPanel(); });
-$("extSearchInput").addEventListener("input", renderExtensionsPanel);
+$("btnRefreshExt").addEventListener("click", loadExtensionsPanel);
 
 $("btnAddExtItem").addEventListener("click", () => {
   const b = $("addExtBody");
@@ -1045,7 +1393,7 @@ $("btnSaveExtItem").addEventListener("click", async () => {
   } catch (e) { showToast(String(e), true); }
 });
 
-// ==================== PANEL 7: SESSIONS HISTORY (BIDIRECTIONAL GZIP) ====================
+// ==================== PANEL 7: SESSIONS HISTORY (CC SWITCH 1:1 PARITY) ====================
 async function loadSessionsPanel() {
   if (!invoke) return;
   sessSelected.clear();
@@ -1054,11 +1402,25 @@ async function loadSessionsPanel() {
   $("sessCapsuleSelect").classList.toggle("hidden", isLocal);
   $("sessHostFilter").classList.toggle("hidden", !isLocal);
   try {
-    sessCache = isLocal
-      ? await invoke("sessions_list_local", { hostFilter: $("sessHostFilter").value })
-      : await invoke("sessions_list_cloud", { capsuleSlug: sessCapsuleSlug || null });
+    if (isLocal) {
+      sessAllLocalCache = await invoke("sessions_list_local", { hostFilter: "all" });
+      const cAgy = sessAllLocalCache.filter((s) => s.host === "antigravity").length;
+      const cWb = sessAllLocalCache.filter((s) => s.host === "workbuddy").length;
+      const cCodex = sessAllLocalCache.filter((s) => s.host === "codex").length;
+      const curHost = $("sessHostFilter").value || "antigravity";
+      $("sessHostFilter").innerHTML = `
+        <option value="antigravity" ${curHost === "antigravity" ? "selected" : ""}>Antigravity ${cAgy}</option>
+        <option value="workbuddy" ${curHost === "workbuddy" ? "selected" : ""}>WorkBuddy ${cWb}</option>
+        <option value="codex" ${curHost === "codex" ? "selected" : ""}>Codex ${cCodex}</option>
+        <option value="all" ${curHost === "all" ? "selected" : ""}>全部宿主 ${sessAllLocalCache.length}</option>
+      `;
+      sessCache = curHost === "all" ? sessAllLocalCache : sessAllLocalCache.filter((s) => s.host === curHost);
+    } else {
+      sessCache = await invoke("sessions_list_cloud", { capsuleSlug: sessCapsuleSlug || null });
+    }
+    sessOpenGroups.clear();
     renderSessionsList();
-  } catch (e) { $("sessionsListWrap").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`; }
+  } catch (e) { $("sessionsListWrap").innerHTML = `<div class="muted" style="padding:16px;">${escapeHtml(e)}</div>`; }
 }
 
 function updateSessBatchBar() {
@@ -1067,25 +1429,24 @@ function updateSessBatchBar() {
   $("sessSelectedCount").textContent = `已选 ${n} 条会话`;
 }
 
-function renderSessionRow(s) {
+function renderSessionRow(s, showProjHint) {
   const key = `${s.host}::${s.id}`;
   const isLocal = sessScope === "local";
-  return `<div class="item-row">
-    <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-      ${isLocal ? `<input type="checkbox" class="matrix-chk" data-sess-chk="${escapeHtml(key)}" ${sessSelected.has(key) ? "checked" : ""} />` : ""}
-      <div class="item-main">
-        <div class="item-title">
-          <strong>${escapeHtml(s.title)}</strong>
-          <span class="badge">${escapeHtml(s.host)}</span>
-          ${s.is_orchestrator ? '<span class="badge badge-blue">Orchestrator</span>' : ""}
-        </div>
-        <div class="item-meta">${escapeHtml(s.project_name)} · ${escapeHtml(s.updated_label)} · ${isLocal ? escapeHtml(s.size_human) : `${escapeHtml(s.size_human)} → Gzip ${escapeHtml(s.compressed_human)}`}</div>
-      </div>
+  return `<div class="ccs-sess-row">
+    <div class="ccs-sess-left">
+      ${isLocal ? `<input type="checkbox" class="ccs-chk" data-sess-chk="${escapeHtml(key)}" ${sessSelected.has(key) ? "checked" : ""} />` : ""}
+      <span class="ccs-sess-title" data-sess-preview="${escapeHtml(key)}" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
+      ${showProjHint && s.project_name ? `<span class="badge">${escapeHtml(s.project_name)}</span>` : ""}
+      ${s.is_orchestrator ? '<span class="badge badge-blue">Orchestrator</span>' : ""}
+      ${!isLocal ? `<span class="muted" style="font-size:11px;">Gzip ${escapeHtml(s.compressed_human)}</span>` : ""}
     </div>
-    <div class="item-actions">
-      <button class="btn btn-secondary btn-sm" data-sess-preview="${escapeHtml(key)}">预览</button>
-      ${isLocal ? "" : `<button class="btn btn-primary btn-sm" data-sess-restore="${escapeHtml(key)}">还原到本地</button>`}
-      <button class="btn btn-danger-outline btn-sm" data-sess-del="${escapeHtml(key)}">删除</button>
+    <div class="ccs-sess-right">
+      <div class="ccs-sess-actions">
+        ${isLocal ? "" : `<button class="btn btn-orange btn-sm" data-sess-restore="${escapeHtml(key)}">还原</button>`}
+        <button class="btn btn-ghost btn-sm" data-sess-preview="${escapeHtml(key)}">预览</button>
+        <button class="btn btn-ghost btn-sm" data-sess-del="${escapeHtml(key)}">删除</button>
+      </div>
+      <span class="ccs-sess-time">${escapeHtml(s.updated_label)}</span>
     </div>
   </div>`;
 }
@@ -1095,28 +1456,52 @@ function renderSessionsList() {
   const onlyOrch = $("chkOnlyOrchSess").checked;
   const list = sessCache.filter((s) => {
     if (onlyOrch && !s.is_orchestrator) return false;
-    if (kw && !(s.title + " " + s.project_name + " " + s.id).toLowerCase().includes(kw)) return false;
+    if (kw && !(s.title + " " + s.project_name + " " + s.project_path + " " + s.preview + " " + s.id).toLowerCase().includes(kw)) return false;
     return true;
   });
 
   if (!list.length) {
-    $("sessionsListWrap").innerHTML = `<div class="empty-state"><strong>暂无匹配的${sessScope === "local" ? "本机" : "云端归档"}会话</strong>${sessScope === "cloud" ? "可在「本机记录」勾选聊天记录后一键 Gzip 压缩同步到此仓库。" : "（注：Claude Desktop 对话仅存云端）"}</div>`;
+    $("sessionsListWrap").innerHTML = `<div class="empty-state" style="border:none;"><strong>暂无匹配的${sessScope === "local" ? "本机" : "云端归档"}会话</strong>${sessScope === "cloud" ? "可在「本机记录」勾选聊天记录后一键 Gzip 压缩同步到此仓库。" : "（注：Claude Desktop 对话仅存云端）"}</div>`;
     return;
   }
 
   if (sessGroup === "project") {
     const groups = new Map();
     for (const s of list) {
-      const k = s.project_name || "未知目录";
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(s);
+      const k = `${s.project_name || "未知目录"}||${s.project_path || ""}`;
+      if (!groups.has(k)) groups.set(k, { name: s.project_name || "未知目录", path: s.project_path || "", items: [] });
+      groups.get(k).items.push(s);
     }
-    $("sessionsListWrap").innerHTML = Array.from(groups.entries())
-      .map(([proj, items]) => `<details class="group-folder" open><summary><span>▸ ${escapeHtml(proj)}</span><span class="muted">${items.length} 个会话 · ${escapeHtml(items[0].updated_label)}</span></summary><div class="group-folder-body">${items.map(renderSessionRow).join("")}</div></details>`)
+    const groupArr = Array.from(groups.entries());
+    // Default expand the first project group (or all groups when searching)
+    if (sessOpenGroups.size === 0 && groupArr.length > 0) {
+      sessOpenGroups.add(groupArr[0][0]);
+    }
+    $("sessionsListWrap").innerHTML = groupArr
+      .map(([gkey, g]) => {
+        const isOpen = !!kw || sessOpenGroups.has(gkey);
+        return `<div class="ccs-proj-group">
+          <div class="ccs-proj-head" data-proj-toggle="${escapeHtml(gkey)}">
+            <div class="ccs-proj-left">
+              <span class="ccs-proj-chevron">${isOpen ? "∨" : "›"}</span>
+              <span class="ccs-proj-name">${escapeHtml(g.name)}</span>
+              ${g.path && g.path !== g.name ? `<span class="ccs-proj-path">${escapeHtml(g.path)}</span>` : ""}
+            </div>
+            <span class="ccs-proj-meta">${g.items.length} 个会话 · ${escapeHtml(g.items[0].updated_label)}</span>
+          </div>
+          ${isOpen ? `<div>${g.items.map((s) => renderSessionRow(s, false)).join("")}</div>` : ""}
+        </div>`;
+      })
       .join("");
   } else {
-    $("sessionsListWrap").innerHTML = list.map(renderSessionRow).join("");
+    $("sessionsListWrap").innerHTML = list.map((s) => renderSessionRow(s, true)).join("");
   }
+
+  $("sessionsListWrap").querySelectorAll("[data-proj-toggle]").forEach((el) => el.addEventListener("click", () => {
+    const k = el.dataset.projToggle;
+    if (sessOpenGroups.has(k)) sessOpenGroups.delete(k); else sessOpenGroups.add(k);
+    renderSessionsList();
+  }));
 
   const byKey = new Map(sessCache.map((s) => [`${s.host}::${s.id}`, s]));
   $("sessionsListWrap").querySelectorAll("[data-sess-chk]").forEach((c) => c.addEventListener("change", () => {
@@ -1221,7 +1606,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 // Click backdrop to dismiss non-destructive modals
-["guideModal", "sessionPreviewModal", "providerMarketModal", "addExtModal"].forEach((id) => {
+["guideModal", "sessionPreviewModal", "providerMarketModal", "addExtModal", "capsuleDocModal"].forEach((id) => {
   $(id)?.addEventListener("click", (e) => {
     if (e.target === $(id)) $(id).classList.add("hidden");
   });

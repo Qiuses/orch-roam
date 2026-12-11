@@ -275,32 +275,55 @@
         </details>
       </section>
 
-      <!-- ==================== PANEL 3: REPOS & ACCOUNTS ==================== -->
+      <!-- ==================== PANEL 3: CORE IDENTITY & PROJECT WORKSPACES ==================== -->
       <section id="panel-repos" class="canvas-inner hidden">
         <div class="page-header">
           <div>
-            <h1>仓库与账号</h1>
-            <p>指定 1 个「核心身份库」，其余场景工作区可自由开关是否加入 <code>/orch-all</code>。</p>
+            <h1>身份与项目工作区</h1>
+            <p>顶部单选 1 个生效的「核心身份库」，底部网格勾选启用的「项目工作区」，支持多账号自由混搭。</p>
           </div>
           <div class="page-actions">
-            <button id="btnOpenAddAccount" class="btn btn-primary btn-sm">+ 添加账号 / 仓库</button>
+            <button id="btnOpenAddAccount" class="btn btn-primary btn-sm">+ 添加账号 / 新建仓库</button>
           </div>
         </div>
 
+        <!-- Active Core Identity Selector Card -->
+        <div class="card core-identity-card">
+          <div class="card-title-row" style="margin-bottom:10px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="badge badge-ok">核心身份（人）</span>
+              <h2 style="margin:0;">当前生效核心身份</h2>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button id="btnEditCoreProfile" class="btn btn-secondary btn-sm">编辑身份画像</button>
+            </div>
+          </div>
+          <div class="core-selector-row">
+            <select id="coreIdentitySelect" class="core-select"></select>
+            <div id="coreIdentityMeta" class="muted" style="font-size:12px;"></div>
+          </div>
+          <div id="coreIdentitySummary" class="core-summary-box"></div>
+        </div>
+
+        <!-- Project Workspaces Grid -->
+        <div class="card">
+          <div class="card-title-row">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="badge badge-accent">项目工作区（事）</span>
+              <h2 style="margin:0;">我的项目工作区</h2>
+            </div>
+            <span class="muted">打勾 = 启用并纳入 <code>/orch-all</code> 与主控口令，取消即收起</span>
+          </div>
+          <div id="dashWorkspacesGrid" class="workspace-grid"></div>
+        </div>
+
+        <!-- Connected GitHub Accounts -->
         <div class="card">
           <div class="card-title-row">
             <h2>已登录的 GitHub 账号（仅存内存）</h2>
             <span class="muted">各账号仓库使用独立凭据同步</span>
           </div>
           <div id="accountsList" class="list-rows"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-title-row">
-            <h2>已挂载的个人仓库（核心身份 + 场景工作区）</h2>
-            <span class="muted">自定义 <code>orch-</code> 口令与联动开关自动写入仓库 <code>capsule.json</code></span>
-          </div>
-          <div id="dashCapsulesList" class="list-rows"></div>
         </div>
       </section>
 
@@ -412,72 +435,62 @@
         </div>
       </section>
 
-      <!-- ==================== PANEL 6: EXTENSIONS CENTER (CLOUD / LOCAL) ==================== -->
+      <!-- ==================== PANEL 6: EXTENSIONS CENTER (CC SWITCH STYLE) ==================== -->
       <section id="panel-extensions" class="canvas-inner hidden">
-        <div class="page-header">
-          <div>
-            <h1>扩展中心</h1>
-            <p>统一管理 Skills / MCP / 提示词 / 插件，严格区分「云端（按仓库漫游、登出零残留）」与「本机」。</p>
+        <div class="ccs-page-head">
+          <div style="display:flex;align-items:center;gap:14px;">
+            <div class="segmented" id="extTypeSeg">
+              <button class="seg-btn active" data-ext-type="skills">Skills</button>
+              <button class="seg-btn" data-ext-type="mcps">MCP</button>
+              <button class="seg-btn" data-ext-type="plugins">插件</button>
+              <button class="seg-btn" data-ext-type="prompts">提示词</button>
+            </div>
           </div>
           <div class="page-actions">
-            <div class="segmented" id="extScopeSeg">
-              <button class="seg-btn active" data-ext-scope="cloud">云端仓库</button>
-              <button class="seg-btn" data-ext-scope="local">本机原有</button>
-            </div>
-            <select id="extCapsuleSelect" style="width:190px;"></select>
-            <button id="btnAddExtItem" class="btn btn-primary btn-sm">+ 添加</button>
+            <select id="extCapsuleSelect" title="云端漫游目标仓库" style="width:170px;"></select>
+            <button id="btnRefreshExt" class="btn btn-secondary btn-sm">刷新</button>
+            <button id="btnAddExtItem" class="btn btn-orange btn-sm">+ 添加 Skill</button>
           </div>
         </div>
 
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-          <div class="segmented" id="extTypeSeg">
-            <button class="seg-btn active" data-ext-type="skills">Skills</button>
-            <button class="seg-btn" data-ext-type="mcps">MCP</button>
-            <button class="seg-btn" data-ext-type="prompts">提示词</button>
-            <button class="seg-btn" data-ext-type="plugins">插件</button>
-          </div>
-          <input id="extSearchInput" type="text" placeholder="搜索名称或描述..." style="max-width:260px;" />
-        </div>
-
-        <div class="card" id="extContentCard">加载中...</div>
+        <div id="extContentCard" class="ccs-surface">加载中...</div>
       </section>
 
-      <!-- ==================== PANEL 7: SESSIONS HISTORY (BIDIRECTIONAL GZIP) ==================== -->
+      <!-- ==================== PANEL 7: SESSIONS HISTORY (CC SWITCH STYLE) ==================== -->
       <section id="panel-sessions" class="canvas-inner hidden">
-        <div class="page-header">
-          <div>
-            <h1>会话历史中心</h1>
-            <p>聚合浏览本机与云端聊天记录，支持 Gzip 无损压缩 / 智能瘦身同步到云端，以及一键还原到本地 Harness。</p>
-          </div>
-          <div class="page-actions">
+        <div class="ccs-page-head">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <h1 style="font-size:18px;margin:0;">会话</h1>
             <div class="segmented" id="sessScopeSeg">
               <button class="seg-btn active" data-sess-scope="local">本机记录</button>
               <button class="seg-btn" data-sess-scope="cloud">云端归档</button>
             </div>
-            <select id="sessCapsuleSelect" class="hidden" style="width:190px;"></select>
+            <select id="sessCapsuleSelect" class="hidden" style="width:175px;"></select>
+          </div>
+          <div class="page-actions">
+            <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
+              <input id="chkOnlyOrchSess" type="checkbox" /> 仅 Orchestrator
+            </label>
+            <button id="btnSelectAllSess" class="btn btn-ghost btn-sm">全选</button>
             <button id="btnRefreshSessions" class="btn btn-secondary btn-sm">刷新</button>
           </div>
         </div>
 
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <select id="sessHostFilter" style="width:180px;">
-            <option value="all">全部本地宿主</option>
+        <div class="ccs-sess-toolbar">
+          <select id="sessHostFilter" class="ccs-host-select">
             <option value="antigravity">Antigravity</option>
-            <option value="codex">ChatGPT (Codex)</option>
             <option value="workbuddy">WorkBuddy</option>
+            <option value="codex">Codex</option>
+            <option value="all">全部宿主</option>
           </select>
-          <input id="sessSearchInput" type="text" placeholder="搜索标题、目录、首条消息或会话 ID..." style="flex:1;min-width:200px;" />
-          <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;">
-            <input id="chkOnlyOrchSess" type="checkbox" /> 仅 Orchestrator
-          </label>
-          <button id="btnSelectAllSess" class="btn btn-ghost btn-sm">全选</button>
+          <input id="sessSearchInput" type="text" class="ccs-search" placeholder="搜索标题、目录、首末消息或会话 ID" />
           <div class="segmented" id="sessGroupSeg">
-            <button class="seg-btn active" data-sgroup="time">按时间</button>
-            <button class="seg-btn" data-sgroup="project">按项目</button>
+            <button class="seg-btn" data-sgroup="time">按时间</button>
+            <button class="seg-btn active" data-sgroup="project">按项目</button>
           </div>
         </div>
 
-        <div id="sessionsListWrap" class="list-rows"></div>
+        <div id="sessionsListWrap" class="ccs-sess-container"></div>
 
         <!-- Sticky Batch Sync Bar for Local Sessions -->
         <div id="sessBatchBar" class="batch-bar hidden">
@@ -490,7 +503,7 @@
           </div>
           <div style="display:flex;gap:8px;">
             <button id="btnSyncKeepLocal" class="btn btn-secondary btn-sm">同步云端（保留本地）</button>
-            <button id="btnSyncDelLocal" class="btn btn-primary btn-sm">同步云端并删除本地</button>
+            <button id="btnSyncDelLocal" class="btn btn-orange btn-sm">同步云端并删除本地</button>
           </div>
         </div>
       </section>
@@ -613,6 +626,23 @@
       <div class="modal-foot">
         <button class="btn btn-secondary btn-sm" data-close-modal="addExtModal">取消</button>
         <button id="btnSaveExtItem" class="btn btn-primary btn-sm">保存至云端仓库</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: CAPSULE DOC EDITOR ==================== -->
+  <div id="capsuleDocModal" class="modal-backdrop hidden">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3 id="capDocModalTitle">编辑仓库档案</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="capsuleDocModal">✕</button>
+      </div>
+      <div id="capDocTabs" class="ccs-underline-tabs" style="margin-bottom:12px;"></div>
+      <div id="capDocHint" class="muted" style="font-size:12px;margin-bottom:8px;"></div>
+      <textarea id="capDocTextarea" rows="14" style="font-family:var(--mono);font-size:12.5px;line-height:1.6;"></textarea>
+      <div class="modal-foot">
+        <button class="btn btn-ghost btn-sm" data-close-modal="capsuleDocModal">关闭</button>
+        <button id="btnSaveCapDoc" class="btn btn-orange btn-sm">保存文件</button>
       </div>
     </div>
   </div>

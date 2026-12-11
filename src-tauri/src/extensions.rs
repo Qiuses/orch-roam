@@ -689,3 +689,121 @@ pub fn unmount_all_cloud_extensions() {
         }
     }
 }
+
+/// Toggle any Skill (cloud or local-only) on a target host without forcing cloud import first.
+pub fn toggle_any_skill_host(
+    capsule_dir: &Path,
+    name: &str,
+    host_id: &str,
+    enabled: bool,
+) -> Result<String, String> {
+    let cloud_md = ext_dir(capsule_dir).join("skills").join(name).join("SKILL.md");
+    if cloud_md.is_file() {
+        return toggle_cloud_skill_host(capsule_dir, name, host_id, enabled);
+    }
+    let dst_root = hosts::skill_root_for(host_id)
+        .ok_or_else(|| format!("{} 不支持本地 Skill 目录", host_id))?;
+    let dst_dir = dst_root.join(name);
+    if !enabled {
+        if dst_dir.is_dir() {
+            let _ = fs::remove_dir_all(&dst_dir);
+        }
+        return Ok(format!("已从 {} 移除 Skill「{}」", host_id, name));
+    }
+    // Find an existing local copy from another host
+    for src_h in ["antigravity", "workbuddy", "codex"] {
+        if let Some(src_root) = hosts::skill_root_for(src_h) {
+            let src_md = src_root.join(name).join("SKILL.md");
+            if src_md.is_file() {
+                let raw = fs::read_to_string(&src_md).map_err(|e| e.to_string())?;
+                fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+                fs::write(dst_dir.join("SKILL.md"), raw).map_err(|e| e.to_string())?;
+                return Ok(format!("已将本机 Skill「{}」同步至 {}", name, host_id));
+            }
+        }
+    }
+    Err(format!("未找到 Skill「{}」的源文件", name))
+}
+
+/// Toggle any MCP server (cloud or local-only) on a target host.
+pub fn toggle_any_mcp_host(
+    capsule_dir: &Path,
+    name: &str,
+    host_id: &str,
+    enabled: bool,
+) -> Result<String, String> {
+    let cloud_list: Vec<McpExtItem> = read_json_or(&ext_dir(capsule_dir).join("mcps.json"));
+    if cloud_list.iter().any(|m| m.name == name) {
+        return toggle_cloud_mcp_host(capsule_dir, name, host_id, enabled);
+    }
+    if host_id == "codex" {
+        return Err("Codex 使用 TOML 配置，暂请手动编辑 ~/.codex/config.toml".to_string());
+    }
+    let dst_cfg = hosts::config_path_for(host_id);
+    if !enabled {
+        let mut root_val: Value = fs::read_to_string(&dst_cfg)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({"mcpServers": {}}));
+        if let Some(servers) = root_val.get_mut("mcpServers").and_then(|s| s.as_object_mut()) {
+            servers.remove(name);
+        }
+        if let Some(p) = dst_cfg.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        fs::write(&dst_cfg, serde_json::to_string_pretty(&root_val).unwrap_or_default() + "\n")
+            .map_err(|e| e.to_string())?;
+        return Ok(format!("已从 {} 移除 MCP「{}」", host_id, name));
+    }
+    // Locate MCP entry from any host
+    let mut found_entry: Option<Value> = None;
+    for src_h in ["workbuddy", "antigravity", "claude"] {
+        let cfg = hosts::config_path_for(src_h);
+        if let Ok(raw) = fs::read_to_string(&cfg) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(entry) = v.get("mcpServers").and_then(|m| m.get(name)) {
+                    found_entry = Some(entry.clone());
+                    break;
+                }
+            }
+        }
+    }
+    let Some(entry) = found_entry else {
+        return Err(format!("未找到 MCP「{}」的本机定义", name));
+    };
+    let mut root_val: Value = fs::read_to_string(&dst_cfg)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({"mcpServers": {}}));
+    if root_val.get("mcpServers").and_then(|s| s.as_object()).is_none() {
+        root_val["mcpServers"] = json!({});
+    }
+    if let Some(servers) = root_val.get_mut("mcpServers").and_then(|s| s.as_object_mut()) {
+        servers.insert(name.to_string(), entry);
+    }
+    if let Some(p) = dst_cfg.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    fs::write(&dst_cfg, serde_json::to_string_pretty(&root_val).unwrap_or_default() + "\n")
+        .map_err(|e| e.to_string())?;
+    Ok(format!("已将本机 MCP「{}」同步至 {}", name, host_id))
+}
+
+pub fn local_prompt_path_for(host_id: &str) -> PathBuf {
+    match host_id {
+        "antigravity" => home_dir().join(".gemini/config/AGENTS.md"),
+        "workbuddy" => home_dir().join(".workbuddy/USER.md"),
+        "codex" => home_dir().join(".codex/AGENTS.md"),
+        "claude" => home_dir().join(".claude/CLAUDE.md"),
+        _ => home_dir().join(".gemini/config/AGENTS.md"),
+    }
+}
+
+pub fn save_local_prompt_file(host_id: &str, content: &str) -> Result<String, String> {
+    let p = local_prompt_path_for(host_id);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&p, content).map_err(|e| format!("写入 {} 失败: {}", p.display(), e))?;
+    Ok(format!("已写入 {}", p.display()))
+}
