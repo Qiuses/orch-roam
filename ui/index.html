@@ -71,9 +71,10 @@
           <div class="field">
             <label>没有合适的仓库？一键从空白模板新建私有仓库</label>
             <div class="input-row">
-              <input id="newRepoNameInput" type="text" placeholder="例如：Orchestrator 或 orch-writing" />
+              <input id="newRepoNameInput" aria-label="新仓库名称" aria-describedby="newRepoHint" type="text" placeholder="例如：Orchestrator 或 orch-writing" />
               <button id="btnCreateRepoFromTpl" class="btn btn-secondary btn-sm">新建私有库</button>
             </div>
+            <div id="newRepoHint" role="status" class="muted hidden" style="margin-top:8px"></div>
           </div>
           <div class="field">
             <label>默认启用的桌面主控（挂载后绝不强杀软件，可在工作台按需操作）</label>

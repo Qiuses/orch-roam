@@ -1985,23 +1985,75 @@ $("btnManualPollOAuth").addEventListener("click", () => {
 });
 $("btnCancelOAuth").addEventListener("click", () => { stopOAuthFlow(loginOAuth); $("oauthPendingWrap").classList.add("hidden"); $("oauthIdleWrap").classList.remove("hidden"); });
 
-async function loadLoginOAuthRepos() {
-  $("oauthReposList").innerHTML = `<div class="muted">正在扫描你的个人仓库...</div>`;
-  try {
-    const resp = await invoke("github_discover_repos");
-    loginOAuth.username = resp.username; loginOAuth.repos = resp.repos || [];
-    $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${loginOAuth.repos.length} 个仓库）`;
-    $("oauthReposList").innerHTML = loginOAuth.repos.length
-      ? loginOAuth.repos.map((r) => `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" checked /><div class="item-main"><div class="item-title"><strong>${escapeHtml(r.full_name)}</strong>${r.private ? '<span class="badge">Private</span>' : ""}</div></div></div></label>`).join("")
-      : `<div class="muted">尚未发现名称含 Orchestrator 的仓库，可在下方一键新建。</div>`;
-  } catch (e) { $("oauthReposList").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`; }
+function repoHint(message = "", existing = null) {
+  const hint = $("newRepoHint");
+  hint.replaceChildren(message);
+  hint.classList.toggle("hidden", !message);
+  if (!message) return;
+  function action(label, run) {
+    const button = document.createElement("button");
+    button.className = "btn btn-ghost btn-sm";
+    button.textContent = label;
+    button.onclick = run;
+    hint.append(button);
+  }
+  if (existing) action("选中已有库", () => {
+    const item = Array.from(document.getElementsByName("oauthRepoSelect")).find(i => i.value === existing.clone_url);
+    if (item) { item.checked = true; item.focus(); repoHint(); }
+  });
+  else if (message.includes("同名")) action("刷新列表", () => loadLoginOAuthRepos());
+  action("修改名称", () => $("newRepoNameInput").select());
 }
 
-$("btnRefreshOAuthRepos").addEventListener("click", loadLoginOAuthRepos);
+async function loadLoginOAuthRepos(created = null) {
+  const list = $("oauthReposList");
+  const previous = new Map(Array.from(list.querySelectorAll("input"), i => [i.value, i.checked]));
+  const owner = loginOAuth.username;
+  const oldRepos = loginOAuth.repos || [];
+  const refresh = $("btnRefreshOAuthRepos");
+  const create = $("btnCreateRepoFromTpl");
+  refresh.disabled = create.disabled = true;
+  try {
+    const resp = await invoke("github_discover_repos");
+    const repos = resp.repos || [];
+    // The server filters by name/topic. Keep newly created custom names visible in this session.
+    const extras = owner === resp.username ? oldRepos.filter(r => r.justCreated) : [];
+    if (created?.clone_url && owner === resp.username) extras.unshift({...created, justCreated:true});
+    for (const repo of extras) {
+      if (!repos.some(r => r.clone_url === repo.clone_url)) repos.unshift(repo);
+    }
+    loginOAuth.username = resp.username;
+    loginOAuth.repos = repos;
+    $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${repos.length} 个仓库）`;
+    list.innerHTML = repos.length
+      ? repos.map(r => {
+          const checked = owner !== resp.username || previous.get(r.clone_url) !== false;
+          return `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" ${checked ? "checked" : ""} /><div class="item-main"><div class="item-title"><strong>${escapeHtml(r.full_name)}</strong>${r.private ? '<span class="badge">Private</span>' : ""}</div></div></div></label>`;
+        }).join("")
+      : '<div class="muted">尚未发现匹配的仓库，可在下方新建。</div>';
+    repoHint();
+  } catch (e) {
+    repoHint((created ? "新库已创建，请勿重复提交。" : "") + "列表刷新失败，请重试。" + String(e));
+  } finally { refresh.disabled = create.disabled = false; }
+}
+
+$("newRepoNameInput").addEventListener("input", () => repoHint());
+$("btnRefreshOAuthRepos").addEventListener("click", () => loadLoginOAuthRepos());
 $("btnCreateRepoFromTpl").addEventListener("click", async () => {
-  const btn = $("btnCreateRepoFromTpl"); btn.disabled = true;
-  try { const c = await invoke("github_create_repo", { repoName: $("newRepoNameInput").value.trim() || "Orchestrator" }); $("newRepoNameInput").value = ""; showToast(`已创建私有库：${c.full_name}`); await loadLoginOAuthRepos(); }
-  catch (e) { showToast(String(e), true); } finally { btn.disabled = false; }
+  const btn = $("btnCreateRepoFromTpl");
+  const input = $("newRepoNameInput");
+  const repoName = input.value.trim();
+  if (!repoName) { input.focus(); return repoHint("请输入新仓库名称。"); }
+  const existing = (loginOAuth.repos || []).find(r => r.name.toLowerCase() === repoName.toLowerCase());
+  if (existing) return repoHint("此账号已有同名仓库。", existing);
+  btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = true;
+  try {
+    const c = await invoke("github_create_repo", {repoName});
+    input.value = "";
+    showToast(`已创建私有库：${c.full_name}`);
+    await loadLoginOAuthRepos(c);
+  } catch (e) { repoHint(String(e)); }
+  finally { btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = false; }
 });
 $("btnMountSelectedRepos").addEventListener("click", async () => {
   const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked')).map((i) => i.value);
