@@ -441,6 +441,9 @@ pub fn delegate_to_sub_harness(
     let target = normalize_host(harness_id);
     let host_norm = normalize_host(current_host);
 
+    if harness_id.trim().is_empty() {
+        return Err("缺少委派目标 harness".into());
+    }
     if target == host_norm {
         return Err(format!(
             "防递归保护已拦截：当前主控本身就是 '{}'，禁止自我调用 '{}'！请选择其他可用子 Harness。",
@@ -457,11 +460,16 @@ pub fn delegate_to_sub_harness(
         return Err("prompt 不能为空".to_string());
     }
 
-    let workdir = cwd
+    let requested = cwd
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| orch_home.to_path_buf());
 
+    let workdir = if requested.is_absolute() {
+        requested
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(requested)
+    };
     if !workdir.is_dir() {
         return Err("工作目录不存在，已停止委派。请检查 cwd 或重新挂载仓库。".into());
     }
@@ -630,4 +638,35 @@ fn execute(bin: &Path, args: &[&str], cwd: Option<&Path>, dispatch: &mut Dispatc
         return Err("Codex 缺少原生依赖，请核对该宿主的 Node 架构与 Codex 路径，按原方式修复安装或指定 ORCHROAM_CODEX_BIN。".into());
     }
     Err(format!("exit={:?}\n{}", status.code(), body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_npm_resolves_matching_platform_or_reports_missing_install() {
+        let tmp = std::env::temp_dir().join(crate::jobs::gen_id("orch-cli"));
+        let root = tmp.join("node_modules/@openai/codex");
+        let entry = root.join("bin/codex.js");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "").unwrap();
+        fs::write(root.join("package.json"), json!({
+            "name":"@openai/codex", "version":"1.0.0",
+            "optionalDependencies":{"@openai/codex-darwin-arm64":"1.0.0"}
+        }).to_string()).unwrap();
+        assert!(mac_codex_entry(&entry, true).unwrap_err().contains("原生依赖"));
+        for (pkg, triple, arm) in [("arm64","aarch64",true), ("x64","x86_64",false)] {
+            let dependency = root.join(format!("node_modules/@openai/codex-darwin-{pkg}"));
+            let metadata = dependency.join("package.json");
+            let native = dependency.join(format!("vendor/{triple}-apple-darwin/bin/codex"));
+            fs::create_dir_all(native.parent().unwrap()).unwrap();
+            fs::write(&native, "").unwrap();
+            fs::write(&metadata, "{}").unwrap();
+            assert_eq!(mac_codex_entry(&entry, arm).unwrap(), entry);
+            fs::write(metadata, json!({"version":format!("1.0.0-darwin-{pkg}")}).to_string()).unwrap();
+            assert_eq!(mac_codex_entry(&entry, arm).unwrap(), native.canonicalize().unwrap());
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
 }

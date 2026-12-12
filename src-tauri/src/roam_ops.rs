@@ -1228,6 +1228,19 @@ fn ensure_synced(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Removing the primary .git directory also destroys the linked worktrees'
+// object store, including commits made on a detached HEAD.
+fn check_linked_worktrees(dir: &Path) -> Result<(), String> {
+    let metadata = dir.join(".git/worktrees");
+    match fs::read_dir(&metadata).map(|mut entries| entries.next().is_some()) {
+        Ok(true) => Err(format!(
+            "{} 仍有关联的 Git 工作区。请先取回改动，在委派看板清理已完成任务，再用 git worktree list 核对剩余目录。也可选择保留本机工作副本。", dir.display()
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("无法检查关联工作区: {e}")),
+        _ => Ok(()),
+    }
+}
+
 fn remove_workspace(root: &Path, dir: &Path) -> Result<(), String> {
     if !dir.try_exists().map_err(|e| e.to_string())? && !dir.is_symlink() {
         return Ok(());
@@ -1236,6 +1249,13 @@ fn remove_workspace(root: &Path, dir: &Path) -> Result<(), String> {
         || !dir.canonicalize().map_err(|e| e.to_string())?.starts_with(
             root.canonicalize().map_err(|e| e.to_string())?) {
         return Err(format!("目录不在预期位置，已停止清理：{}", dir.display()));
+    }
+    check_linked_worktrees(dir)?;
+    if dir == root {
+        for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() && !path.is_symlink() { check_linked_worktrees(&path)?; }
+        }
     }
     for attempt in 0..3 {
         match fs::remove_dir_all(dir) {
@@ -1569,6 +1589,12 @@ pub fn leave_guest_multi(
     let root_guest = default_guest_dir();
     let reg = read_capsules_registry(&capsules_file_path());
 
+    if !keep_mcp_and_skill {
+        check_linked_worktrees(&root_guest)?;
+        if let Some(reg) = &reg {
+            for cap in &reg.capsules { check_linked_worktrees(Path::new(&cap.dir))?; }
+        }
+    }
     let mut pushed_count = 0usize;
     if push_to_cloud {
         let entries: Vec<(PathBuf, String)> = if let Some(ref r) = reg {
@@ -1875,6 +1901,11 @@ mod logout_tests {
         fs::create_dir(&other).unwrap();
         assert!(remove_workspace(&guest, &other).is_err());
         assert!(other.exists());
+        let linked = guest.join("capsule/.git/worktrees/job");
+        fs::create_dir_all(&linked).unwrap();
+        assert!(remove_workspace(&guest, &guest).is_err());
+        assert!(linked.exists());
+        fs::remove_dir(&linked).unwrap();
         remove_workspace(&guest, &guest).unwrap();
         assert!(!guest.exists());
         fs::remove_dir_all(dir).unwrap();

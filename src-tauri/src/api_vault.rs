@@ -233,7 +233,20 @@ pub fn call_openai_compatible(
     call_traced(entry, prompt, system_prompt, "orch-roam-ui")
 }
 
-pub fn call_traced(entry: &ApiModelEntry, prompt: &str, system_prompt: Option<&str>, host: &str) -> Result<String, String> {
+pub fn enabled_entry(home: &Path, id: &str) -> Result<ApiModelEntry, String> {
+    let pass = load_ephemeral_passphrase().ok_or("API 模型保险箱未解锁，请先在客户端解锁。")?;
+    load_vault(home, &pass)?.into_iter()
+        .find(|m| m.id == id && m.enabled)
+        .ok_or_else(|| format!("未找到已启用的 API 子模型 '{id}'，请检查可用模型列表。"))
+}
+
+pub fn call_traced(
+    entry: &ApiModelEntry,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    host: &str,
+) -> Result<String, String> {
+    let _activity = crate::jobs::SyncActivity::start(host, &format!("api:{}", entry.id), &entry.model_id);
     let start = std::time::Instant::now();
     let mut tokens = None;
     let result = request(entry, prompt, system_prompt, &mut tokens);

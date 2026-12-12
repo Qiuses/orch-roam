@@ -14,7 +14,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.1</span></div>
+          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.2</span></div>
           <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 跨机漫游</div>
         </div>
       </div>
@@ -119,7 +119,7 @@
         <div class="brand">
           <div class="logo">OR</div>
           <div>
-            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.1</span></div>
+            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.2</span></div>
             <div class="brand-sub" data-i18n="app_sub">跨宿主异步工作台</div>
           </div>
         </div>
@@ -243,7 +243,7 @@
         <div class="page-header">
           <div>
             <h1>委派任务与协作看板</h1>
-            <p>同步委派在返回后显示追踪。异步任务可查看进度、结果与协作留言。</p>
+            <p>同步委派显示当前状态和耗时。异步任务可查看进度、结果与协作留言。</p>
           </div>
           <div class="page-actions">
             <div class="segmented" id="jobsFilterSeg">
@@ -261,7 +261,13 @@
             <h2>调用追踪</h2>
             <span class="muted" id="tracesSummaryTitle"></span>
           </div>
+          <div id="activeCalls" class="list-rows"></div>
           <div id="tracesList" class="list-rows"></div>
+          <details id="timingStats" class="hidden">
+            <summary>按来源、引擎与模型比较耗时</summary>
+            <div id="timingRows"></div>
+            <p class="item-meta">基于最近 60 条追踪。中位数与 P95 仅统计成功调用，少于 20 次时不显示 P95。任务内容可能不同。</p>
+          </details>
           <div class="item-meta trace-note">最近 60 条 · 仅统计经本机 OrchRoam 记录的调用。耗时包含启动和等待，首输出指 CLI 首次写入标准输出。</div>
         </div>
 
@@ -828,7 +834,7 @@
   <!-- ==================== MODAL: HELP & CLOSE GUARD ==================== -->
   <div id="guideModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head"><h3>OrchRoam v5.2.1 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
+      <div class="modal-head"><h3>OrchRoam v5.2.2 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
         <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
         <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>

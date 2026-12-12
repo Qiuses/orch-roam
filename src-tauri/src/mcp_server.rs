@@ -259,6 +259,7 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
         let _ = writeln!(stdout, "{}", resp);
         let _ = stdout.flush();
     }
+    jobs::drain_workers();
 }
 
 fn check_memory_delta(orch_home: &Path, last_seen_ver: &mut u64, current_host: &str) -> Option<String> {
@@ -638,6 +639,7 @@ fn dispatch_sync(home: &Path, host: &str, target: &str, args: &Value, readonly: 
         quick: args["quick"].as_bool().unwrap_or(false),
         ..Default::default()
     };
+    let _activity = jobs::SyncActivity::start(host, &normalize_host(target), model.unwrap_or_default());
     let result = delegate_to_sub_harness(home, host, target, prompt, model, args["cwd"].as_str(), readonly, &mut dispatch);
     jobs::trace_result(host, &normalize_host(target), model.unwrap_or_default(),
         start.elapsed().as_millis() as i64, None, &result, &dispatch);
@@ -816,21 +818,14 @@ fn handle_tool_call(
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             let sys = args.get("system_prompt").and_then(|v| v.as_str());
-            let Some(pass) = api_vault::load_ephemeral_passphrase() else {
-                return text_err("API 模型保险箱未解锁，请先在 OrchRoam 客户端解锁。".to_string());
-            };
-            match api_vault::load_vault(orch_home, &pass) {
-                Ok(models) => {
-                    if let Some(entry) = models.iter().find(|m| m.id == id && m.enabled) {
-                        match api_vault::call_traced(entry, prompt, sys, current_host) {
-                            Ok(reply) => text_ok(reply),
-                            Err(e) => text_err(e),
-                        }
-                    } else {
-                        text_err(format!("未找到已启用的 API 子模型 '{}'，请先调用 orch_list_api_models 查询。", id))
-                    }
+            match api_vault::enabled_entry(orch_home, id) {
+                Ok(entry) => api_vault::call_traced(&entry, prompt, sys, current_host)
+                    .map_or_else(text_err, text_ok),
+                Err(e) => {
+                    jobs::trace_result(current_host, &format!("api:{id}"), "", 0, None,
+                        &Err(e.clone()), &Default::default());
+                    text_err(e)
                 }
-                Err(e) => text_err(e),
             }
         }
         "orch_memory_search" => {
@@ -1081,7 +1076,7 @@ fn handle_tool_call(
             let flow_id = jobs::gen_id("flow");
             let mut errors = vec![];
             let mut group_map: Vec<(String, Vec<String>)> = Vec::new();
-            jobs::post_board_message(&flow_id, &format!("@{}", current_host), "@all", "brief", &format!("启动团队协作目标：{}", goal));
+            jobs::post_board_message(&flow_id, &format!("@{}", current_host), "@all", "brief", &format!("启动团队协作 {}", flow_id));
 
             for st in steps {
                 let role = st.get("role").and_then(|v| v.as_str()).unwrap_or("worker").to_string();
@@ -1106,11 +1101,11 @@ fn handle_tool_call(
                 ) {
                     Err(e) => errors.push(format!("{role}: {e}")),
                     Ok(job) => {
-                    if let Some(existing) = group_map.iter_mut().find(|(g, _)| *g == grp) {
-                        existing.1.push(job.id);
-                    } else {
-                        group_map.push((grp, vec![job.id]));
-                    }
+                        if let Some(existing) = group_map.iter_mut().find(|(g, _)| *g == grp) {
+                            existing.1.push(job.id);
+                        } else {
+                            group_map.push((grp, vec![job.id]));
+                        }
                     }
                 }
             }
@@ -1129,7 +1124,7 @@ fn handle_tool_call(
             }
             let info = serde_json::to_string_pretty(&flow).unwrap_or_default();
             if errors.is_empty() { text_ok(info) } else {
-                text_err(format!("派发未全部成功，请勿重复提交已有任务。{}\\n{}",errors.join("；"), info))
+                text_err(format!("派发未全部成功，请勿重复提交已有任务。{}\n{}", errors.join("；"), info))
             }
         }
         "orch_memory_supersede" => {

@@ -663,3 +663,8 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:f
 #panel-jobs .item-actions, #panel-jobs .card-title-row { flex-wrap: wrap; }
 #panel-jobs .empty-state { padding: 16px; }
 #panel-jobs .trace-note { margin-top: 10px; }
+
+#activeCalls:not(:empty) { margin-bottom: 8px; }
+#timingStats { margin-top: 12px; font-size: 12px; }
+#timingStats summary { cursor: pointer; color: var(--accent); }
+#timingRows { margin-top: 10px; max-height: 190px; overflow-y: auto; overflow-wrap: anywhere; }

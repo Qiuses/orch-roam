@@ -27,6 +27,7 @@ function fixture() {
     if (command === "open_recovery_folder") state.opened = true;
     if (command === "jobs_snapshot") return {
       jobs:[{id:"job-a",prompt:"hello",role:"writer",status:"failed",target:"codex",error:"<script>"}],
+      active_calls:[{target:"codex",source:"antigravity",started_at_ms:Date.now()}],
       traces:[{target:"antigravity",source:"workbuddy",kind:"sync",model:"test",ok:false,
         duration_ms:6210,est_tokens:null,summary:"<b>oops</b>"}],
       warnings:["追踪有 1 条记录无法解析"], total_calls:1, unknown_usage:1, total_tokens_est:0
@@ -57,7 +58,9 @@ async function exercise() {
     await step(() => visible("btnResumeSync"), "resume banner");
     document.querySelector('[data-tab="jobs"]').click();
     await step(() => el("tracesList").textContent.includes("workbuddy → antigravity"), "trace route");
-    if (el("tracesList").querySelector("b") || !el("tracesList").textContent.includes("6.21 s") ||
+    if (!el("activeCalls").textContent.includes("同步等待中") ||
+        !el("timingRows").textContent.includes("成功 0/1") ||
+        el("tracesList").querySelector("b") || !el("tracesList").textContent.includes("6.21 s") ||
         !el("tracesSummaryTitle").textContent.includes("未知") || !visible("jobsWarning")) throw Error("trace details");
     document.querySelector('[data-jfilter="all"]').click();
     const output = () => el("jobsList").querySelector("details");

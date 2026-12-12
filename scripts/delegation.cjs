@@ -73,6 +73,7 @@ const watchdog = setTimeout(()=>{proc?.kill(); throw Error("MCP timeout");},3000
       "--ephemeral","-c",'model_reasoning_effort="low"',"--",prompt]);
     const snap = await snapshot();
     assert.equal(snap.total_calls,5);
+    assert.deepEqual(snap.active_calls,[]);
     assert.equal(snap.jobs.length,0);
     assert.equal(snap.traces.filter(t=>!t.ok).length,2);
     assert.equal(snap.traces.at(-1).source,"codex");
@@ -81,6 +82,10 @@ const watchdog = setTimeout(()=>{proc?.kill(); throw Error("MCP timeout");},3000
     assert.equal(snap.traces[0].est_tokens,null);
     assert.ok(snap.traces[0].first_output_ms >= 0);
     assert.ok(!JSON.stringify(snap.traces).includes("PRIVATE_"));
+    await call("orch_call_api_model",{id:"locked",prompt},true);
+    const apiJob = JSON.parse(await call("orch_job_spawn",{target:"api:locked",prompt}));
+    assert.equal((await finish(apiJob.id)).status,"failed");
+    assert.equal((await snapshot()).traces.filter(t=>t.target==="api:locked").length,2);
     const job = JSON.parse(await call("orch_job_spawn",{harness:"antigravity",prompt}));
     assert.equal((await finish(job.id)).status,"done");
     assert.equal((await snapshot()).traces.filter(t=>t.id===job.id).length,1);
@@ -112,6 +117,13 @@ const watchdog = setTimeout(()=>{proc?.kill(); throw Error("MCP timeout");},3000
     await sleep(150);
     await call("orch_job_cancel",{job_id:slow.id});
     assert.equal((await finish(slow.id)).status,"cancelled");
+    const last = JSON.parse(await call("orch_job_spawn",{target:"codex",prompt:"finish on EOF"}));
+    await stop();
+    start("workbuddy");
+    assert.equal((await finish(last.id)).status,"done");
+    const orphan = {...last,id:"job-abandoned",status:"running",supervised:true};
+    fs.writeFileSync(path.join(data,"jobs",orphan.id+".json"),JSON.stringify(orphan));
+    assert.equal((await finish(orphan.id)).status,"interrupted");
     const previous = await snapshot();
     await stop();
     fs.appendFileSync(path.join(data,"traces.jsonl"),"{bad\n");

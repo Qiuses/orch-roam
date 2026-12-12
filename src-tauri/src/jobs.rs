@@ -36,7 +36,9 @@ pub struct JobRecord {
     #[serde(default)]
     pub quick: bool,
     pub readonly: bool,
-    /// "running" | "done" | "failed" | "cancelled"
+    #[serde(default)]
+    pub supervised: bool,
+    /// running, cancelling, interrupted, done, failed or cancelled
     pub status: String,
     pub started_at_ms: i64,
     pub updated_at_ms: i64,
@@ -117,6 +119,7 @@ pub struct JobsBoardSnapshot {
     pub total_calls: usize,
     pub unknown_usage: usize,
     pub warnings: Vec<String>,
+    pub active_calls: Vec<LiveCall>,
 }
 
 fn now_ms() -> i64 {
@@ -157,6 +160,95 @@ fn ensure_dirs() {
     let _ = fs::create_dir_all(flows_dir());
 }
 
+// Cross-process liveness. The OS releases the lock even if a host kills the
+// MCP process. Never infer completion (or retry a write) from elapsed time.
+struct Lease {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl Lease {
+    fn start(id: &str) -> Result<Self, String> {
+        let path = jobs_root().join(format!("{id}.lock"));
+        let file = OpenOptions::new().create_new(true).write(true).open(&path)
+            .map_err(|e| format!("无法登记调用状态: {e}"))?;
+        file.lock_exclusive().map_err(|e| e.to_string())?;
+        Ok(Self { path, _file: file })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn worker_gone(id: &str) -> bool {
+    let path = jobs_root().join(format!("{id}.lock"));
+    match OpenOptions::new().write(true).open(&path) {
+        Ok(f) => f.try_lock_exclusive().is_ok(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveCall {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub model: String,
+    pub started_at_ms: i64,
+}
+
+pub struct SyncActivity {
+    _lease: Lease,
+    path: PathBuf,
+}
+
+impl SyncActivity {
+    pub fn start(host: &str, target: &str, model: &str) -> Option<Self> {
+        ensure_dirs();
+        let id = gen_id("sync");
+        let lease = Lease::start(&id).ok()?;
+        let path = jobs_root().join("active").join(format!("{id}.json"));
+        let call = LiveCall {
+            id, source: host.into(), target: target.into(), model: model.into(), started_at_ms: now_ms(),
+        };
+        atomic_write(&path, &serde_json::to_string(&call).ok()?).ok()?;
+        Some(Self { _lease: lease, path })
+    }
+}
+
+impl Drop for SyncActivity {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn live_calls(warnings: &mut Vec<String>) -> Vec<LiveCall> {
+    let mut active = vec![];
+    let dir = jobs_root().join("active");
+    if !dir.exists() { return active; }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        warnings.push("无法读取正在进行的同步调用".into());
+        return active;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if !id.starts_with("sync-") || path.extension().is_none_or(|x| x != "json") { continue; }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        if worker_gone(id) {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(jobs_root().join(format!("{id}.lock")));
+        } else if let Ok(call) = serde_json::from_slice(&bytes) {
+            active.push(call);
+        }
+    }
+    active.sort_by_key(|c: &LiveCall| std::cmp::Reverse(c.started_at_ms));
+    active
+}
+
 fn job_lock() -> Result<fs::File, String> {
     let file = OpenOptions::new().create(true).write(true).truncate(false)
         .open(jobs_root().join(".jobs.lock")).map_err(|e| e.to_string())?;
@@ -180,6 +272,15 @@ pub fn load_job(job_id: &str) -> Option<JobRecord> {
     let raw = fs::read_to_string(jobs_dir().join(format!("{}.json", job_id))).ok()?;
     let mut job: JobRecord = serde_json::from_str(&raw).ok()?;
     if job.id != job_id { return None; }
+    if job.supervised && matches!(job.status.as_str(), "running" | "cancelling") && worker_gone(job_id) {
+        // Completion may have been published between our first read and the lock probe.
+        let raw = fs::read_to_string(jobs_dir().join(format!("{}.json", job_id))).ok()?;
+        job = serde_json::from_str(&raw).ok()?;
+        if matches!(job.status.as_str(), "running" | "cancelling") {
+            job.status = "interrupted".into();
+            job.error = "主控进程已退出或任务结果保存失败。外部进程可能仍在执行，请先核对结果，避免重复写入。".into();
+        }
+    }
     if job.status == "running" {
         let elapsed = now_ms() - job.updated_at_ms;
         job.duration_ms = now_ms() - job.started_at_ms;
@@ -278,16 +379,28 @@ fn create_worktree(cwd: &Path, id: &str) -> Result<(PathBuf, String), String> {
 // worktree with the original HEAD, including no ignored/untracked work products.
 fn release_clean_tree(job: &JobRecord) -> bool {
     let Some(wt) = job.worktree_path.as_deref().map(Path::new) else { return true };
-    if !wt.try_exists().is_ok_and(|exists| !exists) {
-        let Some(base) = job.base_commit.as_deref() else { return false };
-        if wt != std::env::temp_dir().join(format!("orch-wt-{}", job.id))
-            || git_text(wt, &["rev-parse","HEAD"]).as_deref() != Some(base)
-            || git_text(wt, &["status","--porcelain","--ignored","--untracked-files=all"]).as_deref() != Some("")
-        { return false; }
-        return Command::new("git").current_dir(&job.cwd)
-            .args(["worktree","remove"]).arg(wt).output().is_ok_and(|o| o.status.success());
+    match wt.try_exists() {
+        Ok(false) => return true,
+        Err(_) => return false,
+        Ok(true) => {}
     }
-    true
+    let Some(base) = job.base_commit.as_deref() else { return false };
+    if wt != std::env::temp_dir().join(format!("orch-wt-{}", job.id))
+        || git_text(wt, &["rev-parse", "HEAD"]).as_deref() != Some(base)
+        || git_text(wt, &["status", "--porcelain", "--ignored", "--untracked-files=all"]).as_deref() != Some("")
+    {
+        return false;
+    }
+    Command::new("git").current_dir(&job.cwd)
+        .args(["worktree", "remove"]).arg(wt).output().is_ok_and(|o| o.status.success())
+}
+
+static WORKERS: std::sync::Mutex<Vec<thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+// A graceful stdio EOF should not discard the results of acknowledged jobs.
+pub fn drain_workers() {
+    let workers = std::mem::take(&mut *WORKERS.lock().unwrap_or_else(|e| e.into_inner()));
+    for worker in workers { let _ = worker.join(); }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -310,13 +423,16 @@ pub fn spawn_async_job(
     }
     ensure_dirs();
     let job_id = gen_id("job");
+    let lease = Lease::start(&job_id)?;
     let started = now_ms();
     let effective_cwd = cwd
-        .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| orch_home.to_string_lossy().to_string());
 
     if target.trim().is_empty() { return Err("请指定委派目标 target".into()); }
+    if quick && (!readonly || harnesses::normalize_host(&target) != "codex") {
+        return Err("quick 仅适用于 Codex 只读委派".into());
+    }
     let (worktree, base_commit) = if isolate_workspace && !readonly {
         match create_worktree(Path::new(&effective_cwd), &job_id) {
             Ok((wt, base)) => (Some(wt), Some(base)),
@@ -348,6 +464,7 @@ pub fn spawn_async_job(
         readonly,
         base_commit,
         quick,
+        supervised: true,
         status: "running".to_string(),
         started_at_ms: started,
         updated_at_ms: started,
@@ -369,10 +486,9 @@ pub fn spawn_async_job(
         &role_label,
         "brief",
         &format!(
-            "派发任务给 {}（{}）：{}",
-            target,
-            if worktree.is_some() { "独立 worktree" } else if readonly { "只读" } else { "读写" },
-            prompt.chars().take(180).collect::<String>()
+            "派发任务 {} 给 {}（{}）",
+            job.id, target,
+            if worktree.is_some() { "独立 worktree" } else if readonly { "只读" } else { "读写" }
         ),
     );
 
@@ -382,27 +498,18 @@ pub fn spawn_async_job(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| effective_cwd.clone());
 
-    thread::spawn(move || {
+    let worker = thread::spawn(move || {
+        let _lease = lease;
         let mut dispatch = harnesses::Dispatch { job_id: Some(&bg_job.id), quick, ..Default::default() };
         let mut tokens = None;
         let mut actual_model = bg_job.model.clone();
         let res = if cancel_requested(&bg_job.id) {
             Err("用户取消".to_owned())
         } else if let Some(api_id) = bg_job.target.strip_prefix("api:") {
-            match api_vault::load_ephemeral_passphrase() {
-                Some(pass) => match api_vault::load_vault(&orch_home, &pass) {
-                    Ok(models) => {
-                        if let Some(entry) = models.iter().find(|m| m.id == api_id && m.enabled) {
-                            actual_model = entry.model_id.clone();
-                            api_vault::request(entry, &bg_job.prompt, None, &mut tokens)
-                        } else {
-                            Err(format!("未找到已启用的 API 子模型 '{}'", api_id))
-                        }
-                    }
-                    Err(e) => Err(e),
-                },
-                None => Err("API 保险箱未解锁，无法后台调用 API 模型".to_string()),
-            }
+            api_vault::enabled_entry(&orch_home, api_id).and_then(|entry| {
+                actual_model = entry.model_id.clone();
+                api_vault::request(&entry, &bg_job.prompt, None, &mut tokens)
+            })
         } else {
             harnesses::delegate_to_sub_harness(
                 &orch_home,
@@ -456,6 +563,9 @@ pub fn spawn_async_job(
         post_board_message(latest.flow_id.as_deref().unwrap_or(""), &latest.role,
             &format!("@{}", current_host), kind, &format!("{} {}（{:.1}s）", latest.id, summary, dur as f64 / 1000.0));
     });
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    workers.retain(|w| !w.is_finished());
+    workers.push(worker);
     Ok(job)
 }
 
@@ -516,10 +626,14 @@ pub fn clear_finished_jobs() -> usize {
             let p = e.path();
             if p.extension().is_none_or(|x| x != "json") { continue; }
             let Some(job) = p.file_stem().and_then(|s| s.to_str()).and_then(load_job) else { continue };
-            if matches!(job.status.as_str(), "done" | "failed" | "cancelled")
-                && !(job.status == "cancelled" && job.worktree_path.is_some())
+            if matches!(job.status.as_str(), "done" | "failed" | "cancelled" | "interrupted")
+                && !(matches!(job.status.as_str(), "cancelled" | "interrupted") && job.worktree_path.as_ref().is_some_and(|p| Path::new(p).exists()))
                 && release_clean_tree(&job) && fs::remove_file(p).is_ok()
-            { removed += 1; }
+            {
+                let _ = fs::remove_file(jobs_root().join(format!("{}.lock",job.id)));
+                let _ = fs::remove_file(jobs_dir().join(format!("{}.cancel",job.id)));
+                removed += 1;
+            }
         }
     }
     removed
@@ -561,6 +675,7 @@ fn read_records<T>(dir: PathBuf, label: &str, warnings: &mut Vec<String>, load: 
 pub fn snapshot_board() -> JobsBoardSnapshot {
     ensure_dirs();
     let mut warnings = vec![];
+    let active_calls = live_calls(&mut warnings);
     let mut jobs = read_records(jobs_dir(), "任务", &mut warnings, |p| load_job(p.file_stem()?.to_str()?));
     jobs.sort_by_key(|j| std::cmp::Reverse(j.started_at_ms));
     let running = |j: &JobRecord| matches!(j.status.as_str(), "running" | "cancelling");
@@ -581,6 +696,7 @@ pub fn snapshot_board() -> JobsBoardSnapshot {
     traces.reverse();
     traces.truncate(60);
     JobsBoardSnapshot {
+        active_calls,
         warnings,
         unknown_usage,
         jobs,
@@ -590,5 +706,37 @@ pub fn snapshot_board() -> JobsBoardSnapshot {
         running_count,
         total_tokens_est,
         total_calls,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_requires_clean_tree_and_unchanged_head() {
+        let id = gen_id("job");
+        let repo = std::env::temp_dir().join(format!("orch-test-{id}"));
+        fs::create_dir(&repo).unwrap();
+        git_text(&repo, &["init", "-q"]).unwrap();
+        let commit = ["-c", "user.name=fixture", "-c", "user.email=test@example.org",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"];
+        git_text(&repo, &commit).unwrap();
+        let (wt, base) = create_worktree(&repo, &id).unwrap();
+        let job: JobRecord = serde_json::from_value(serde_json::json!({
+            "id":id, "cwd":repo, "worktree_path":wt, "base_commit":base, "readonly":false,
+            "prompt":"test", "target":"fixture", "started_at_ms":0, "updated_at_ms":0, "status":"done"
+        })).unwrap();
+        fs::write(wt.join("file"), "pending").unwrap();
+        assert!(!release_clean_tree(&job));
+        git_text(&wt, &["add", "file"]).unwrap();
+        assert!(!release_clean_tree(&job));
+        git_text(&wt, &commit).unwrap();
+        assert!(!release_clean_tree(&job));
+        assert_eq!(fs::read_to_string(wt.join("file")).unwrap(), "pending");
+        git_text(&wt, &["checkout", "--detach", &base]).unwrap();
+        assert!(release_clean_tree(&job));
+        assert!(!wt.exists());
+        fs::remove_dir_all(repo).unwrap();
     }
 }

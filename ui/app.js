@@ -498,28 +498,52 @@ function boardWarning(message) {
 function boardUsage(snap) {
   const total = snap.total_calls || 0;
   const unknown = snap.unknown_usage || 0;
-  if (!total) return "暂无调用";
+  if (!total) return snap.active_calls?.length ? "等待结果" : "暂无已结束调用";
   if (unknown === total) return `${total} 次 · 用量未知`;
   return `${total} 次 · ~${snap.total_tokens_est} tok${unknown ? "（另有 " + unknown + " 次未知）" : ""}`;
 }
 
 async function loadJobsBoard(silent = false) {
   if (!invoke) return;
+  const seq = ++boardRequest;
   try {
-    const seq = ++boardRequest;
     const snapshot = await invoke("jobs_snapshot");
     if (seq !== boardRequest || !statusData?.mounted) return;
     jobsSnap = snapshot;
     boardWarning((snapshot.warnings || []).join(" · "));
-    const runCnt = jobsSnap.running_count || 0;
+    const runCnt = (jobsSnap.running_count || 0) + (jobsSnap.active_calls || []).length;
     $("navBadgeJobs").classList.toggle("hidden", runCnt === 0);
     $("navBadgeJobs").textContent = String(runCnt);
     $("sidebarUsageVal").textContent = boardUsage(jobsSnap);
     if (currentTab === "jobs" || !silent) renderJobsBoard();
   } catch (e) {
+    if (seq !== boardRequest || !statusData?.mounted) return;
     boardWarning("看板刷新失败，当前内容可能已过期。请检查数据目录权限后刷新。");
     if (!silent) showToast("加载任务板失败：" + e, true);
   }
+}
+
+function renderTimings(traces) {
+  const groups = new Map();
+  for (const t of traces) {
+    if (!["sync", "async"].includes(t.kind)) continue;
+    const key = JSON.stringify([t.source, t.target, t.model, t.quick, t.kind]);
+    if (!groups.has(key)) groups.set(key, {t, success:[], total:0});
+    const group = groups.get(key);
+    group.total++;
+    if (t.ok) group.success.push(t.duration_ms);
+  }
+  const seconds = ms => (ms / 1000).toFixed(2) + " s";
+  $("timingStats").classList.toggle("hidden", !groups.size);
+  $("timingRows").innerHTML = Array.from(groups.values(), ({t, success, total}) => {
+    success.sort((a,b) => a-b);
+    const n = success.length;
+    const median = (success[Math.floor((n-1)/2)] + success[Math.floor(n/2)]) / 2;
+    const stats = [`成功 ${n}/${total}`, n ? "中位数 " + seconds(median) : "",
+      n >= 20 ? "P95 " + seconds(success[Math.ceil(.95*n)-1]) : ""].filter(Boolean);
+    const label = `${t.source} → ${t.target} · ${t.model || "default"} · ${t.kind === "async" ? "异步" : "同步"}${t.quick ? " · 轻量" : ""}`;
+    return `<div class="card-title-row"><span>${escapeHtml(label)}</span><span>${stats.join(" · ")}</span></div>`;
+  }).join("");
 }
 
 function renderJobsBoard() {
@@ -572,6 +596,7 @@ function renderJobsBoard() {
     $("jobsList").innerHTML = list
       .map((j) => {
         const badge =
+          j.status === "interrupted" ? `<span class="badge badge-red">连接中断 · 结果待核对</span>` :
           j.stalled ? `<span class="badge badge-red">已超过 3 分钟</span>` :
           j.status === "running" ? `<span class="badge badge-blue">运行中</span>` :
           j.status === "done" ? `<span class="badge badge-green">已完成</span>` :
@@ -629,6 +654,12 @@ function renderJobsBoard() {
 
   // Traces
   const traces = jobsSnap.traces || [];
+  renderTimings(traces);
+  const live = jobsSnap.active_calls || [];
+  $("activeCalls").innerHTML = live.map(t => `<div class="item-row">
+    <div class="item-title"><span class="badge badge-blue">同步等待中</span>
+    ${escapeHtml(t.source)} → ${escapeHtml(t.target)} <span class="muted">${escapeHtml(t.model || "默认模型")}</span></div>
+    <span>${Math.max(0, Math.floor((Date.now()-t.started_at_ms)/1000))} s</span></div>`).join("");
   $("tracesList").innerHTML = traces.length ? traces.map(t => {
     const kind = {sync:"同步", async:"异步", memory:"记忆"}[t.kind] || "历史";
     const route = (t.source ? t.source + " → " : "") + t.target;
@@ -641,7 +672,7 @@ function renderJobsBoard() {
       <span class="badge">${escapeHtml(kind)}${t.quick ? " · 轻量" : ""}</span>
       <span class="elapsed">${(t.duration_ms / 1000).toFixed(2)} s</span></div>
       <div class="item-meta">${escapeHtml(timing.join(" · "))}</div></div></div>`;
-  }).join("") : '<div class="muted">暂无追踪记录。通过 OrchRoam 委派后，成功或失败的调用都会显示在这里。</div>';
+  }).join("") : live.length ? "" : '<div class="muted">暂无追踪记录。通过 OrchRoam 委派后，成功或失败的调用都会显示在这里。</div>';
 }
 
 document.querySelectorAll("#jobsFilterSeg .seg-btn").forEach((b) => {
