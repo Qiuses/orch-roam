@@ -177,7 +177,7 @@
 
       <div class="sidebar-footer">
         <div class="usage-mini">
-          <span data-i18n="usage_label">本次追踪</span>
+          <span data-i18n="usage_label">本机追踪</span>
           <span id="sidebarUsageVal">0 次 · ~0 tok</span>
         </div>
         <button id="btnOpenGuideSide" class="nav-item" style="padding:6px 10px;">
@@ -219,6 +219,7 @@
             <span class="muted">身份口令 + 本机已就绪点对点子引擎</span>
           </div>
           <div id="quickCmdGrid" class="cmd-grid"></div>
+          <p class="item-meta">短任务交给当前主控。需要独立审查时点名子引擎，互不依赖的任务可用 /orch-flow 并行处理。派单后在「委派任务」查看结果。</p>
         </div>
 
         <div class="health-strip">
@@ -242,16 +243,26 @@
         <div class="page-header">
           <div>
             <h1>委派任务与协作看板</h1>
-            <p>实时监控跨宿主异步派发、Swarm 分组进度、共享协作留言板与调用追踪。</p>
+            <p>同步委派在返回后显示追踪。异步任务可查看进度、结果与协作留言。</p>
           </div>
           <div class="page-actions">
             <div class="segmented" id="jobsFilterSeg">
               <button class="seg-btn active" data-jfilter="running">运行中 <span id="jobsRunCnt">0</span></button>
-              <button class="seg-btn" data-jfilter="all">全部 <span id="jobsAllCnt">0</span></button>
+              <button class="seg-btn" data-jfilter="all">近期 <span id="jobsAllCnt">0</span></button>
             </div>
             <button id="btnClearJobs" class="btn btn-secondary btn-sm">清理已完成</button>
             <button id="btnRefreshJobs" class="btn btn-secondary btn-sm">刷新</button>
           </div>
+        </div>
+
+        <div id="jobsWarning" class="hidden" role="alert"></div>
+        <div class="card">
+          <div class="card-title-row">
+            <h2>调用追踪</h2>
+            <span class="muted" id="tracesSummaryTitle"></span>
+          </div>
+          <div id="tracesList" class="list-rows"></div>
+          <div class="item-meta trace-note">最近 60 条 · 仅统计经本机 OrchRoam 记录的调用。耗时包含启动和等待，首输出指 CLI 首次写入标准输出。</div>
         </div>
 
         <!-- Swarm Overview (Goal + Work Groups) -->
@@ -267,7 +278,7 @@
         <div class="card">
           <div class="card-title-row">
             <h2>异步委派任务</h2>
-            <span class="muted">超时 3 分钟自动预警，支持一键换引擎/模型续跑</span>
+            <span class="muted">超过 3 分钟提示检查 · 保留未取回的隔离改动</span>
           </div>
           <div id="jobsList" class="list-rows"></div>
         </div>
@@ -281,11 +292,6 @@
           <div id="boardFeed" class="board-feed"></div>
         </div>
 
-        <!-- Request Trace & Token Telemetry -->
-        <details class="advanced-details">
-          <summary id="tracesSummaryTitle">调用追踪与用量明细（0 次调用 · ~0 tokens）</summary>
-          <div id="tracesList" class="list-rows"></div>
-        </details>
       </section>
 
       <!-- ==================== PANEL 3: CORE IDENTITY & PROJECT WORKSPACES ==================== -->

@@ -1733,6 +1733,18 @@ pub fn run_environment_doctor() -> Vec<DoctorCheckItem> {
         fix_action: if cap_count > 0 { "rebuild_index".to_string() } else { String::new() },
     });
 
+    let codex = crate::harnesses::codex_binary();
+    items.push(DoctorCheckItem {
+        id: "codex_path".into(),
+        label: "Codex CLI 路径与原生依赖".into(),
+        status: if codex.is_ok() { "ok" } else { "warn" }.into(),
+        detail: match codex {
+            Ok(path) => format!("{} · 桌面进程 {} · 仅检查安装路径，宿主环境可能不同", path.display(), std::env::consts::ARCH),
+            Err(e) => e,
+        },
+        fix_action: String::new(),
+    });
+
     // Check mounted hosts + Skill YAML frontmatter validity
     let all_hosts = hosts::discover_hosts();
     let mounted_hosts: Vec<_> = all_hosts.iter().filter(|h| h.mounted).collect();

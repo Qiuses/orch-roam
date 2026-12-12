@@ -230,8 +230,20 @@ pub fn call_openai_compatible(
     prompt: &str,
     system_prompt: Option<&str>,
 ) -> Result<String, String> {
+    call_traced(entry, prompt, system_prompt, "orch-roam-ui")
+}
+
+pub fn call_traced(entry: &ApiModelEntry, prompt: &str, system_prompt: Option<&str>, host: &str) -> Result<String, String> {
+    let start = std::time::Instant::now();
+    let mut tokens = None;
+    let result = request(entry, prompt, system_prompt, &mut tokens);
+    crate::jobs::trace_result(host, &format!("api:{}", entry.id), &entry.model_id,
+        start.elapsed().as_millis() as i64, tokens, &result, &Default::default());
+    result
+}
+
+pub fn request(entry: &ApiModelEntry, prompt: &str, system_prompt: Option<&str>, tokens: &mut Option<u64>) -> Result<String, String> {
     let base = entry.base_url.trim().trim_end_matches('/');
-    let started = std::time::Instant::now();
 
     if entry.protocol == "anthropic" {
         let url = if base.ends_with("/messages") {
@@ -267,21 +279,9 @@ pub fn call_openai_compatible(
             .and_then(|t| t.as_str())
             .unwrap_or("")
             .to_string();
-        let toks = val
-            .get("usage")
-            .map(|u| {
-                u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
-                    + u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0)
-            })
-            .unwrap_or(((prompt.len() + text.len()) / 3) as u64);
-        crate::jobs::record_trace(
-            &format!("api:{}", entry.id),
-            &entry.model_id,
-            started.elapsed().as_millis() as i64,
-            toks,
-            true,
-            &text,
-        );
+        *tokens = val.get("usage").and_then(|u| {
+            Some(u.get("input_tokens")?.as_u64()? + u.get("output_tokens")?.as_u64()?)
+        });
         return Ok(text);
     }
 
@@ -335,19 +335,7 @@ pub fn call_openai_compatible(
         serde_json::to_string_pretty(&val).unwrap_or_default()
     };
 
-    let toks = val
-        .get("usage")
-        .and_then(|u| u.get("total_tokens"))
-        .and_then(|t| t.as_u64())
-        .unwrap_or(((prompt.len() + reply_str.len()) / 3) as u64);
-    crate::jobs::record_trace(
-        &format!("api:{}", entry.id),
-        &entry.model_id,
-        started.elapsed().as_millis() as i64,
-        toks,
-        true,
-        &reply_str,
-    );
+    *tokens = val.get("usage").and_then(|u| u.get("total_tokens")).and_then(Value::as_u64);
     Ok(reply_str)
 }
 
