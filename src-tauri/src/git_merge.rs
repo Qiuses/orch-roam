@@ -15,14 +15,17 @@ fn tree(root: &Path, rev: &str) -> Result<Tree, String> {
     }).collect()
 }
 
-struct Index(PathBuf);
+struct Index {
+    root: PathBuf,
+    relative: PathBuf,
+}
 impl Drop for Index {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+    fn drop(&mut self) { let _ = fs::remove_file(self.root.join(&self.relative)); }
 }
 
 impl Index {
     fn run(&self, root: &Path, args: &[&str], input: &[u8]) -> Result<String, String> {
-        let mut child = Command::new("git").current_dir(root).env("GIT_INDEX_FILE", &self.0)
+        let mut child = Command::new("git").current_dir(root).env("GIT_INDEX_FILE", &self.relative)
             .args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| e.to_string())?;
         let written = child.stdin.take().unwrap().write_all(input);
@@ -45,8 +48,13 @@ pub fn reconcile(root: &Path, token: &str) -> Result<(), String> {
         return Err("无法确定唯一的分歧起点".into());
     }
     let (b, l, r) = (tree(root, bases.trim())?, tree(root, local)?, tree(root, remote)?);
-    let index = Index(root.canonicalize().map_err(|e| e.to_string())?.join(".git")
-        .join(format!("orch-merge-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0))));
+    // Git runs in root. A relative index avoids Windows verbatim path prefixes
+    // produced by canonicalize(), which Git for Windows rejects when locking.
+    let index = Index {
+        root: root.to_path_buf(),
+        relative: PathBuf::from(".git").join(format!("orch-merge-{}-{}",
+            std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0))),
+    };
     index.run(root, &["read-tree", remote], &[])?;
     let read = |t: &Tree, path: &str| match t.get(path) {
         None => Ok(String::new()),
