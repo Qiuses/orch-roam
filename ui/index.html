@@ -15,7 +15,7 @@
         <div class="logo">OR</div>
         <div>
           <div class="brand-name">OrchRoam <span class="brand-ver">v5.0</span></div>
-          <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 零残留跨机漫游</div>
+          <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 跨机漫游</div>
         </div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
@@ -27,7 +27,7 @@
     <main class="login-center">
       <div class="login-hero">
         <h1 data-i18n="login_title">连接你的个人记忆库</h1>
-        <p data-i18n="login_sub">一键登录 GitHub 自动连接全部个人仓库，零残留接入各大桌面 AI 软件。</p>
+        <p data-i18n="login_sub">一键登录 GitHub 自动连接全部个人仓库，按需接入各大桌面 AI 软件。</p>
       </div>
 
       <div class="card">
@@ -468,7 +468,7 @@
             <h1 style="font-size:18px;margin:0;">会话</h1>
             <div class="segmented" id="sessScopeSeg">
               <button class="seg-btn active" data-sess-scope="local">本机记录</button>
-              <button class="seg-btn" data-sess-scope="cloud">云端归档</button>
+              <button class="seg-btn" data-sess-scope="cloud">仓库副本</button>
             </div>
             <select id="sessCapsuleSelect" class="hidden" style="width:175px;"></select>
           </div>
@@ -503,12 +503,11 @@
             <strong id="sessSelectedCount">已选 0 条</strong>
             <select id="sessTargetCapsule" style="width:180px;"></select>
             <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;" title="剥离超过 32KB 的内联 base64 图片与超长工具日志再 Gzip">
-              <input id="chkSmartSlim" type="checkbox" checked /> 智能瘦身压缩
+              <input id="chkSmartSlim" type="checkbox" /> 精简副本（有损）
             </label>
           </div>
           <div style="display:flex;gap:8px;">
-            <button id="btnSyncKeepLocal" class="btn btn-secondary btn-sm">同步云端（保留本地）</button>
-            <button id="btnSyncDelLocal" class="btn btn-orange btn-sm">同步云端并删除本地</button>
+            <button id="btnSyncKeepLocal" class="btn btn-secondary btn-sm">归档到工作副本（保留原件）</button>
           </div>
         </div>
       </section>
@@ -778,22 +777,23 @@
   <div id="logoutModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-head">
-        <h3>安全登出与零残留清理</h3>
+        <h3>登出与本机清理</h3>
         <button class="btn btn-ghost btn-sm" data-close-modal="logoutModal">✕</button>
       </div>
       <div id="logoutDirtyInfo" class="dirty-pre">检查变更中...</div>
-      <label class="radio-row"><input id="chkLogoutPush" type="checkbox" checked /><span><strong>将各仓库新记忆、扩展与压缩会话无冲突推回云端</strong></span></label>
-      <label class="radio-row"><input id="chkKeepMcpSkill" type="checkbox" /><span><strong>保留本机各主控的 MCP 与 Skill</strong>（他人电脑请勿勾选）</span></label>
+      <label class="radio-row"><input id="chkLogoutPush" type="checkbox" checked /><span><strong>登出前检查并推送各仓库变更</strong></span></label>
+      <label class="radio-row"><input id="chkKeepMcpSkill" type="checkbox" /><span><strong>保留本机工作副本、MCP 与 Skill</strong>（他人电脑请勿勾选）</span></label>
       <div style="margin-top:10px;">
         <div class="muted" style="font-weight:600;margin-bottom:4px;">本地 Orchestrator 对话记录处理：</div>
-        <label class="radio-row"><input type="radio" name="chatClean" value="keep" /><span>保留所有本地对话记录</span></label>
-        <label class="radio-row"><input type="radio" name="chatClean" value="current" checked /><span>清除本次登录期间的对话记录（推荐）</span></label>
+        <label class="radio-row"><input type="radio" name="chatClean" value="keep" checked /><span>保留所有本地对话记录</span></label>
+        <label class="radio-row"><input type="radio" name="chatClean" value="current" /><span>清除本次登录期间的对话记录</span></label>
         <label class="radio-row"><input type="radio" name="chatClean" value="all" /><span>彻底清除所有属于本账号的本地对话记录</span></label>
       </div>
-      <div id="logoutTokenBox" class="field hidden" style="margin-top:10px;">
-        <label>补充推送 Token</label>
-        <input id="logoutTokenInput" type="password" placeholder="github_pat_..." autocomplete="off" />
-      </div>
+      <div id="logoutTokenBox" class="field hidden" style="margin-top:10px;"></div>
+      <label id="discardBox" class="radio-row hidden">
+        <input id="confirmDiscard" type="checkbox" />
+        <span>我确认放弃未推送的工作副本。删除后无法从 GitHub 恢复这些变更。</span>
+      </label>
       <div class="modal-foot">
         <button class="btn btn-secondary btn-sm" data-close-modal="logoutModal">取消</button>
         <button id="btnConfirmLogout" class="btn btn-danger btn-sm">确认安全登出</button>
@@ -808,7 +808,7 @@
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
         <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
         <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>
-        <li><strong>扩展与会话双向漫游</strong>：在「扩展中心」勾选同步 Skills/MCP/提示词/插件；在「会话历史」用 Gzip 压缩同步聊天记录到云端或还原到本地。</li>
+        <li><strong>扩展与会话双向漫游</strong>：在「扩展中心」勾选同步 Skills/MCP/提示词/插件；在「会话历史」将会话压缩到工作副本，登出时另行推送。精简副本无法完整还原。</li>
       </ol>
       <div class="modal-foot">
         <button class="btn btn-secondary btn-sm" data-open="https://github.com/Qiuses/orch-roam">GitHub 文档</button>

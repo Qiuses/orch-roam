@@ -1,4 +1,4 @@
-use crate::memory_store;
+use crate::sync_guard::{digest, snapshot, Snapshot};
 use crate::roam_ops::parse_repo_name;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -43,6 +43,7 @@ pub struct ApiSyncMeta {
     pub owner: String,
     pub repo: String,
     pub branch: String,
+    baseline: Snapshot,
 }
 
 fn split_owner_repo(repo_url: &str) -> Result<(String, String), String> {
@@ -94,15 +95,18 @@ pub fn check_repo_via_api(repo_url: &str, token: Option<&str>) -> Result<(String
     Ok((format!("{}/{}", owner, repo), branch))
 }
 
-/// Download all text files from a GitHub repo via REST API (zero `git` binary needed!).
+/// Download repository files from a GitHub repo via REST API (zero `git` binary needed!).
 pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Result<ApiSyncMeta, String> {
     let (owner, repo) = split_owner_repo(repo_url)?;
     let (_, branch) = check_repo_via_api(repo_url, Some(token))?;
     let tree_url = format!(
         "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
-        owner, repo, branch
+        owner, repo, encode_path(&branch)
     );
     let tree_val = api_get_json(&tree_url, Some(token))?;
+    if tree_val["truncated"].as_bool() == Some(true) {
+        return Err("仓库文件树不完整，请使用 Git 挂载".into());
+    }
     let items = tree_val
         .get("tree")
         .and_then(|v| v.as_array())
@@ -118,9 +122,12 @@ pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Re
         let Some(blob_url) = item.get("url").and_then(|v| v.as_str()) else {
             continue;
         };
-        // Skip binary/large files > 1MB
+        if rel_path.split('/').any(|part| matches!(part, "" | "." | ".." | ".git") || part.contains(['\\', ':'])) {
+            return Err("仓库路径无效".into());
+        }
+        // Do not establish a baseline for an incomplete download.
         if item.get("size").and_then(|v| v.as_u64()).unwrap_or(0) > 1_000_000 {
-            continue;
+            return Err(format!("文件 {rel_path} 超出免 Git 同步上限，请使用 Git 挂载"));
         }
         let blob = api_get_json(blob_url, Some(token))?;
         let raw_b64 = blob
@@ -143,20 +150,33 @@ pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Re
         owner,
         repo,
         branch,
+        baseline: snapshot(dest_dir)?,
     };
     let meta_txt = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
     fs::write(dest_dir.join(".orchroam-api-sync.json"), meta_txt).map_err(|e| e.to_string())?;
     Ok(meta)
 }
 
+fn encode_path(path: &str) -> String {
+    let mut out = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_./~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn fetch_file_content_and_sha(
     meta: &ApiSyncMeta,
     rel_path: &str,
     token: &str,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(Vec<u8>, String)>, String> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
-        meta.owner, meta.repo, rel_path, meta.branch
+        meta.owner, meta.repo, encode_path(rel_path), encode_path(&meta.branch)
     );
     let resp = ureq::get(&url)
         .set("User-Agent", "OrchRoam/2.3")
@@ -173,9 +193,11 @@ fn fetch_file_content_and_sha(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .replace('\n', "");
-            let bytes = B64.decode(b64.as_bytes()).unwrap_or_default();
-            let text = String::from_utf8_lossy(&bytes).to_string();
-            Ok(Some((text, sha)))
+            if sha.is_empty() || val["encoding"] != "base64" {
+                return Err(format!("无法确认远端文件 {rel_path}"));
+            }
+            let bytes = B64.decode(b64.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(Some((bytes, sha)))
         }
         Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(e) => Err(friendly_http_err(e)),
@@ -185,17 +207,17 @@ fn fetch_file_content_and_sha(
 fn put_file_via_api(
     meta: &ApiSyncMeta,
     rel_path: &str,
-    content: &str,
+    content: &[u8],
     sha: Option<&str>,
     token: &str,
 ) -> Result<(), String> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/contents/{}",
-        meta.owner, meta.repo, rel_path
+        meta.owner, meta.repo, encode_path(rel_path)
     );
     let mut body = json!({
         "message": format!("chore(memory): sync {} via OrchRoam (API)", rel_path),
-        "content": B64.encode(content.as_bytes()),
+        "content": B64.encode(content),
         "branch": meta.branch
     });
     if let Some(s) = sha.filter(|x| !x.is_empty()) {
@@ -210,58 +232,62 @@ fn put_file_via_api(
     Ok(())
 }
 
-/// Conflict-free push of memory files via GitHub REST API (zero `git` binary needed!).
-pub fn push_memory_via_api(orch_dir: &Path, token: &str) -> Result<usize, String> {
-    let meta_raw = fs::read_to_string(orch_dir.join(".orchroam-api-sync.json"))
-        .map_err(|_| "缺少 API 同步元数据".to_string())?;
-    let meta: ApiSyncMeta = serde_json::from_str(&meta_raw).map_err(|e| e.to_string())?;
+fn load_meta(root: &Path) -> Result<ApiSyncMeta, String> {
+    let raw = fs::read(root.join(".orchroam-api-sync.json"))
+        .map_err(|e| format!("无法读取同步基线：{e}"))?;
+    serde_json::from_slice(&raw).map_err(|_| "缺少有效同步基线，请备份工作副本后重新挂载".into())
+}
 
-    // Semantically merge local events with remote events.jsonl before pushing
-    let local_events =
-        memory_store::read_events_raw(&orch_dir.join("memory/events.jsonl")).unwrap_or_default();
-    if let Some((remote_txt, _)) = fetch_file_content_and_sha(&meta, "memory/events.jsonl", token)? {
-        let _ = fs::write(orch_dir.join("memory/events.jsonl"), remote_txt);
-    }
-    let _ = memory_store::semantic_merge_events(orch_dir, &local_events)?;
+fn changed(before: &Snapshot, now: &Snapshot) -> Vec<String> {
+    before.keys().chain(now.keys()).collect::<std::collections::BTreeSet<_>>()
+        .into_iter().filter(|p| before.get(*p) != now.get(*p)).cloned().collect()
+}
 
-    let local_decisions: Vec<String> = fs::read_to_string(orch_dir.join("memory/decisions.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if let Some((remote_dec, _)) = fetch_file_content_and_sha(&meta, "memory/decisions.jsonl", token)? {
-        let _ = fs::write(orch_dir.join("memory/decisions.jsonl"), remote_dec);
-    }
-    let _ = memory_store::semantic_merge_decisions(orch_dir, &local_decisions)?;
+pub fn api_changes(root: &Path) -> Result<Vec<String>, String> {
+    Ok(changed(&load_meta(root)?.baseline, &snapshot(root)?))
+}
 
-    let mut uploaded = 0usize;
-    for rel in [
-        "capsule.json",
-        "orchestration.json",
-        "memory/events.jsonl",
-        "memory/habits.md",
-        "memory/decisions.jsonl",
-        "memory/api_vault.enc",
-        "evolution/changelog.md",
-    ] {
-        let local_p = orch_dir.join(rel);
-        if !local_p.is_file() {
-            continue;
+/// Compare against mount-time bytes. Never overwrite a concurrent edit, even on retry.
+pub fn push_memory_via_api(root: &Path, token: &str) -> Result<usize, String> {
+    sync_api_files(root,
+        |meta, rel| fetch_file_content_and_sha(meta, rel, token),
+        |meta, rel, bytes, sha| put_file_via_api(meta, rel, bytes, sha, token))
+}
+
+fn sync_api_files(
+    root: &Path,
+    mut fetch: impl FnMut(&ApiSyncMeta, &str) -> Result<Option<(Vec<u8>, String)>, String>,
+    mut put: impl FnMut(&ApiSyncMeta, &str, &[u8], Option<&str>) -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut meta = load_meta(root)?;
+    let now = snapshot(root)?;
+    let paths = changed(&meta.baseline, &now);
+    for rel in &paths {
+        if !now.contains_key(rel) {
+            return Err(format!("免 Git 模式暂不自动删除远端文件：{rel}，已保留工作副本"));
         }
-        let local_txt = fs::read_to_string(&local_p).unwrap_or_default();
-        let remote = fetch_file_content_and_sha(&meta, rel, token)?;
-        if let Some((ref r_txt, ref sha)) = remote {
-            if r_txt.trim() == local_txt.trim() {
-                continue;
+        let bytes = fs::read(root.join(rel)).map_err(|e| e.to_string())?;
+        if bytes.len() > 1_000_000 || digest(&bytes) != now[rel] {
+            return Err(format!("{rel} 过大或同步期间发生变化，已停止清理"));
+        }
+        let remote = fetch(&meta, rel)?;
+        let current = remote.as_ref().map(|(data, _)| digest(data));
+        if current.as_ref() != now.get(rel) {
+            if current.as_ref() != meta.baseline.get(rel) {
+                return Err(format!("远端已改动 {rel}，保留本地副本，请先处理冲突"));
             }
-            put_file_via_api(&meta, rel, &local_txt, Some(sha), token)?;
-        } else {
-            put_file_via_api(&meta, rel, &local_txt, None, token)?;
+            put(&meta, rel, &bytes, remote.as_ref().map(|(_, sha)| sha.as_str()))?;
+            let verified = fetch(&meta, rel)?;
+            if verified.as_ref().map(|(data, _)| data) != Some(&bytes) {
+                return Err(format!("无法确认远端写入 {rel}，已停止清理"));
+            }
         }
-        uploaded += 1;
+        meta.baseline.insert(rel.clone(), now[rel].clone());
     }
-    Ok(uploaded)
+    let tmp = root.join(".orchroam-api-sync.json.tmp");
+    fs::write(&tmp, serde_json::to_vec(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    fs::rename(tmp, root.join(".orchroam-api-sync.json")).map_err(|e| e.to_string())?;
+    Ok(paths.len())
 }
 
 pub fn start_device_flow() -> Result<DeviceFlowStart, String> {
@@ -450,4 +476,67 @@ pub fn create_capsule_from_template(token: &str, repo_name: &str) -> Result<Disc
         default_branch: resp.get("default_branch").and_then(|v| v.as_str()).unwrap_or("main").to_string(),
         updated_at: resp.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
     })
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn api_rechecks_remote_and_retries_without_overwriting() {
+        assert_eq!(encode_path("sessions/中 #1.gz"), "sessions/%E4%B8%AD%20%231.gz");
+        let dir = std::env::temp_dir().join(format!("orch-readback-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("PROFILE.md");
+        fs::write(&file, "initial").unwrap();
+        let meta = ApiSyncMeta {
+            owner: "example".into(), repo: "fixture".into(), branch: "main".into(),
+            baseline: snapshot(&dir).unwrap(),
+        };
+        fs::write(dir.join(".orchroam-api-sync.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        fs::write(&file, "local").unwrap();
+        let remote = |data: &str| Ok(Some((data.as_bytes().to_vec(), "sha".into())));
+        assert!(sync_api_files(&dir, |_, _| remote("concurrent"),
+            |_, _, _, _| panic!("must not overwrite remote edits")).is_err());
+        let mut writes = 0;
+        assert!(sync_api_files(&dir, |_, _| remote("initial"), |_, _, body, sha| {
+            assert_eq!(sha, Some("sha"));
+            assert_eq!(body, b"local");
+            writes += 1;
+            Ok(())
+        }).is_err());
+        assert_eq!(writes, 1);
+        assert_eq!(api_changes(&dir).unwrap(), vec!["PROFILE.md"]);
+        sync_api_files(&dir, |_, _| remote("local"),
+            |_, _, _, _| panic!("retry must not upload twice")).unwrap();
+        assert!(api_changes(&dir).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(file).unwrap(), "local");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_git_detects_immediate_changes_binary_and_deletion() {
+        let dir = std::env::temp_dir().join(format!("orch-api-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("memory")).unwrap();
+        fs::create_dir(dir.join("sessions")).unwrap();
+        fs::write(dir.join("PROFILE.md"), "initial").unwrap();
+        let meta = ApiSyncMeta {
+            owner: "example".into(), repo: "fixture".into(), branch: "main".into(),
+            baseline: snapshot(&dir).unwrap(),
+        };
+        fs::write(dir.join(".orchroam-api-sync.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert!(api_changes(&dir).unwrap().is_empty());
+        fs::write(dir.join("memory/.mem.lock"), "").unwrap();
+        fs::write(dir.join("memory/procedures.jsonl"), "one").unwrap();
+        fs::write(dir.join("memory/evolution_queue.jsonl"), "two").unwrap();
+        fs::write(dir.join("sessions/one.gz"), [0, 255, 1]).unwrap();
+        fs::remove_file(dir.join("PROFILE.md")).unwrap();
+        assert_eq!(api_changes(&dir).unwrap(), vec![
+            "PROFILE.md", "memory/evolution_queue.jsonl", "memory/procedures.jsonl", "sessions/one.gz"
+        ]);
+        assert!(push_memory_via_api(&dir, "test").unwrap_err().contains("PROFILE.md"));
+        assert_eq!(api_changes(&dir).unwrap().len(), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

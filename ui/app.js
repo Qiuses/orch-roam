@@ -66,11 +66,11 @@ let createRepoChoice = { role: "workspace", template: "engineering" };
 // ==================== I18N (中 / EN) ====================
 const I18N = {
   zh: {
-    brand_sub: "随身个人 Agent · 零残留跨机漫游",
+    brand_sub: "随身个人 Agent · 跨机漫游",
     app_sub: "跨宿主异步工作台",
     help: "使用帮助",
     login_title: "连接你的个人记忆库",
-    login_sub: "一键登录 GitHub 自动连接全部个人仓库，零残留接入各大桌面 AI 软件。",
+    login_sub: "一键登录 GitHub 自动连接全部个人仓库，按需接入各大桌面 AI 软件。",
     gh_login_title: "GitHub 一键登录",
     gh_login_btn: "使用 GitHub 账号一键登录",
     grp_core: "核心工作区",
@@ -89,11 +89,11 @@ const I18N = {
     wb_sub: "一键复制跨宿主触发口令，按主控独立检测 MCP 与 Skill 就绪状态。",
   },
   en: {
-    brand_sub: "Portable Personal Agent · Zero Residue",
+    brand_sub: "Portable Personal Agent",
     app_sub: "Cross-Host Async Workbench",
     help: "Help",
     login_title: "Connect Your Personal Memory",
-    login_sub: "One-click GitHub login to mount all your repos across desktop AI apps with zero residue.",
+    login_sub: "One-click GitHub login to mount all your repos across desktop AI apps.",
     gh_login_title: "One-Click GitHub Login",
     gh_login_btn: "Sign in with GitHub",
     grp_core: "WORKSPACE",
@@ -1494,7 +1494,7 @@ function renderSessionsList() {
   });
 
   if (!list.length) {
-    $("sessionsListWrap").innerHTML = `<div class="empty-state" style="border:none;"><strong>暂无匹配的${sessScope === "local" ? "本机" : "云端归档"}会话</strong>${sessScope === "cloud" ? "可在「本机记录」勾选聊天记录后一键 Gzip 压缩同步到此仓库。" : "（注：Claude Desktop 对话仅存云端）"}</div>`;
+    $("sessionsListWrap").innerHTML = `<div class="empty-state" style="border:none;"><strong>暂无匹配的${sessScope === "local" ? "本机" : "仓库副本"}会话</strong>${sessScope === "cloud" ? "可在「本机记录」勾选聊天记录后一键 Gzip 压缩同步到此仓库。" : "（注：Claude Desktop 对话仅存云端）"}</div>`;
     return;
   }
 
@@ -1582,7 +1582,7 @@ function renderSessionsList() {
   }));
 }
 
-async function runBatchSyncSessions(deleteLocal) {
+async function runBatchSyncSessions() {
   const byKey = new Map(sessCache.map((s) => [`${s.host}::${s.id}`, s]));
   const targets = Array.from(sessSelected).map((k) => byKey.get(k)).filter(Boolean).map((s) => ({
     id: s.id, host: s.host, file_path: s.file_path, project_name: s.project_name,
@@ -1593,7 +1593,7 @@ async function runBatchSyncSessions(deleteLocal) {
       capsuleSlug: $("sessTargetCapsule").value || sessCapsuleSlug,
       targets,
       smartSlim: $("chkSmartSlim").checked,
-      deleteLocal,
+      deleteLocal: false,
     });
     showToast(res.message);
     await loadSessionsPanel();
@@ -1616,8 +1616,7 @@ $("sessCapsuleSelect").addEventListener("change", (e) => { sessCapsuleSlug = e.t
 $("sessSearchInput").addEventListener("input", renderSessionsList);
 $("chkOnlyOrchSess").addEventListener("change", renderSessionsList);
 $("btnRefreshSessions").addEventListener("click", loadSessionsPanel);
-$("btnSyncKeepLocal").addEventListener("click", () => runBatchSyncSessions(false));
-$("btnSyncDelLocal").addEventListener("click", () => runBatchSyncSessions(true));
+$("btnSyncKeepLocal").addEventListener("click", () => runBatchSyncSessions());
 $("btnCopySessContext").addEventListener("click", (e) => copyText(lastPreviewText, e.currentTarget));
 $("btnSelectAllSess").addEventListener("click", () => {
   if (sessScope !== "local") return;
@@ -2106,31 +2105,55 @@ $("btnResolveConflicts").addEventListener("click", () => {
 
 // ==================== SAFE LOGOUT & CLOSE GUARD ====================
 function syncLogoutTokenBox() {
-  const needTok = (statusData?.dirty_files || []).length > 0 && $("chkLogoutPush").checked && !statusData?.has_in_memory_token;
-  $("logoutTokenBox").classList.toggle("hidden", !needTok);
+  const push = $("chkLogoutPush").checked;
+  $("logoutTokenBox").classList.toggle("hidden", !push || !$("logoutTokenBox").childElementCount);
+  $("discardBox").classList.toggle("hidden", push || $("chkKeepMcpSkill").checked);
+  $("confirmDiscard").checked = false;
 }
 async function openLogoutModal() {
   await refreshStatus();
   const dirty = statusData?.dirty_files || [];
   $("logoutDirtyInfo").textContent = dirty.length ? `待同步变更（${dirty.length} 项）：\n` + dirty.join("\n") : "本次未产生新的记忆、扩展或会话变更。";
-  $("chkLogoutPush").disabled = !dirty.length;
-  $("chkLogoutPush").checked = dirty.length > 0;
+  $("chkLogoutPush").checked = true;
+  document.querySelector('input[name="chatClean"][value="keep"]').checked = true;
   $("chkKeepMcpSkill").checked = false;
+  const box = $("logoutTokenBox");
+  box.replaceChildren();
+  const known = new Set((statusData?.accounts || []).map(a => a.id));
+  const missing = new Set((statusData?.capsules || []).filter(c => c.dirty_count && !known.has(c.account_id)).map(c => c.account_id || ""));
+  if (!statusData?.capsules?.length && dirty.length) missing.add("");
+  for (const id of missing) {
+    const label = document.createElement("label");
+    label.textContent = (id || "旧版仓库") + " · 补充推送 Token";
+    const input = document.createElement("input");
+    input.type = "password";
+    input.autocomplete = "off";
+    input.dataset.account = id;
+    box.append(label, input);
+  }
   syncLogoutTokenBox();
   $("logoutModal").classList.remove("hidden");
 }
 $("btnOpenLogout").addEventListener("click", openLogoutModal);
 $("chkLogoutPush").addEventListener("change", syncLogoutTokenBox);
+$("chkKeepMcpSkill").addEventListener("change", syncLogoutTokenBox);
+document.querySelectorAll('[data-close-modal="logoutModal"]').forEach(btn =>
+  btn.addEventListener("click", () => $("logoutTokenBox").replaceChildren()));
 $("btnConfirmLogout").addEventListener("click", async () => {
+  if (!$("chkLogoutPush").checked && !$("chkKeepMcpSkill").checked &&
+      !$("confirmDiscard").checked) return showToast("请先确认放弃未推送的变更", true);
+  const tokens = Object.fromEntries(Array.from($("logoutTokenBox").querySelectorAll("input"),
+    input => [input.dataset.account, input.value.trim()]));
   const btn = $("btnConfirmLogout"); btn.disabled = true; btn.textContent = "正在登出...";
   try {
     const res = await invoke("leave_guest", {
-      pushToCloud: !$("chkLogoutPush").disabled && $("chkLogoutPush").checked,
+      pushToCloud: $("chkLogoutPush").checked,
       keepMcpAndSkill: $("chkKeepMcpSkill").checked,
-      cleanChatMode: document.querySelector('input[name="chatClean"]:checked')?.value || "current",
-      tokenOverride: $("logoutTokenInput").value.trim() || null,
+      cleanChatMode: document.querySelector('input[name="chatClean"]:checked')?.value || "keep",
+      tokenOverride: tokens[""] || null,
+      accountTokens: tokens,
     });
-    $("logoutTokenInput").value = ""; $("logoutModal").classList.add("hidden");
+    $("logoutTokenBox").replaceChildren(); $("logoutModal").classList.add("hidden");
     showToast(res.message); await refreshStatus();
   } catch (e) { showToast(String(e), true); } finally { btn.disabled = false; btn.textContent = "确认安全登出"; }
 });

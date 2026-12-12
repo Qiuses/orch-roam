@@ -11,6 +11,7 @@ mod memory_store;
 mod orchestration;
 mod roam_ops;
 mod sessions;
+mod sync_guard;
 
 use api_vault::{ApiModelEntry, ApiModelPublic};
 use extensions::{ExtensionsSnapshot, McpExtItem, PluginExtItem, PromptExtItem};
@@ -376,7 +377,6 @@ async fn unmount_single_capsule(
         .unwrap_or_default();
     let tok = state.accounts.lock().ok().and_then(|g| {
         g.get(&acc_id)
-            .or_else(|| g.values().next())
             .map(|a| a.token.clone())
     });
     tauri::async_runtime::spawn_blocking(move || {
@@ -1248,12 +1248,18 @@ async fn leave_guest(
     keep_mcp_and_skill: bool,
     clean_chat_mode: String,
     token_override: Option<String>,
+    account_tokens: Option<HashMap<String, String>>,
     state: State<'_, AppState>,
 ) -> Result<ActionResult, String> {
     let mut tok_map: HashMap<String, String> = HashMap::new();
     if let Ok(guard) = state.accounts.lock() {
         for (k, v) in guard.iter() {
             tok_map.insert(k.clone(), v.token.clone());
+        }
+    }
+    for (id, token) in account_tokens.unwrap_or_default() {
+        if !id.is_empty() && !token.trim().is_empty() {
+            tok_map.entry(id).or_insert(token);
         }
     }
     let fallback = token_override.filter(|s| !s.trim().is_empty());

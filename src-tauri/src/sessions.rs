@@ -666,19 +666,22 @@ pub fn sync_sessions_to_cloud(
     smart_slim: bool,
     delete_local: bool,
 ) -> Result<SyncSessionsResult, String> {
+    // Older clients may still request deletion. Reject before writing anything.
+    if delete_local {
+        return Err("归档只会写入本机工作副本，不能自动删除原件。请改用保留本地的归档操作。".into());
+    }
     if targets.is_empty() {
         return Err("请至少勾选一条本地会话".to_string());
     }
     let mut idx = load_cloud_index(capsule_dir);
     let mut synced = 0usize;
-    let mut deleted = 0usize;
     let mut total_orig = 0u64;
     let mut total_comp = 0u64;
 
     for (id, host, file_path, project_name) in targets {
         let src = Path::new(file_path);
         if !src.is_file() {
-            continue;
+            return Err(format!("会话源文件不可用：{}", src.display()));
         }
         let raw_bytes = fs::read(src).map_err(|e| format!("读取会话失败: {}", e))?;
         let orig_len = raw_bytes.len() as u64;
@@ -728,9 +731,6 @@ pub fn sync_sessions_to_cloud(
         }
         synced += 1;
 
-        if delete_local && delete_local_session(host, file_path).is_ok() {
-            deleted += 1;
-        }
     }
 
     save_cloud_index(capsule_dir, &idx)?;
@@ -740,16 +740,15 @@ pub fn sync_sessions_to_cloud(
         0
     };
     let msg = format!(
-        "已压缩同步 {} 条会话到云端仓库（{} → {}，节省 {}%{}）",
+        "已归档 {} 条会话到本机工作副本（{} → {}，节省 {}%）。原件已保留，尚未推送到 GitHub。",
         synced,
         format_bytes(total_orig),
         format_bytes(total_comp),
         saved_pct,
-        if deleted > 0 { format!("，并已删除 {} 条本地记录", deleted) } else { String::new() }
     );
     Ok(SyncSessionsResult {
         synced_count: synced,
-        deleted_local_count: deleted,
+        deleted_local_count: 0,
         orig_bytes: total_orig,
         compressed_bytes: total_comp,
         saved_percent: saved_pct,
@@ -871,6 +870,30 @@ pub fn delete_cloud_session(capsule_dir: &Path, host: &str, id: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_preserves_source_even_on_failure() {
+        let root = std::env::temp_dir().join(format!("orch-archive-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let src = root.join("source.jsonl");
+        let raw = b"{\"text\":\"hello\"}\n";
+        fs::write(&src, raw).unwrap();
+        let targets = [("one".into(), "codex".into(), src.to_string_lossy().into_owned(), "demo".into())];
+        assert!(sync_sessions_to_cloud(&root, &targets, false, true).is_err());
+        assert!(!root.join("sessions").exists());
+        let index = root.join("sessions/index.json");
+        fs::create_dir_all(&index).unwrap();
+        assert!(sync_sessions_to_cloud(&root, &targets, false, false).is_err());
+        assert_eq!(fs::read(&src).unwrap(), raw);
+        fs::remove_dir(&index).unwrap();
+        let result = sync_sessions_to_cloud(&root, &targets, false, false).unwrap();
+        assert_eq!(result.deleted_local_count, 0);
+        assert_eq!(fs::read(&src).unwrap(), raw);
+        let gz = fs::read(root.join("sessions/codex/one.jsonl.gz")).unwrap();
+        assert_eq!(gunzip_bytes(&gz).unwrap(), raw);
+        assert_eq!(list_cloud_sessions(&root).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn test_gzip_and_smart_slim() {

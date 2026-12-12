@@ -343,70 +343,7 @@ pub fn get_mounted_orch_dir(mcp_path: &Path) -> Option<PathBuf> {
 /// Auto-detect whether WorkBuddy has approved `my-orchestrator` in mcp-approvals.json
 /// at or after `since_ms` (or at all if `since_ms == 0`).
 pub fn get_dirty_memory_files(orch_dir: &Path) -> Vec<String> {
-    if !orch_dir.join(".git").is_dir() {
-        // Zero-Git API mode: check if memory files were modified after session start
-        if orch_dir.join(".orchroam-api-sync.json").is_file() {
-            let started = read_session_meta().map(|m| m.started_at_ms).unwrap_or(0);
-            let mut changed = Vec::new();
-            for rel in [
-                "capsule.json",
-                "orchestration.json",
-                ".orch-index.json",
-                "PROFILE.md",
-                "PROJECT.md",
-                "ROADMAP.md",
-                "STYLE_GUIDE.md",
-                "TOPICS.md",
-                "SOURCES.md",
-                "SYNTHESIS.md",
-                "memory/events.jsonl",
-                "memory/habits.md",
-                "memory/pitfalls.md",
-                "memory/procedures.jsonl",
-                "memory/decisions.jsonl",
-                "memory/evolution_queue.jsonl",
-                "memory/evolution_log.jsonl",
-                "memory/api_vault.enc",
-            ] {
-                let p = orch_dir.join(rel);
-                if let Ok(meta) = p.metadata() {
-                    let mod_ms = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    if mod_ms > started + 2000 {
-                        changed.push(format!("M {}", rel));
-                    }
-                }
-            }
-            return changed;
-        }
-        return vec![];
-    }
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &orch_dir.to_string_lossy(),
-            "status",
-            "--porcelain",
-            "memory/",
-            "evolution/",
-            "extensions/",
-            "sessions/",
-            "capsule.json",
-            "orchestration.json",
-        ])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect(),
-        _ => vec![],
-    }
+    crate::sync_guard::pending(orch_dir).unwrap_or_else(|e| vec![format!("检查失败：{e}")])
 }
 
 pub fn detect_repo_url_from_git(orch_dir: &Path) -> String {
@@ -739,7 +676,9 @@ pub fn mount_capsules(
 
     let root_guest = default_guest_dir();
     if root_guest.exists() {
-        fs::remove_dir_all(&root_guest).map_err(|e| format!("清理旧临时目录失败: {}", e))?;
+        if fs::read_dir(&root_guest).map_err(|e| e.to_string())?.next().is_some() {
+            return Err(format!("上次工作副本仍存在，请先恢复或清理：{}", root_guest.display()));
+        }
     }
     fs::create_dir_all(&root_guest).map_err(|e| format!("创建临时目录失败: {}", e))?;
 
@@ -1021,7 +960,7 @@ pub fn append_capsules(
 
         let final_dir = root_guest.join(&slug);
         if final_dir.exists() {
-            let _ = fs::remove_dir_all(&final_dir);
+            return Err(format!("已有工作副本，请先处理：{}", final_dir.display()));
         }
         fs::rename(&item.dir, &final_dir).map_err(|e| format!("移动仓库目录失败: {}", e))?;
 
@@ -1266,81 +1205,53 @@ pub fn sync_skills_for_host(host_id: &str) -> Result<ActionResult, String> {
 }
 
 pub fn push_single_capsule(orch_dir: &Path, tok: &str) -> Result<bool, String> {
-    if get_dirty_memory_files(orch_dir).is_empty() {
+    if crate::sync_guard::pending(orch_dir)?.is_empty() {
         return Ok(false);
     }
-    let local_vault_raw = fs::read_to_string(orch_dir.join("memory/api_vault.enc")).ok();
-    let local_capsule_raw = fs::read_to_string(orch_dir.join(orchestration::CAPSULE_META_FILE)).ok();
-    let local_orch_raw = fs::read_to_string(orch_dir.join(orchestration::ORCHESTRATION_FILE)).ok();
-
-    if orch_dir.join(".orchroam-api-sync.json").is_file() && !orch_dir.join(".git").is_dir() {
-        let _ = github_api::push_memory_via_api(orch_dir, tok)?;
-        return Ok(true);
+    if orch_dir.join(".git").is_dir() {
+        crate::sync_guard::push(orch_dir, tok)?;
+    } else {
+        github_api::push_memory_via_api(orch_dir, tok)?;
     }
-
-    let local_events = memory_store::read_events_raw(&orch_dir.join("memory/events.jsonl"))
-        .unwrap_or_default();
-    let local_decisions: Vec<String> = fs::read_to_string(orch_dir.join("memory/decisions.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    let fetch_out = run_git_with_token(&["fetch", "origin"], tok, Some(orch_dir))?;
-    if !fetch_out.status.success() {
-        return Err(format!(
-            "拉取云端更新失败，已中止清理以防丢失新记忆：\n{}",
-            String::from_utf8_lossy(&fetch_out.stderr)
-        ));
-    }
-    let _ = Command::new("git")
-        .args(["-C", &orch_dir.to_string_lossy(), "reset", "--hard", "origin/HEAD"])
-        .output();
-
-    let _ = memory_store::semantic_merge_events(orch_dir, &local_events)?;
-    let _ = memory_store::semantic_merge_decisions(orch_dir, &local_decisions)?;
-    if let Some(ref vr) = local_vault_raw {
-        let _ = fs::write(orch_dir.join("memory/api_vault.enc"), vr);
-    }
-    if let Some(ref cr) = local_capsule_raw {
-        let _ = fs::write(orch_dir.join(orchestration::CAPSULE_META_FILE), cr);
-    }
-    if let Some(ref or) = local_orch_raw {
-        let _ = fs::write(orch_dir.join(orchestration::ORCHESTRATION_FILE), or);
-    }
-
-    let _ = Command::new("git")
-        .args([
-            "-C",
-            &orch_dir.to_string_lossy(),
-            "add",
-            "memory/",
-            "evolution/",
-            "extensions/",
-            "sessions/",
-            "capsule.json",
-            "orchestration.json",
-        ])
-        .output();
-    let _ = Command::new("git")
-        .args([
-            "-C",
-            &orch_dir.to_string_lossy(),
-            "commit",
-            "-m",
-            "chore(memory): conflict-free sync via OrchRoam",
-        ])
-        .output();
-
-    let push_out = run_git_with_token(&["push", "origin", "HEAD"], tok, Some(orch_dir))?;
-    if !push_out.status.success() {
-        return Err(format!(
-            "推送云端失败，已中止清理以防丢失新记忆：\n{}",
-            String::from_utf8_lossy(&push_out.stderr)
-        ));
-    }
+    ensure_synced(orch_dir)?;
     Ok(true)
+}
+
+fn ensure_synced(root: &Path) -> Result<(), String> {
+    if !crate::sync_guard::pending(root)?.is_empty() {
+        return Err(format!("{} 仍有待同步变更，已停止清理", root.display()));
+    }
+    Ok(())
+}
+
+fn remove_workspace(root: &Path, dir: &Path) -> Result<(), String> {
+    if !dir.try_exists().map_err(|e| e.to_string())? && !dir.is_symlink() {
+        return Ok(());
+    }
+    if dir.is_symlink() || root.is_symlink() || (dir != root && dir.parent() != Some(root))
+        || !dir.canonicalize().map_err(|e| e.to_string())?.starts_with(
+            root.canonicalize().map_err(|e| e.to_string())?) {
+        return Err(format!("目录不在预期位置，已停止清理：{}", dir.display()));
+    }
+    for attempt in 0..3 {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => break,
+            Err(e) if attempt == 2 => return Err(format!("临时目录未能清理：{} ({e})", dir.display())),
+            Err(_) => thread::sleep(Duration::from_millis(400)),
+        }
+    }
+    if dir.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("临时目录仍存在：{}", dir.display()));
+    }
+    Ok(())
+}
+
+fn sync_token<'a>(tokens: &'a HashMap<String, String>, account: &str, legacy: Option<&'a str>)
+    -> Result<&'a str, String>
+{
+    let token = if account.is_empty() { legacy } else { tokens.get(account).map(String::as_str) };
+    token.map(str::trim).filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("请重新授权仓库所属账号 {account}，已停止清理"))
 }
 
 pub fn unmount_single_capsule(
@@ -1365,9 +1276,8 @@ pub fn unmount_single_capsule(
     }
 
     reg.capsules.remove(pos);
-    if cap_dir.exists() {
-        let _ = fs::remove_dir_all(&cap_dir);
-    }
+    if push_to_cloud { ensure_synced(&cap_dir)?; }
+    remove_workspace(&default_guest_dir(), &cap_dir)?;
 
     if reg.capsules.is_empty() {
         return leave_guest_multi(false, false, "keep", &HashMap::new(), None);
@@ -1425,9 +1335,8 @@ pub fn logout_account(
 
     for c in &targets {
         let p = PathBuf::from(&c.dir);
-        if p.exists() {
-            let _ = fs::remove_dir_all(&p);
-        }
+        if push_to_cloud && p.exists() { ensure_synced(&p)?; }
+        remove_workspace(&default_guest_dir(), &p)?;
     }
     reg.capsules.retain(|c| c.account_id != account_id);
 
@@ -1667,20 +1576,34 @@ pub fn leave_guest_multi(
             vec![(active_default_capsule_dir(), String::new())]
         };
 
-        for (orch_dir, acc_id) in entries {
-            if get_dirty_memory_files(&orch_dir).is_empty() {
-                continue;
+        if reg.is_none() && root_guest.exists() && !root_guest.join(".git").is_dir()
+            && !root_guest.join(".orchroam-api-sync.json").is_file() {
+            return Err(format!("无法确认仓库归属，已保留目录：{}", root_guest.display()));
+        }
+        let mut errors = Vec::new();
+        for (orch_dir, acc_id) in &entries {
+            let sync = || -> Result<bool, String> {
+                if !orch_dir.try_exists().map_err(|e| e.to_string())? {
+                    return Ok(false);
+                }
+                if crate::sync_guard::pending(orch_dir)?.is_empty() {
+                    return Ok(false);
+                }
+                let tok = sync_token(tokens_by_account, acc_id, fallback_token)?;
+                push_single_capsule(orch_dir, tok)
+            };
+            match sync() {
+                Ok(true) => pushed_count += 1,
+                Ok(false) => (),
+                Err(e) => errors.push(format!("{}：{e}", orch_dir.display())),
             }
-            let tok = tokens_by_account
-                .get(&acc_id)
-                .map(|s| s.as_str())
-                .or(fallback_token)
-                .or_else(|| tokens_by_account.values().next().map(|s| s.as_str()))
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "需要授权 Token 才能把新记忆推回云端（或取消勾选推送直接登出）。".to_string())?;
-            if push_single_capsule(&orch_dir, tok)? {
-                pushed_count += 1;
+        }
+        if !errors.is_empty() {
+            return Err(format!("已推送 {pushed_count} 个仓库，未执行清理。{}", errors.join("；")));
+        }
+        for (dir, _) in &entries {
+            if dir.try_exists().map_err(|e| e.to_string())? {
+                ensure_synced(dir)?;
             }
         }
     }
@@ -1696,6 +1619,9 @@ pub fn leave_guest_multi(
     let repo_name_str = meta.as_ref().map(|m| m.repo_name.as_str()).unwrap_or("");
 
     let mut cleaned_chats = 0usize;
+    if clean_chat_mode != "keep" && (started_ms == 0 || repo_name_str.is_empty()) {
+        return Err("缺少会话归属信息，请选择保留本地对话".into());
+    }
     if mounted_hosts.iter().any(|h| h == "workbuddy") {
         cleaned_chats += clean_workbuddy_conversations(clean_chat_mode, started_ms, repo_name_str);
     }
@@ -1721,25 +1647,21 @@ pub fn leave_guest_multi(
     if backup_path.is_file() {
         let _ = fs::remove_file(&backup_path);
     }
-    if session_meta_path().is_file() {
-        let _ = fs::remove_file(session_meta_path());
-    }
-
     if !keep_mcp_and_skill {
-        let temp_root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap_or_else(|_| std::env::temp_dir());
-        if orch_dir.exists() {
-            let canon = orch_dir.canonicalize().unwrap_or_else(|_| orch_dir.clone());
-            if canon.starts_with(&temp_root) {
-                for _ in 0..3 {
-                    if fs::remove_dir_all(&orch_dir).is_ok() {
-                        break;
+        if push_to_cloud {
+            if let Some(reg) = &reg {
+                for cap in &reg.capsules {
+                    let dir = Path::new(&cap.dir);
+                    if dir.try_exists().map_err(|e| e.to_string())? {
+                        ensure_synced(dir)?;
                     }
-                    thread::sleep(Duration::from_millis(400));
                 }
             }
         }
+        remove_workspace(&default_guest_dir(), &orch_dir)?;
+    }
+    if session_meta_path().is_file() {
+        fs::remove_file(session_meta_path()).map_err(|e| format!("会话元数据清理失败：{e}"))?;
     }
 
     let mut summary = Vec::new();
@@ -1753,9 +1675,14 @@ pub fn leave_guest_multi(
         summary.push("Claude Desktop 对话存在云端需手动删除".to_string());
     }
     if keep_mcp_and_skill {
-        summary.push("已保留各主控专用 MCP 与 Skill".to_string());
+        summary.push("已保留本机工作副本、MCP 与 Skill".to_string());
     } else {
-        summary.push("已从所有已挂载主控卸载 MCP 与 Skill 并销毁本地临时目录".to_string());
+        summary.push("临时工作目录已清理".to_string());
+        let remaining: Vec<_> = hosts::all_host_ids().into_iter()
+            .filter(|h| hosts::is_host_mounted(h)).collect();
+        if !remaining.is_empty() {
+            summary.push(format!("以下宿主仍有 MCP 配置，请手动检查：{}", remaining.join("、")));
+        }
     }
 
     Ok(ActionResult {
@@ -1897,5 +1824,33 @@ pub fn fix_doctor_issue(action: &str) -> Result<String, String> {
             Ok(format!("已为 {} 个仓库重建 .orch-index.json（L0 摘要索引）", reg.capsules.len()))
         }
         _ => Ok("无需自动修复".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::*;
+
+    #[test]
+    fn missing_account_never_uses_another_token() {
+        let tokens = HashMap::from([("b".into(), "token-b".into())]);
+        assert!(sync_token(&tokens, "a", Some("fallback")).is_err());
+        assert_eq!(sync_token(&tokens, "b", None).unwrap(), "token-b");
+        assert_eq!(sync_token(&tokens, "", Some("legacy")).unwrap(), "legacy");
+    }
+
+    #[test]
+    fn cleanup_refuses_unrelated_directory() {
+        let dir = std::env::temp_dir().join(format!("orch-cleanup-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let guest = dir.join("guest");
+        let other = dir.join("other");
+        fs::create_dir(&guest).unwrap();
+        fs::create_dir(&other).unwrap();
+        assert!(remove_workspace(&guest, &other).is_err());
+        assert!(other.exists());
+        remove_workspace(&guest, &guest).unwrap();
+        assert!(!guest.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }
