@@ -84,7 +84,7 @@ const I18N = {
     nav_ext: "扩展中心",
     nav_sessions: "会话历史",
     nav_memory: "记忆中心",
-    usage_label: "本次追踪",
+    usage_label: "本机追踪",
     safe_logout: "安全登出",
     wb_sub: "一键复制跨宿主触发口令，按主控独立检测 MCP 与 Skill 就绪状态。",
   },
@@ -107,7 +107,7 @@ const I18N = {
     nav_ext: "Extensions",
     nav_sessions: "Sessions",
     nav_memory: "Memory",
-    usage_label: "Session Trace",
+    usage_label: "Local Trace",
     safe_logout: "Safe Logout",
     wb_sub: "Click any command to copy, and manage per-host MCP & Skill readiness safely.",
   },
@@ -277,7 +277,7 @@ async function refreshStatus() {
   try {
     statusData = await invoke("get_status");
     renderAll();
-    loadJobsBoard(true);
+    if (statusData.mounted) loadJobsBoard(true);
   } catch (e) {
     showToast("获取状态失败：" + e, true);
   }
@@ -489,29 +489,78 @@ function renderHostCenter(hosts, caps) {
 }
 
 // ==================== PANEL 2: DELEGATED JOBS & SWARM BOARD ====================
+let boardRequest = 0;
+function boardWarning(message) {
+  $("jobsWarning").textContent = message;
+  $("jobsWarning").classList.toggle("hidden", !message);
+}
+
+function boardUsage(snap) {
+  const total = snap.total_calls || 0;
+  const unknown = snap.unknown_usage || 0;
+  if (!total) return snap.active_calls?.length ? "等待结果" : "暂无已结束调用";
+  if (unknown === total) return `${total} 次 · 用量未知`;
+  return `${total} 次 · ~${snap.total_tokens_est} tok${unknown ? "（另有 " + unknown + " 次未知）" : ""}`;
+}
+
 async function loadJobsBoard(silent = false) {
   if (!invoke) return;
+  const seq = ++boardRequest;
   try {
-    jobsSnap = await invoke("jobs_snapshot");
-    const runCnt = jobsSnap.running_count || 0;
+    const snapshot = await invoke("jobs_snapshot");
+    if (seq !== boardRequest || !statusData?.mounted) return;
+    jobsSnap = snapshot;
+    boardWarning((snapshot.warnings || []).join(" · "));
+    const runCnt = (jobsSnap.running_count || 0) + (jobsSnap.active_calls || []).length;
     $("navBadgeJobs").classList.toggle("hidden", runCnt === 0);
     $("navBadgeJobs").textContent = String(runCnt);
-    $("sidebarUsageVal").textContent = `${jobsSnap.total_calls} 次 · ~${jobsSnap.total_tokens_est} tok`;
+    $("sidebarUsageVal").textContent = boardUsage(jobsSnap);
     if (currentTab === "jobs" || !silent) renderJobsBoard();
   } catch (e) {
+    if (seq !== boardRequest || !statusData?.mounted) return;
+    boardWarning("看板刷新失败，当前内容可能已过期。请检查数据目录权限后刷新。");
     if (!silent) showToast("加载任务板失败：" + e, true);
   }
+}
+
+function renderTimings(traces) {
+  const groups = new Map();
+  for (const t of traces) {
+    if (!["sync", "async"].includes(t.kind)) continue;
+    const key = JSON.stringify([t.source, t.target, t.model, t.quick, t.kind]);
+    if (!groups.has(key)) groups.set(key, {t, success:[], total:0});
+    const group = groups.get(key);
+    group.total++;
+    if (t.ok) group.success.push(t.duration_ms);
+  }
+  const seconds = ms => (ms / 1000).toFixed(2) + " s";
+  $("timingStats").classList.toggle("hidden", !groups.size);
+  $("timingRows").innerHTML = Array.from(groups.values(), ({t, success, total}) => {
+    success.sort((a,b) => a-b);
+    const n = success.length;
+    const median = (success[Math.floor((n-1)/2)] + success[Math.floor(n/2)]) / 2;
+    const stats = [`成功 ${n}/${total}`, n ? "中位数 " + seconds(median) : "",
+      n >= 20 ? "P95 " + seconds(success[Math.ceil(.95*n)-1]) : ""].filter(Boolean);
+    const label = `${t.source} → ${t.target} · ${t.model || "default"} · ${t.kind === "async" ? "异步" : "同步"}${t.quick ? " · 轻量" : ""}`;
+    return `<div class="card-title-row"><span>${escapeHtml(label)}</span><span>${stats.join(" · ")}</span></div>`;
+  }).join("");
 }
 
 function renderJobsBoard() {
   if (!jobsSnap) return;
   $("jobsRunCnt").textContent = String(jobsSnap.running_count || 0);
   $("jobsAllCnt").textContent = String((jobsSnap.jobs || []).length);
-  $("tracesSummaryTitle").textContent = `调用追踪与用量明细（${jobsSnap.total_calls} 次调用 · ~${jobsSnap.total_tokens_est} tokens）`;
+  $("tracesSummaryTitle").textContent = boardUsage(jobsSnap);
+  const active = j => ["running", "cancelling"].includes(j.status);
 
   // Swarm Overview
   const latestFlow = (jobsSnap.flows || [])[0];
-  if (latestFlow) {
+  if (latestFlow && latestFlow.groups.some(g => g.job_ids.some(id => jobsSnap.jobs.some(j => j.id === id)))) {
+    const ids = latestFlow.groups.flatMap(g => g.job_ids);
+    const members = jobsSnap.jobs.filter(j => ids.includes(j.id));
+    $("swarmGoalBadge").textContent = members.some(active) ? "团队协作中" :
+      members.length < ids.length ? "部分记录不可见" :
+      members.every(j => j.status === "done") ? "全部完成" : "存在失败或取消";
     $("swarmOverviewCard").classList.remove("hidden");
     $("swarmGoalTitle").textContent = `协作目标：${latestFlow.goal}`;
     const jobMap = new Map((jobsSnap.jobs || []).map((j) => [j.id, j]));
@@ -533,27 +582,31 @@ function renderJobsBoard() {
   }
 
   // Jobs list
-  const list = (jobsSnap.jobs || []).filter((j) => (jobsFilter === "running" ? j.status === "running" : true));
+  const list = (jobsSnap.jobs || []).filter((j) => (jobsFilter === "running" ? active(j) : true));
   const retryOptions = [
     ...(statusData?.sub_harnesses || []).filter((h) => h.callable).map((h) => `<option value="${escapeHtml(h.id)}">${escapeHtml(h.display_name)}</option>`),
     ...(apiVaultState?.models || []).filter((m) => m.enabled).map((m) => `<option value="api:${escapeHtml(m.id)}">API: ${escapeHtml(m.display_name)}</option>`),
   ].join("");
 
+  const opened = new Set(Array.from($("jobsList").querySelectorAll("details[open]"), d => d.dataset.output));
+  const selected = new Map(Array.from($("jobsList").querySelectorAll(".retry-sel"), s => [s.dataset.retrySel, s.value]));
   if (!list.length) {
-    $("jobsList").innerHTML = `<div class="empty-state"><strong>当前暂无${jobsFilter === "running" ? "运行中的" : ""}委派任务</strong>通过 /orch-codex、/orch-agy、/orch-claude 或 /orch-flow 派发异步任务后，进度与协作记录会实时显示在这里。</div>`;
+    $("jobsList").innerHTML = `<div class="empty-state"><strong>当前暂无${jobsFilter === "running" ? "运行中的" : ""}委派任务</strong>${jobsFilter === "running" && jobsSnap.jobs.length ? "点「近期」查看已结束的任务。" : "使用 /orch-codex、/orch-agy 或 /orch-flow 派发后台任务。同步调用见上方追踪。"}</div>`;
   } else {
     $("jobsList").innerHTML = list
       .map((j) => {
         const badge =
-          j.stalled ? `<span class="badge badge-red">疑似卡死 · 请处理</span>` :
+          j.status === "interrupted" ? `<span class="badge badge-red">连接中断 · 结果待核对</span>` :
+          j.stalled ? `<span class="badge badge-red">已超过 3 分钟</span>` :
           j.status === "running" ? `<span class="badge badge-blue">运行中</span>` :
           j.status === "done" ? `<span class="badge badge-green">已完成</span>` :
-          j.status === "cancelled" ? `<span class="badge">已终止</span>` :
+          j.status === "cancelling" ? `<span class="badge">正在取消</span>` :
+          j.status === "cancelled" ? `<span class="badge">已取消等待</span>` :
           `<span class="badge badge-red">失败</span>`;
         const sec = ((j.duration_ms || 0) / 1000).toFixed(1) + "s";
         const bodyOut = j.output || j.error || "";
         return `<div class="item-row" style="flex-direction:column;align-items:stretch;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
             <div class="item-title">
               <strong>${escapeHtml(j.role || j.target)}</strong>
               <code>${escapeHtml(j.target)}</code>
@@ -562,18 +615,23 @@ function renderJobsBoard() {
               <span class="muted">${sec}</span>
             </div>
             <div class="item-actions">
-              ${j.status === "running" ? `<button class="btn btn-danger-outline btn-sm" data-job-cancel="${escapeHtml(j.id)}">终止</button>` : ""}
-              ${(j.stalled || j.status === "failed" || j.status === "cancelled") && retryOptions ? `<select class="retry-sel" data-retry-sel="${escapeHtml(j.id)}" style="width:130px;padding:4px 6px;font-size:11.5px;">${retryOptions}</select><button class="btn btn-primary btn-sm" data-job-retry="${escapeHtml(j.id)}">换模型续跑</button>` : ""}
+              ${j.status === "running" ? `<button class="btn btn-danger-outline btn-sm" data-job-cancel="${escapeHtml(j.id)}">请求取消</button>` : ""}
+              ${(j.status === "failed" || (j.status === "cancelled" && j.readonly)) && retryOptions ? `<select class="retry-sel" data-retry-sel="${escapeHtml(j.id)}" style="width:130px;padding:4px 6px;font-size:11.5px;">${retryOptions}</select><button class="btn btn-primary btn-sm" data-job-retry="${escapeHtml(j.id)}">重新派发</button>` : ""}
               ${bodyOut ? `<button class="btn btn-secondary btn-sm" data-job-copy="${escapeHtml(j.id)}">复制结果</button>` : ""}
             </div>
           </div>
           <div class="item-meta" style="margin-top:4px;">${escapeHtml(j.prompt.slice(0, 140))}</div>
+          <div class="item-meta">${escapeHtml(j.id)}${j.worktree_path ? " · 请在清理前取回改动 " + escapeHtml(j.worktree_path) : ""}</div>
           ${j.diff_summary ? `<div class="dirty-pre" style="margin:6px 0 0;">Worktree Diff:\n${escapeHtml(j.diff_summary)}</div>` : ""}
-          ${bodyOut ? `<details style="margin-top:6px;"><summary class="muted" style="cursor:pointer;">查看完整输出 / 报错</summary><div class="dirty-pre" style="margin-top:6px;">${escapeHtml(bodyOut)}</div></details>` : ""}
+          ${bodyOut ? `<details data-output="${escapeHtml(j.id)}" ${opened.has(j.id) ? "open" : ""} style="margin-top:6px;"><summary class="muted" style="cursor:pointer;">查看完整输出 / 报错</summary><div class="dirty-pre" style="margin-top:6px;">${escapeHtml(bodyOut)}</div></details>` : ""}
         </div>`;
       })
       .join("");
 
+    $("jobsList").querySelectorAll(".retry-sel").forEach(s => {
+      const previous = selected.get(s.dataset.retrySel);
+      if (previous && Array.from(s.options).some(o => o.value === previous)) s.value = previous;
+    });
     $("jobsList").querySelectorAll("[data-job-cancel]").forEach((b) => b.addEventListener("click", async () => {
       try { showToast(await invoke("jobs_cancel", { jobId: b.dataset.jobCancel })); await loadJobsBoard(); } catch (e) { showToast(String(e), true); }
     }));
@@ -596,9 +654,25 @@ function renderJobsBoard() {
 
   // Traces
   const traces = jobsSnap.traces || [];
-  $("tracesList").innerHTML = traces.length
-    ? traces.map((t) => `<div class="item-row"><div class="item-main"><div class="item-title"><code>${escapeHtml(t.target)}</code><span>${escapeHtml(t.model)}</span><span class="badge ${t.ok ? "badge-green" : "badge-red"}">${t.ok ? "OK" : "ERR"}</span></div><div class="item-meta">${escapeHtml(t.ts)} · ${t.duration_ms}ms · ~${t.est_tokens} tok · ${escapeHtml(t.summary)}</div></div></div>`).join("")
-    : `<div class="muted">暂无调用追踪记录。</div>`;
+  renderTimings(traces);
+  const live = jobsSnap.active_calls || [];
+  $("activeCalls").innerHTML = live.map(t => `<div class="item-row">
+    <div class="item-title"><span class="badge badge-blue">同步等待中</span>
+    ${escapeHtml(t.source)} → ${escapeHtml(t.target)} <span class="muted">${escapeHtml(t.model || "默认模型")}</span></div>
+    <span>${Math.max(0, Math.floor((Date.now()-t.started_at_ms)/1000))} s</span></div>`).join("");
+  $("tracesList").innerHTML = traces.length ? traces.map(t => {
+    const kind = {sync:"同步", async:"异步", memory:"记忆"}[t.kind] || "历史";
+    const route = (t.source ? t.source + " → " : "") + t.target;
+    const timing = [t.ts, t.spawn_ms == null ? null : `启动 ${t.spawn_ms} ms`,
+      t.first_output_ms == null ? null : `首输出 ${t.first_output_ms} ms`,
+      t.est_tokens == null ? "用量未知" : `~${t.est_tokens} tok`, t.summary].filter(Boolean);
+    return `<div class="item-row"><div class="item-main">
+      <div class="item-title"><span class="badge ${t.ok ? "badge-green" : "badge-red"}">${t.ok ? "成功" : "失败"}</span>
+      <span>${escapeHtml(route)}</span><span class="muted">${escapeHtml(t.model === "default" ? "默认模型" : t.model)}</span>
+      <span class="badge">${escapeHtml(kind)}${t.quick ? " · 轻量" : ""}</span>
+      <span class="elapsed">${(t.duration_ms / 1000).toFixed(2)} s</span></div>
+      <div class="item-meta">${escapeHtml(timing.join(" · "))}</div></div></div>`;
+  }).join("") : live.length ? "" : '<div class="muted">暂无追踪记录。通过 OrchRoam 委派后，成功或失败的调用都会显示在这里。</div>';
 }
 
 document.querySelectorAll("#jobsFilterSeg .seg-btn").forEach((b) => {
@@ -610,8 +684,10 @@ document.querySelectorAll("#jobsFilterSeg .seg-btn").forEach((b) => {
 });
 $("btnRefreshJobs").addEventListener("click", () => loadJobsBoard(false));
 $("btnClearJobs").addEventListener("click", async () => {
-  const n = await invoke("jobs_clear_finished");
-  showToast(`已清理 ${n} 条历史任务`);
+  try {
+    const n = await invoke("jobs_clear_finished");
+    showToast(`已清理 ${n} 条历史任务，保留有改动或无法安全清理的工作区。`);
+  } catch (e) { showToast(String(e), true); }
   await loadJobsBoard(false);
 });
 
@@ -840,6 +916,7 @@ function renderSubHarnesses(list) {
   $("subHarnessGrid").innerHTML = list.map((h) => {
     let badge = "", dot = "dot-gray", actions = "";
     if (!h.installed) { badge = `<span class="badge">未安装</span>`; actions = `<button class="btn btn-secondary btn-sm" data-open-ext="${escapeHtml(h.install_url)}">官方下载</button>`; }
+    else if (h.startup_issue) { dot = "dot-amber"; badge = '<span class="badge badge-amber">安装异常</span>'; }
     else if (!h.logged_in) { dot = "dot-amber"; badge = `<span class="badge badge-amber">已安装 · 未登录</span>`; actions = `<button class="btn btn-primary btn-sm" data-auth-id="${escapeHtml(h.id)}" data-auth-switch="false">终端登录</button>`; }
     else if (h.is_current_host) { dot = "dot-green"; badge = `<span class="badge badge-blue">当前主控（防递归）</span>`; }
     else {
@@ -847,7 +924,7 @@ function renderSubHarnesses(list) {
       badge = h.enabled ? `<span class="badge badge-green">已就绪</span>` : `<span class="badge">已停用</span>`;
       actions = `<button class="btn btn-ghost btn-sm" data-auth-id="${escapeHtml(h.id)}" data-auth-switch="true">切号</button><label class="toggle" style="margin-left:auto;"><input type="checkbox" data-sub-toggle="${escapeHtml(h.id)}" ${h.enabled ? "checked" : ""} /><span class="toggle-slider"></span></label>`;
     }
-    return `<div class="engine-card"><div class="engine-head"><div style="display:flex;align-items:center;gap:7px;"><span class="dot ${dot}"></span><strong>${escapeHtml(h.display_name)}</strong></div>${badge}</div><div class="engine-desc">${escapeHtml(h.strengths)}</div><div class="engine-foot">${actions}</div></div>`;
+    return `<div class="engine-card"><div class="engine-head"><div style="display:flex;align-items:center;gap:7px;"><span class="dot ${dot}"></span><strong>${escapeHtml(h.display_name)}</strong></div>${badge}</div><div class="engine-desc">${escapeHtml(h.startup_issue || h.strengths)}</div><div class="engine-foot">${actions}</div></div>`;
   }).join("");
 
   $("subHarnessGrid").querySelectorAll("[data-open-ext]").forEach((b) => b.addEventListener("click", () => openUrl(b.dataset.openExt)));
@@ -1985,23 +2062,75 @@ $("btnManualPollOAuth").addEventListener("click", () => {
 });
 $("btnCancelOAuth").addEventListener("click", () => { stopOAuthFlow(loginOAuth); $("oauthPendingWrap").classList.add("hidden"); $("oauthIdleWrap").classList.remove("hidden"); });
 
-async function loadLoginOAuthRepos() {
-  $("oauthReposList").innerHTML = `<div class="muted">正在扫描你的个人仓库...</div>`;
-  try {
-    const resp = await invoke("github_discover_repos");
-    loginOAuth.username = resp.username; loginOAuth.repos = resp.repos || [];
-    $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${loginOAuth.repos.length} 个仓库）`;
-    $("oauthReposList").innerHTML = loginOAuth.repos.length
-      ? loginOAuth.repos.map((r) => `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" checked /><div class="item-main"><div class="item-title"><strong>${escapeHtml(r.full_name)}</strong>${r.private ? '<span class="badge">Private</span>' : ""}</div></div></div></label>`).join("")
-      : `<div class="muted">尚未发现名称含 Orchestrator 的仓库，可在下方一键新建。</div>`;
-  } catch (e) { $("oauthReposList").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`; }
+function repoHint(message = "", existing = null) {
+  const hint = $("newRepoHint");
+  hint.replaceChildren(message);
+  hint.classList.toggle("hidden", !message);
+  if (!message) return;
+  function action(label, run) {
+    const button = document.createElement("button");
+    button.className = "btn btn-ghost btn-sm";
+    button.textContent = label;
+    button.onclick = run;
+    hint.append(button);
+  }
+  if (existing) action("选中已有库", () => {
+    const item = Array.from(document.getElementsByName("oauthRepoSelect")).find(i => i.value === existing.clone_url);
+    if (item) { item.checked = true; item.focus(); repoHint(); }
+  });
+  else if (message.includes("同名")) action("刷新列表", () => loadLoginOAuthRepos());
+  action("修改名称", () => $("newRepoNameInput").select());
 }
 
-$("btnRefreshOAuthRepos").addEventListener("click", loadLoginOAuthRepos);
+async function loadLoginOAuthRepos(created = null) {
+  const list = $("oauthReposList");
+  const previous = new Map(Array.from(list.querySelectorAll("input"), i => [i.value, i.checked]));
+  const owner = loginOAuth.username;
+  const oldRepos = loginOAuth.repos || [];
+  const refresh = $("btnRefreshOAuthRepos");
+  const create = $("btnCreateRepoFromTpl");
+  refresh.disabled = create.disabled = true;
+  try {
+    const resp = await invoke("github_discover_repos");
+    const repos = resp.repos || [];
+    // The server filters by name/topic. Keep newly created custom names visible in this session.
+    const extras = owner === resp.username ? oldRepos.filter(r => r.justCreated) : [];
+    if (created?.clone_url && owner === resp.username) extras.unshift({...created, justCreated:true});
+    for (const repo of extras) {
+      if (!repos.some(r => r.clone_url === repo.clone_url)) repos.unshift(repo);
+    }
+    loginOAuth.username = resp.username;
+    loginOAuth.repos = repos;
+    $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${repos.length} 个仓库）`;
+    list.innerHTML = repos.length
+      ? repos.map(r => {
+          const checked = owner !== resp.username || previous.get(r.clone_url) !== false;
+          return `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" ${checked ? "checked" : ""} /><div class="item-main"><div class="item-title"><strong>${escapeHtml(r.full_name)}</strong>${r.private ? '<span class="badge">Private</span>' : ""}</div></div></div></label>`;
+        }).join("")
+      : '<div class="muted">尚未发现匹配的仓库，可在下方新建。</div>';
+    repoHint();
+  } catch (e) {
+    repoHint((created ? "新库已创建，请勿重复提交。" : "") + "列表刷新失败，请重试。" + String(e));
+  } finally { refresh.disabled = create.disabled = false; }
+}
+
+$("newRepoNameInput").addEventListener("input", () => repoHint());
+$("btnRefreshOAuthRepos").addEventListener("click", () => loadLoginOAuthRepos());
 $("btnCreateRepoFromTpl").addEventListener("click", async () => {
-  const btn = $("btnCreateRepoFromTpl"); btn.disabled = true;
-  try { const c = await invoke("github_create_repo", { repoName: $("newRepoNameInput").value.trim() || "Orchestrator" }); $("newRepoNameInput").value = ""; showToast(`已创建私有库：${c.full_name}`); await loadLoginOAuthRepos(); }
-  catch (e) { showToast(String(e), true); } finally { btn.disabled = false; }
+  const btn = $("btnCreateRepoFromTpl");
+  const input = $("newRepoNameInput");
+  const repoName = input.value.trim();
+  if (!repoName) { input.focus(); return repoHint("请输入新仓库名称。"); }
+  const existing = (loginOAuth.repos || []).find(r => r.name.toLowerCase() === repoName.toLowerCase());
+  if (existing) return repoHint("此账号已有同名仓库。", existing);
+  btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = true;
+  try {
+    const c = await invoke("github_create_repo", {repoName});
+    input.value = "";
+    showToast(`已创建私有库：${c.full_name}`);
+    await loadLoginOAuthRepos(c);
+  } catch (e) { repoHint(String(e)); }
+  finally { btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = false; }
 });
 $("btnMountSelectedRepos").addEventListener("click", async () => {
   const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked')).map((i) => i.value);

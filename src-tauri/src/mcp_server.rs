@@ -60,7 +60,9 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
         当前可调用的附属子 Harness：{subs}（已自动屏蔽自身 `{host}` 以防递归套娃）。\
         新会话请优先调用 orch_bootstrap_context（可传 capsule 参数切换不同场景仓库，或调 orch_list_capsules 查看全部已连接仓库）；\
         沉淀习惯用 orch_memory_add_habit / orch_memory_supersede / orch_memory_delete；\
-        调度子引擎用 orch_delegate_sub_harness 或 orch_call_api_model。",
+        日常短任务由主控处理。用户点名引擎时尊重其选择。纯文本独立意见可在用户允许传输时用 orch_call_api_model。\
+        读仓库或独立检查优先 orch_job_spawn(target, prompt)，记录返回的 id 并用 orch_job_status 取回结果。\
+        仅需要立即等待时用 orch_delegate_sub_harness。互不依赖的步骤可用 orch_flow_run 并行，写入时启用隔离。",
         host = current_host,
         subs = if callable_names.is_empty() {
             "无（仅本主控独立执行）".to_string()
@@ -156,7 +158,7 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                     ))
                 } else if pname == "orch-flow" {
                     Some(format!(
-                        "【OrchRoam 跨宿主异步工作流】当前宿主：{}。请先调用 `orch_bootstrap_context` 查看可用子引擎与 workflow_templates，再通过 `orch_flow_run` 启动多模型并行/串联协作流水线。",
+                        "【OrchRoam 跨宿主异步工作流】当前宿主：{}。请先调用 `orch_bootstrap_context` 查看可用子引擎与 workflow_templates，再通过 `orch_flow_run` 并行派发互不依赖的步骤。",
                         current_host
                     ))
                 } else if let Some(ref reg) = reg_opt {
@@ -257,6 +259,7 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
         let _ = writeln!(stdout, "{}", resp);
         let _ = stdout.flush();
     }
+    jobs::drain_workers();
 }
 
 fn check_memory_delta(orch_home: &Path, last_seen_ver: &mut u64, current_host: &str) -> Option<String> {
@@ -341,12 +344,13 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
         }),
         json!({
             "name": "orch_delegate_sub_harness",
-            "description": format!("{} 通用多子 Harness 调度入口（当前可用: {}），内置防递归保护。", tag, if callable_ids.is_empty() { "无".to_string() } else { callable_ids.join(", ") }),
+            "description": format!("{} 同步等待子引擎完成，短任务尽量由主控完成，长任务优先 orch_job_spawn（当前可用: {}），内置防递归保护。", tag, if callable_ids.is_empty() { "无".to_string() } else { callable_ids.join(", ") }),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "harness": { "type": "string", "description": "目标子 Harness ID（如 antigravity / codex / claude / opencode / gemini）" },
                     "prompt": { "type": "string", "description": "脱敏后的明确任务指令（含 Goal/Scope/Constraints/Verification）" },
+                    "quick": { "type": "boolean", "description": "仅在指定 Codex 只读轻量任务时可选，启用临时会话和 low 推理强度。默认关闭。" },
                     "model": { "type": "string", "description": "可选指定模型名" },
                     "cwd": { "type": "string", "description": "可选工作目录" },
                     "readonly": { "type": "boolean", "default": true, "description": "是否以只读/计划模式执行（默认 true）" }
@@ -536,6 +540,7 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
                     "prompt": { "type": "string" },
                     "cwd": { "type": "string" },
                     "sandbox": { "type": "string", "enum": ["read-only", "workspace-write"] },
+                    "quick": { "type": "boolean", "description": "仅在指定 Codex 只读轻量任务时可选，启用临时会话和 low 推理强度。默认关闭。" },
                     "model": { "type": "string" }
                 },
                 "required": ["prompt"]
@@ -545,12 +550,13 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
 
     tools.push(json!({
         "name": "orch_job_spawn",
-        "description": format!("{} 后台异步派发子任务给指定子引擎或 API 模型（api:<id>），立即返回 job_id 并在 OrchRoam 委派看板实时展示；支持 isolate_workspace=true 开启独立 git worktree 防冲突。", tag),
+        "description": format!("{} 后台异步派发子任务给指定子引擎或 API 模型（api:<id>），立即返回 id（查询时作为 job_id） 并在 OrchRoam 委派看板实时展示；支持 isolate_workspace=true 开启独立 git worktree 防冲突。", tag),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": { "type": "string", "description": "子引擎名（codex/antigravity/claude/opencode/workbuddy）或 api:<model_id>" },
                 "prompt": { "type": "string" },
+                "quick": { "type": "boolean", "description": "仅在指定 Codex 只读轻量任务时可选，启用临时会话和 low 推理强度。默认关闭。" },
                 "model": { "type": "string" },
                 "cwd": { "type": "string" },
                 "readonly": { "type": "boolean" },
@@ -577,7 +583,7 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
     }));
     tools.push(json!({
         "name": "orch_job_cancel",
-        "description": format!("{} 终止指定运行中的异步任务并清理其临时 worktree。", tag),
+        "description": format!("{} 请求取消后台任务并保留工作区，外部服务可能继续执行。", tag),
         "inputSchema": {
             "type": "object",
             "properties": { "job_id": { "type": "string" } },
@@ -603,6 +609,7 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
                             "group": { "type": "string" },
                             "prompt": { "type": "string" },
                             "readonly": { "type": "boolean" },
+                            "quick": { "type": "boolean", "description": "仅在指定 Codex 只读轻量任务时可选，启用临时会话和 low 推理强度。默认关闭。" },
                             "model": { "type": "string" }
                         },
                         "required": ["role", "target", "prompt"]
@@ -622,6 +629,21 @@ fn text_ok(s: String) -> Value {
 
 fn text_err(s: String) -> Value {
     json!({ "isError": true, "content": [{ "type": "text", "text": s }] })
+}
+
+fn dispatch_sync(home: &Path, host: &str, target: &str, args: &Value, readonly: bool) -> Value {
+    let start = std::time::Instant::now();
+    let model = args["model"].as_str();
+    let prompt = args["prompt"].as_str().unwrap_or("");
+    let mut dispatch = crate::harnesses::Dispatch {
+        quick: args["quick"].as_bool().unwrap_or(false),
+        ..Default::default()
+    };
+    let _activity = jobs::SyncActivity::start(host, &normalize_host(target), model.unwrap_or_default());
+    let result = delegate_to_sub_harness(home, host, target, prompt, model, args["cwd"].as_str(), readonly, &mut dispatch);
+    jobs::trace_result(host, &normalize_host(target), model.unwrap_or_default(),
+        start.elapsed().as_millis() as i64, None, &result, &dispatch);
+    result.map_or_else(text_err, text_ok)
 }
 
 fn handle_tool_call(
@@ -770,15 +792,8 @@ fn handle_tool_call(
             }
         }
         "orch_delegate_sub_harness" => {
-            let harness = args.get("harness").and_then(|v| v.as_str()).unwrap_or("");
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-            let model = args.get("model").and_then(|v| v.as_str());
-            let cwd = args.get("cwd").and_then(|v| v.as_str());
-            let readonly = args.get("readonly").and_then(|v| v.as_bool()).unwrap_or(true);
-            match delegate_to_sub_harness(orch_home, current_host, harness, prompt, model, cwd, readonly) {
-                Ok(out) => text_ok(out),
-                Err(e) => text_err(e),
-            }
+            let harness = args["harness"].as_str().unwrap_or("");
+            dispatch_sync(orch_home, current_host, harness, args, args["readonly"].as_bool().unwrap_or(true))
         }
         "orch_list_api_models" => {
             if !api_vault::vault_exists(orch_home) {
@@ -803,21 +818,14 @@ fn handle_tool_call(
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
             let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
             let sys = args.get("system_prompt").and_then(|v| v.as_str());
-            let Some(pass) = api_vault::load_ephemeral_passphrase() else {
-                return text_err("API 模型保险箱未解锁，请先在 OrchRoam 客户端解锁。".to_string());
-            };
-            match api_vault::load_vault(orch_home, &pass) {
-                Ok(models) => {
-                    if let Some(entry) = models.iter().find(|m| m.id == id && m.enabled) {
-                        match api_vault::call_openai_compatible(entry, prompt, sys) {
-                            Ok(reply) => text_ok(reply),
-                            Err(e) => text_err(e),
-                        }
-                    } else {
-                        text_err(format!("未找到已启用的 API 子模型 '{}'，请先调用 orch_list_api_models 查询。", id))
-                    }
+            match api_vault::enabled_entry(orch_home, id) {
+                Ok(entry) => api_vault::call_traced(&entry, prompt, sys, current_host)
+                    .map_or_else(text_err, text_ok),
+                Err(e) => {
+                    jobs::trace_result(current_host, &format!("api:{id}"), "", 0, None,
+                        &Err(e.clone()), &Default::default());
+                    text_err(e)
                 }
-                Err(e) => text_err(e),
             }
         }
         "orch_memory_search" => {
@@ -1007,7 +1015,8 @@ fn handle_tool_call(
             }
         }
         "orch_job_spawn" => {
-            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let target = args.get("target").or_else(||args.get("harness"))
+                .and_then(Value::as_str).unwrap_or("").to_string();
             let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let model = args.get("model").and_then(|v| v.as_str()).map(String::from);
             let cwd = args.get("cwd").and_then(|v| v.as_str()).map(String::from);
@@ -1024,6 +1033,7 @@ fn handle_tool_call(
                 cwd,
                 readonly,
                 isolate,
+                args["quick"].as_bool().unwrap_or(false),
                 None,
                 group_name,
                 role,
@@ -1058,9 +1068,15 @@ fn handle_tool_call(
             if steps.is_empty() {
                 return text_err("steps 不能为空".to_string());
             }
-            let flow_id = format!("flow-{}", chrono::Utc::now().timestamp_millis());
+            if steps.iter().any(|s| ["prompt", "target"].iter().any(|k| s[*k].as_str().unwrap_or("").trim().is_empty())) {
+                return text_err("每个步骤都需要 target 和 prompt，未提交任何任务。".into());
+            }
+            let writes = steps.iter().filter(|s| s["readonly"].as_bool() == Some(false)).count();
+            let isolate = isolate || writes > 1;
+            let flow_id = jobs::gen_id("flow");
+            let mut errors = vec![];
             let mut group_map: Vec<(String, Vec<String>)> = Vec::new();
-            jobs::post_board_message(&flow_id, &format!("@{}", current_host), "@all", "brief", &format!("启动团队协作目标：{}", goal));
+            jobs::post_board_message(&flow_id, &format!("@{}", current_host), "@all", "brief", &format!("启动团队协作 {}", flow_id));
 
             for st in steps {
                 let role = st.get("role").and_then(|v| v.as_str()).unwrap_or("worker").to_string();
@@ -1069,7 +1085,7 @@ fn handle_tool_call(
                 let pr = st.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let ro = st.get("readonly").and_then(|v| v.as_bool()).unwrap_or(true);
                 let model = st.get("model").and_then(|v| v.as_str()).map(String::from);
-                if let Ok(job) = jobs::spawn_async_job(
+                match jobs::spawn_async_job(
                     orch_home.to_path_buf(),
                     current_host.to_string(),
                     target,
@@ -1078,14 +1094,18 @@ fn handle_tool_call(
                     cwd.clone(),
                     ro,
                     isolate,
+                    st["quick"].as_bool().unwrap_or(false),
                     Some(flow_id.clone()),
                     Some(grp.clone()),
                     Some(format!("@{}", role)),
                 ) {
-                    if let Some(existing) = group_map.iter_mut().find(|(g, _)| *g == grp) {
-                        existing.1.push(job.id);
-                    } else {
-                        group_map.push((grp, vec![job.id]));
+                    Err(e) => errors.push(format!("{role}: {e}")),
+                    Ok(job) => {
+                        if let Some(existing) = group_map.iter_mut().find(|(g, _)| *g == grp) {
+                            existing.1.push(job.id);
+                        } else {
+                            group_map.push((grp, vec![job.id]));
+                        }
                     }
                 }
             }
@@ -1099,8 +1119,13 @@ fn handle_tool_call(
                     .map(|(name, job_ids)| jobs::FlowGroup { name, job_ids })
                     .collect(),
             };
-            jobs::save_flow(&flow);
-            text_ok(serde_json::to_string_pretty(&flow).unwrap_or_default())
+            if !flow.groups.is_empty() {
+                if let Err(e) = jobs::save_flow(&flow) { errors.push(format!("工作流保存失败: {e}")); }
+            }
+            let info = serde_json::to_string_pretty(&flow).unwrap_or_default();
+            if errors.is_empty() { text_ok(info) } else {
+                text_err(format!("派发未全部成功，请勿重复提交已有任务。{}\n{}", errors.join("；"), info))
+            }
         }
         "orch_memory_supersede" => {
             let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
@@ -1168,24 +1193,9 @@ fn handle_tool_call(
             Ok(s) => text_ok(s),
             Err(e) => text_err(e),
         },
-        "orch_agy_run" => {
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-            let model = args.get("model").and_then(|v| v.as_str());
-            match delegate_to_sub_harness(orch_home, current_host, "antigravity", prompt, model, None, true) {
-                Ok(s) => text_ok(s),
-                Err(e) => text_err(e),
-            }
-        }
-        "orch_codex_run" => {
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-            let cwd = args.get("cwd").and_then(|v| v.as_str());
-            let model = args.get("model").and_then(|v| v.as_str());
-            let readonly = args.get("sandbox").and_then(|v| v.as_str()).unwrap_or("read-only") == "read-only";
-            match delegate_to_sub_harness(orch_home, current_host, "codex", prompt, model, cwd, readonly) {
-                Ok(s) => text_ok(s),
-                Err(e) => text_err(e),
-            }
-        }
+        "orch_agy_run" => dispatch_sync(orch_home, current_host, "antigravity", args, true),
+        "orch_codex_run" => dispatch_sync(orch_home, current_host, "codex", args,
+            args["sandbox"].as_str() != Some("workspace-write")),
         _ => text_err(format!("Unknown tool: {}", name)),
     }
 }

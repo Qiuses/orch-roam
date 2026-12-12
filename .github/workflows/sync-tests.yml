@@ -36,3 +36,21 @@ jobs:
           workspaces: "./src-tauri -> target"
       - name: Test with isolated local repositories
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Test CLI routing and isolated jobs with mock engines
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --locked
+          node scripts/delegation.cjs src-tauri/target/debug/orch-roam
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/recovery-browser.cjs

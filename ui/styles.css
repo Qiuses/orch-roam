@@ -653,3 +653,18 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:f
 .sync-notice p { margin: 5px 0 10px; color: var(--text-secondary); }
 #syncFailure { border-left-color: #cd5145; }
 #syncFailureText { white-space: pre-wrap; max-height: 145px; overflow-y: auto; }
+
+/* Delegation history */
+#jobsWarning { color: var(--amber); background: var(--amber-bg); padding: 10px 14px; border-radius: var(--radius); }
+#tracesList { max-height: 245px; overflow-y: auto; }
+#tracesList .item-row { padding: 9px 12px; }
+#tracesList .item-title .elapsed { margin-left: auto; font-variant-numeric: tabular-nums; }
+#panel-jobs .item-meta, #panel-jobs .dirty-pre, #panel-jobs code { overflow-wrap: anywhere; }
+#panel-jobs .item-actions, #panel-jobs .card-title-row { flex-wrap: wrap; }
+#panel-jobs .empty-state { padding: 16px; }
+#panel-jobs .trace-note { margin-top: 10px; }
+
+#activeCalls:not(:empty) { margin-bottom: 8px; }
+#timingStats { margin-top: 12px; font-size: 12px; }
+#timingStats summary { cursor: pointer; color: var(--accent); }
+#timingRows { margin-top: 10px; max-height: 190px; overflow-y: auto; overflow-wrap: anywhere; }

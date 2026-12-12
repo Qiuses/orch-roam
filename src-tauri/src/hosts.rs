@@ -568,7 +568,7 @@ pub fn sync_host_skills(
                     &sk,
                     &format!("OrchRoam 跨宿主异步编排: 直接点名委派 {} 在后台异步执行任务并在委派看板实时追踪。", h.display_name),
                     &format!(
-                        "# {p}{sk} — OrchRoam 跨宿主异步编排（点对点直调 {disp}）\n\n收到 `{p}{sk}` 后，立即调用 `my-orchestrator` MCP 的 `orch_job_spawn(harness=\"{hid}\", ...)` 将用户任务异步派发给 {disp}，并汇报任务 ID 供在 OrchRoam 委派看板实时追踪。\n",
+                        "# {p}{sk} — OrchRoam 跨宿主异步编排（点对点直调 {disp}）\n\n收到 `{p}{sk}` 后，立即调用 `my-orchestrator` MCP 的 `orch_job_spawn(target=\"{hid}\", prompt=\"用户任务\", readonly=true)` 将明确的任务异步派发给 {disp}。写任务需用户允许，指定仓库根目录 cwd、readonly=false 和 isolate_workspace=true。返回 id 后继续主任务，用 orch_job_status(job_id=id) 取回结果并验收，避免重复提交。\n",
                         sk = sk,
                         p = prefix,
                         disp = h.display_name,

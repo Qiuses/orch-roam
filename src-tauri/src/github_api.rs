@@ -505,6 +505,21 @@ pub fn list_user_orchestrator_repos(token: &str) -> Result<(String, Vec<Discover
     Ok((username, out))
 }
 
+fn create_error(body: &str) -> String {
+    let json = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let duplicate = |text: &str| text.to_ascii_lowercase().contains("name already exists");
+    let taken = duplicate(json["message"].as_str().unwrap_or_default())
+        || json["errors"].as_array().into_iter().flatten().any(|e| {
+            duplicate(e.as_str().or_else(|| e["message"].as_str()).unwrap_or_default())
+                || (e["field"] == "name" && e["code"] == "already_exists")
+        });
+    if taken {
+        "此账号已有同名仓库，请选用已有库或修改名称（HTTP 422）".into()
+    } else {
+        "GitHub 未通过创建校验或暂时限制了请求。请检查仓库名称，稍后再试（HTTP 422）".into()
+    }
+}
+
 /// One-click create a brand-new private Orchestrator repo directly from Qiuses/orchestrator-template!
 pub fn create_capsule_from_template(token: &str, repo_name: &str) -> Result<DiscoveredRepo, String> {
     let clean_name = repo_name.trim();
@@ -522,7 +537,10 @@ pub fn create_capsule_from_template(token: &str, repo_name: &str) -> Result<Disc
         .set("Accept", "application/vnd.github+json")
         .set("Authorization", &format!("Bearer {}", token.trim()))
         .send_json(body)
-        .map_err(friendly_http_err)?
+        .map_err(|e| match e {
+            ureq::Error::Status(422, resp) => create_error(&resp.into_string().unwrap_or_default()),
+            other => friendly_http_err(other),
+        })?
         .into_json::<Value>()
         .map_err(|e| format!("解析新建仓库响应失败: {}", e))?;
 
@@ -541,6 +559,19 @@ pub fn create_capsule_from_template(token: &str, repo_name: &str) -> Result<Disc
 #[cfg(test)]
 mod sync_tests {
     use super::*;
+
+    #[test]
+    fn create_rejects_blank_and_distinguishes_name_conflicts() {
+        assert!(create_capsule_from_template("", "   ").is_err());
+        for body in [
+            r#"{"message":"Could not clone: Name already exists on this account"}"#,
+            r#"{"errors":[{"field":"name","code":"already_exists"}]}"#,
+            r#"{"errors":["Name already exists"]}"#,
+        ] {
+            assert!(create_error(body).contains("已有同名"));
+        }
+        assert!(!create_error(r#"{"errors":[{"field":"name","code":"invalid"}]}"#).contains("同名"));
+    }
 
     #[test]
     fn api_rechecks_remote_and_retries_without_overwriting() {

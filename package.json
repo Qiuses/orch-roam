@@ -1,6 +1,6 @@
 {
   "name": "orch-roam",
-  "version": "5.2.1",
+  "version": "5.2.2",
   "private": true,
   "description": "OrchRoam — Cross-platform Personal Agent Orchestrator desktop app & MCP runtime",
   "scripts": {

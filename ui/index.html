@@ -14,7 +14,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.1</span></div>
+          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.2</span></div>
           <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 跨机漫游</div>
         </div>
       </div>
@@ -71,9 +71,10 @@
           <div class="field">
             <label>没有合适的仓库？一键从空白模板新建私有仓库</label>
             <div class="input-row">
-              <input id="newRepoNameInput" type="text" placeholder="例如：Orchestrator 或 orch-writing" />
+              <input id="newRepoNameInput" aria-label="新仓库名称" aria-describedby="newRepoHint" type="text" placeholder="例如：Orchestrator 或 orch-writing" />
               <button id="btnCreateRepoFromTpl" class="btn btn-secondary btn-sm">新建私有库</button>
             </div>
+            <div id="newRepoHint" role="status" class="muted hidden" style="margin-top:8px"></div>
           </div>
           <div class="field">
             <label>默认启用的桌面主控（挂载后绝不强杀软件，可在工作台按需操作）</label>
@@ -118,7 +119,7 @@
         <div class="brand">
           <div class="logo">OR</div>
           <div>
-            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.1</span></div>
+            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.2</span></div>
             <div class="brand-sub" data-i18n="app_sub">跨宿主异步工作台</div>
           </div>
         </div>
@@ -176,7 +177,7 @@
 
       <div class="sidebar-footer">
         <div class="usage-mini">
-          <span data-i18n="usage_label">本次追踪</span>
+          <span data-i18n="usage_label">本机追踪</span>
           <span id="sidebarUsageVal">0 次 · ~0 tok</span>
         </div>
         <button id="btnOpenGuideSide" class="nav-item" style="padding:6px 10px;">
@@ -218,6 +219,7 @@
             <span class="muted">身份口令 + 本机已就绪点对点子引擎</span>
           </div>
           <div id="quickCmdGrid" class="cmd-grid"></div>
+          <p class="item-meta">短任务交给当前主控。需要独立审查时点名子引擎，互不依赖的任务可用 /orch-flow 并行处理。派单后在「委派任务」查看结果。</p>
         </div>
 
         <div class="health-strip">
@@ -241,16 +243,32 @@
         <div class="page-header">
           <div>
             <h1>委派任务与协作看板</h1>
-            <p>实时监控跨宿主异步派发、Swarm 分组进度、共享协作留言板与调用追踪。</p>
+            <p>同步委派显示当前状态和耗时。异步任务可查看进度、结果与协作留言。</p>
           </div>
           <div class="page-actions">
             <div class="segmented" id="jobsFilterSeg">
               <button class="seg-btn active" data-jfilter="running">运行中 <span id="jobsRunCnt">0</span></button>
-              <button class="seg-btn" data-jfilter="all">全部 <span id="jobsAllCnt">0</span></button>
+              <button class="seg-btn" data-jfilter="all">近期 <span id="jobsAllCnt">0</span></button>
             </div>
             <button id="btnClearJobs" class="btn btn-secondary btn-sm">清理已完成</button>
             <button id="btnRefreshJobs" class="btn btn-secondary btn-sm">刷新</button>
           </div>
+        </div>
+
+        <div id="jobsWarning" class="hidden" role="alert"></div>
+        <div class="card">
+          <div class="card-title-row">
+            <h2>调用追踪</h2>
+            <span class="muted" id="tracesSummaryTitle"></span>
+          </div>
+          <div id="activeCalls" class="list-rows"></div>
+          <div id="tracesList" class="list-rows"></div>
+          <details id="timingStats" class="hidden">
+            <summary>按来源、引擎与模型比较耗时</summary>
+            <div id="timingRows"></div>
+            <p class="item-meta">基于最近 60 条追踪。中位数与 P95 仅统计成功调用，少于 20 次时不显示 P95。任务内容可能不同。</p>
+          </details>
+          <div class="item-meta trace-note">最近 60 条 · 仅统计经本机 OrchRoam 记录的调用。耗时包含启动和等待，首输出指 CLI 首次写入标准输出。</div>
         </div>
 
         <!-- Swarm Overview (Goal + Work Groups) -->
@@ -266,7 +284,7 @@
         <div class="card">
           <div class="card-title-row">
             <h2>异步委派任务</h2>
-            <span class="muted">超时 3 分钟自动预警，支持一键换引擎/模型续跑</span>
+            <span class="muted">超过 3 分钟提示检查 · 保留未取回的隔离改动</span>
           </div>
           <div id="jobsList" class="list-rows"></div>
         </div>
@@ -280,11 +298,6 @@
           <div id="boardFeed" class="board-feed"></div>
         </div>
 
-        <!-- Request Trace & Token Telemetry -->
-        <details class="advanced-details">
-          <summary id="tracesSummaryTitle">调用追踪与用量明细（0 次调用 · ~0 tokens）</summary>
-          <div id="tracesList" class="list-rows"></div>
-        </details>
       </section>
 
       <!-- ==================== PANEL 3: CORE IDENTITY & PROJECT WORKSPACES ==================== -->
@@ -821,7 +834,7 @@
   <!-- ==================== MODAL: HELP & CLOSE GUARD ==================== -->
   <div id="guideModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head"><h3>OrchRoam v5.2.1 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
+      <div class="modal-head"><h3>OrchRoam v5.2.2 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
         <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
         <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>
