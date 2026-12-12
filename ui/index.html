@@ -14,7 +14,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v5.0</span></div>
+          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.1</span></div>
           <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 跨机漫游</div>
         </div>
       </div>
@@ -25,6 +25,11 @@
     </header>
 
     <main class="login-center">
+      <div id="orphanNotice" class="sync-notice hidden" role="status">
+        <strong>发现未登记的工作副本</strong>
+        <p>请将其中的文件移到安全位置，再重新挂载。原目录不会自动覆盖。</p>
+        <button data-recovery class="btn btn-secondary btn-sm">打开工作目录</button>
+      </div>
       <div class="login-hero">
         <h1 data-i18n="login_title">连接你的个人记忆库</h1>
         <p data-i18n="login_sub">一键登录 GitHub 自动连接全部个人仓库，按需接入各大桌面 AI 软件。</p>
@@ -113,7 +118,7 @@
         <div class="brand">
           <div class="logo">OR</div>
           <div>
-            <div class="brand-name">OrchRoam <span class="brand-ver">v5.0</span></div>
+            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.1</span></div>
             <div class="brand-sub" data-i18n="app_sub">跨宿主异步工作台</div>
           </div>
         </div>
@@ -200,6 +205,12 @@
           </div>
         </div>
 
+        <div id="resumeNotice" class="sync-notice hidden" role="status">
+          <strong id="resumeTitle">上次工作副本仍在本机</strong>
+          <p id="resumeDetail"></p>
+          <button id="btnResumeSync" class="btn btn-primary btn-sm">检查变更与登出</button>
+          <button data-recovery class="btn btn-secondary btn-sm">打开工作目录</button>
+        </div>
         <!-- Cospan-style Compact Quick Command Grid -->
         <div class="card">
           <div class="card-title-row">
@@ -780,6 +791,12 @@
         <h3>登出与本机清理</h3>
         <button class="btn btn-ghost btn-sm" data-close-modal="logoutModal">✕</button>
       </div>
+      <div id="syncFailure" class="sync-notice hidden" role="alert" tabindex="-1">
+        <strong>登出未完成</strong>
+        <p id="syncFailureText"></p>
+        <p>网络中断可直接重试。遇到内容冲突，请先复制完整工作目录（含隐藏文件），核对两端修改后再同步。</p>
+        <button data-recovery class="btn btn-secondary btn-sm">打开工作目录</button>
+      </div>
       <div id="logoutDirtyInfo" class="dirty-pre">检查变更中...</div>
       <label class="radio-row"><input id="chkLogoutPush" type="checkbox" checked /><span><strong>登出前检查并推送各仓库变更</strong></span></label>
       <label class="radio-row"><input id="chkKeepMcpSkill" type="checkbox" /><span><strong>保留本机工作副本、MCP 与 Skill</strong>（他人电脑请勿勾选）</span></label>
@@ -804,7 +821,7 @@
   <!-- ==================== MODAL: HELP & CLOSE GUARD ==================== -->
   <div id="guideModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head"><h3>OrchRoam v5.0 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
+      <div class="modal-head"><h3>OrchRoam v5.2.1 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
         <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
         <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>

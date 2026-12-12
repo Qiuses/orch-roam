@@ -1,103 +1,142 @@
-name: Release OrchRoam (macOS & Windows)
+name: Verify and package OrchRoam
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: ['fix/5.2.1-sync-guards']
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  publish-tauri:
+  package:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
-          - platform: windows-latest
-            args: ""
-
-    runs-on: ${{ matrix.platform }}
-
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-
-      - name: Install frontend CLI dependencies
-        run: npm ci
-
-      - name: Extract version changelog for Release Notes
-        id: notes
+          key: release-${{ matrix.target }}
+      - name: Validate release inputs
         shell: bash
         run: |
-          VER="$(node -p "require('./package.json').version")"
-          SECTION="$(awk -v ver="## v${VER}" '
-            $0 ~ "^"ver {flag=1; next}
-            /^## v/ && flag {exit}
-            flag {print}
-          ' CHANGELOG.md)"
-          if [[ -z "$SECTION" ]]; then
-            SECTION="- 日常功能优化与稳定性修复。"
-          fi
-          {
-            echo "body<<EOF_RELEASE_NOTES"
-            echo "## 本版本更新内容（v${VER}）"
-            echo ""
-            echo "$SECTION"
-            echo ""
-            echo "---"
-            echo ""
-            echo "## 这套系统是什么？"
-            echo "**OrchRoam** 让你把个人 Agent 的**画像、长期记忆、编排规则、多子 Harness 与加密 API 子模型**存进你自己的 GitHub 私有仓库，在任意 Mac 或 Windows 电脑上几十秒无痕挂载到 **WorkBuddy / Antigravity / ChatGPT（工作模式 Codex）/ Claude Desktop**，用完一键登出零残留。"
-            echo "- **彻底零依赖**：单文件原生程序内置图形界面与 \`--mcp-stdio\` 引擎，目标电脑**没装 Python、没装 Node、甚至没装 Git** 也能直接运行。"
-            echo "- **4 大桌面主控实时共享记忆**：跨进程文件锁 + 版本号增量同步，无 Git 合并冲突。"
-            echo "- **多子 Harness + 加密 API 保险箱**：自动探测本机 CLI 并防递归；API Key 经 AES-256-GCM 本地加密后存云端，仅内存解密、登出即焚。"
-            echo ""
-            echo "### 下载对应安装包"
-            echo "- **macOS (Apple Silicon M1–M4)**：\`OrchRoam_*_aarch64.dmg\`"
-            echo "- **macOS (Intel)**：\`OrchRoam_*_x64.dmg\`"
-            echo "- **Windows (64-bit)**：\`OrchRoam_*_x64-setup.exe\` 或 \`.msi\`"
-            echo ""
-            echo "> **首次打开未签名软件提示说明**："
-            echo "> - **macOS**：拖入「应用程序」后若提示“已损坏 / 无法验证开发者”，终端运行 \`xattr -cr /Applications/OrchRoam.app\` 即可打开。"
-            echo "> - **Windows**：SmartScreen 弹蓝框时点 **「更多信息」→「仍要运行」**。"
-            echo ""
-            echo "### 3 分钟快速上手"
-            echo "1. 从公开模板 [**Qiuses/orchestrator-template**](https://github.com/Qiuses/orchestrator-template) 点 **Use this template** 创建你的私有 \`Orchestrator\` 仓库，并在软件内置引导页生成最小权限 Fine-Grained Token。"
-            echo "2. 打开 OrchRoam → 填入私有仓库与密钥 → 勾选要挂载的桌面主控 → 点 **「一键登录」**。"
-            echo "3. 在 WorkBuddy / Antigravity 输入 \`/my-orch\`（Codex 输入 \`\$my-orch\`，Claude Desktop 点 \`+\` 选 \`my-orch\`）即可确认接入。"
-            echo "4. 用完点 **「登出」**，勾选同步新记忆与三档对话清理即可无痕离开。"
-            echo ""
-            echo "完整说明见仓库首页：[Qiuses/orch-roam](https://github.com/Qiuses/orch-roam#readme)"
-            echo "EOF_RELEASE_NOTES"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and publish Tauri bundle
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          node scripts/check-release.cjs
+          node --check ui/app.js
+          node scripts/logout-test.cjs
+          npm ci
+      - name: Run regression suite
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build installers
+        run: npm run tauri -- build --target ${{ matrix.target }}
+      - name: Collect expected installer formats
+        run: node scripts/collect.cjs ${{ matrix.target }}
+      - name: Verify image and run packaged MCP
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=(installers/*.dmg)
+          hdiutil verify "$image"
+          mount="$RUNNER_TEMP/orch-volume"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          bin="$mount/OrchRoam.app/Contents/MacOS/orch-roam"
+          arch=x86_64
+          if [[ "$TARGET" == aarch64-* ]]; then arch=arm64; fi
+          lipo -verify_arch "$arch" "$bin"
+          node scripts/smoke.cjs "$bin"
+      - name: Extract MSI and smoke test both Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem installers/*.msi).FullName
+          $exe = (Get-ChildItem installers/*-setup.exe).FullName
+          $stage = Join-Path $env:RUNNER_TEMP 'orch-msi'
+          $install = Join-Path $env:RUNNER_TEMP 'orch-nsis'
+          $result = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$stage`"" -PassThru -Wait
+          if ($result.ExitCode -ne 0) { throw "MSI extraction failed: $($result.ExitCode)" }
+          $result = Start-Process $exe -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "NSIS installation failed: $($result.ExitCode)" }
+          foreach ($dir in @($stage, $install)) {
+            $bin = @(Get-ChildItem $dir -Recurse -Filter 'orch-roam.exe')
+            if ($bin.Count -ne 1) { throw "Missing installed executable in $dir" }
+            node scripts/smoke.cjs $bin[0].FullName
+            if ($LASTEXITCODE -ne 0) { throw "Smoke failed for $dir" }
+          }
+      - uses: actions/upload-artifact@v4
         with:
-          tagName: v__VERSION__
-          releaseName: "OrchRoam v__VERSION__"
-          releaseBody: ${{ steps.notes.outputs.body }}
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+          name: installer-${{ matrix.target }}
+          path: installers/
+          if-no-files-found: error
+
+  verify:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: installers
+      - run: node scripts/collect.cjs
+      - run: cd installers && sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OrchRoam-verified-${{ github.sha }}
+          path: installers/
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: OrchRoam-verified-${{ github.sha }}
+          path: installers
+      - run: node scripts/check-release.cjs --notes
+      - run: cd installers && sha256sum --check SHA256SUMS.txt
+      - name: Publish complete release for verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "OrchRoam $GITHUB_REF_NAME" --notes-file release-notes.md installers/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false

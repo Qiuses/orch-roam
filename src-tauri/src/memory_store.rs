@@ -49,7 +49,7 @@ fn changelog_path(orch_home: &Path) -> PathBuf {
     orch_home.join("evolution").join("changelog.md")
 }
 
-fn acquire_lock(orch_home: &Path) -> Result<File, String> {
+pub(crate) fn acquire_lock(orch_home: &Path) -> Result<File, String> {
     let mem_dir = orch_home.join("memory");
     fs::create_dir_all(&mem_dir).map_err(|e| format!("create memory dir failed: {}", e))?;
     let f = OpenOptions::new()
@@ -63,7 +63,7 @@ fn acquire_lock(orch_home: &Path) -> Result<File, String> {
     Ok(f)
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

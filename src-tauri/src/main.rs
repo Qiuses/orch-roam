@@ -61,15 +61,13 @@ fn account_views_from_state(state: &State<'_, AppState>) -> (bool, Vec<AccountVi
     (has_any, views)
 }
 
-fn capsule_dir_for_slug(slug: Option<&str>) -> PathBuf {
-    if let Some(s) = slug.map(|x| x.trim()).filter(|x| !x.is_empty()) {
-        if let Some(reg) = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path()) {
-            if let Some(c) = reg.capsules.into_iter().find(|x| x.slug == s) {
-                return PathBuf::from(c.dir);
-            }
-        }
-    }
-    roam_ops::active_default_capsule_dir()
+fn capsule_dir_for_slug(slug: Option<&str>) -> Result<PathBuf, String> {
+    let reg = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+        .ok_or("未找到挂载记录，请刷新后重新选择仓库")?;
+    let key = slug.map(str::trim).filter(|x| !x.is_empty()).unwrap_or(&reg.default_slug);
+    reg.capsules.iter().find(|c| c.slug == key)
+        .map(|c| PathBuf::from(&c.dir)).filter(|dir| dir.is_dir())
+        .ok_or_else(|| format!("仓库 {key} 已不可用，请刷新并重新选择"))
 }
 
 #[tauri::command]
@@ -452,9 +450,9 @@ fn mark_host_restarted_cmd(host_id: String) {
 }
 
 #[tauri::command]
-fn get_capsule_orchestration(capsule_slug: Option<String>) -> OrchestrationConfig {
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
-    orchestration::load_orchestration(&dir)
+fn get_capsule_orchestration(capsule_slug: Option<String>) -> Result<OrchestrationConfig, String> {
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
+    Ok(orchestration::load_orchestration(&dir))
 }
 
 #[tauri::command]
@@ -462,7 +460,7 @@ fn save_capsule_orchestration(
     capsule_slug: Option<String>,
     config: OrchestrationConfig,
 ) -> Result<String, String> {
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     orchestration::save_orchestration(&dir, &config)?;
     Ok("已保存本仓库编排策略（写入 orchestration.json，登出/卸载时自动同步云端）".to_string())
 }
@@ -500,13 +498,13 @@ fn list_habits(capsule_slug: Option<String>) -> Result<Vec<ActiveHabit>, String>
         }
         return Ok(all);
     }
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     memory_store::list_active_habits(&dir)
 }
 
 #[tauri::command]
 fn delete_habit(target: String, capsule_slug: Option<String>) -> Result<String, String> {
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     let ev = memory_store::delete_habit(&dir, &target, "用户在 OrchRoam 界面撤销", "orch-roam-ui")?;
     Ok(format!("已撤销习惯：{}", ev.text))
 }
@@ -564,8 +562,13 @@ fn copy_guest_prompt(
 }
 
 #[tauri::command]
+fn open_recovery_folder() -> Result<ActionResult, String> {
+    roam_ops::open_guest_folder(&roam_ops::default_guest_dir())
+}
+
+#[tauri::command]
 fn open_guest_folder(capsule_slug: Option<String>) -> Result<ActionResult, String> {
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     roam_ops::open_guest_folder(&dir)
 }
 
@@ -848,8 +851,8 @@ async fn create_capsule_in_app(
 
 // ==================== v5.2 WHITE-BOX MEMORY CENTER & DOCTOR ====================
 #[tauri::command]
-fn mem_list_procedures(capsule_slug: Option<String>) -> Vec<memory_store::ProcedureItem> {
-    memory_store::list_procedures(&capsule_dir_for_slug(capsule_slug.as_deref()))
+fn mem_list_procedures(capsule_slug: Option<String>) -> Result<Vec<memory_store::ProcedureItem>, String> {
+    Ok(memory_store::list_procedures(&capsule_dir_for_slug(capsule_slug.as_deref())?))
 }
 
 #[tauri::command]
@@ -857,24 +860,24 @@ fn mem_upsert_procedure(
     capsule_slug: Option<String>,
     item: memory_store::ProcedureItem,
 ) -> Result<memory_store::ProcedureItem, String> {
-    memory_store::upsert_procedure(&capsule_dir_for_slug(capsule_slug.as_deref()), item)
+    memory_store::upsert_procedure(&capsule_dir_for_slug(capsule_slug.as_deref())?, item)
 }
 
 #[tauri::command]
 fn mem_archive_procedure(capsule_slug: Option<String>, id: String, archived: bool) -> Result<String, String> {
-    memory_store::archive_procedure(&capsule_dir_for_slug(capsule_slug.as_deref()), &id, archived)?;
+    memory_store::archive_procedure(&capsule_dir_for_slug(capsule_slug.as_deref())?, &id, archived)?;
     Ok(if archived { "已归档过程记忆" } else { "已恢复过程记忆" }.to_string())
 }
 
 #[tauri::command]
 fn mem_delete_procedure(capsule_slug: Option<String>, id: String) -> Result<String, String> {
-    memory_store::delete_procedure(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)?;
+    memory_store::delete_procedure(&capsule_dir_for_slug(capsule_slug.as_deref())?, &id)?;
     Ok("已删除过程记忆".to_string())
 }
 
 #[tauri::command]
-fn mem_list_decisions(capsule_slug: Option<String>) -> Vec<memory_store::DecisionItem> {
-    memory_store::list_decisions(&capsule_dir_for_slug(capsule_slug.as_deref()))
+fn mem_list_decisions(capsule_slug: Option<String>) -> Result<Vec<memory_store::DecisionItem>, String> {
+    Ok(memory_store::list_decisions(&capsule_dir_for_slug(capsule_slug.as_deref())?))
 }
 
 #[tauri::command]
@@ -885,7 +888,7 @@ fn mem_log_decision(
     rejected: Vec<String>,
 ) -> Result<memory_store::DecisionItem, String> {
     memory_store::log_decision_rich(
-        &capsule_dir_for_slug(capsule_slug.as_deref()),
+        &capsule_dir_for_slug(capsule_slug.as_deref())?,
         &decision,
         &reason,
         rejected,
@@ -895,42 +898,42 @@ fn mem_log_decision(
 
 #[tauri::command]
 fn mem_archive_decision(capsule_slug: Option<String>, id: String, archived: bool) -> Result<String, String> {
-    memory_store::archive_decision(&capsule_dir_for_slug(capsule_slug.as_deref()), &id, archived)?;
+    memory_store::archive_decision(&capsule_dir_for_slug(capsule_slug.as_deref())?, &id, archived)?;
     Ok(if archived { "已归档决策" } else { "已恢复决策" }.to_string())
 }
 
 #[tauri::command]
 fn mem_delete_decision(capsule_slug: Option<String>, id: String) -> Result<String, String> {
-    memory_store::delete_decision(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)?;
+    memory_store::delete_decision(&capsule_dir_for_slug(capsule_slug.as_deref())?, &id)?;
     Ok("已删除决策".to_string())
 }
 
 #[tauri::command]
-fn mem_read_pitfalls(capsule_slug: Option<String>) -> String {
-    memory_store::read_pitfalls(&capsule_dir_for_slug(capsule_slug.as_deref()))
+fn mem_read_pitfalls(capsule_slug: Option<String>) -> Result<String, String> {
+    Ok(memory_store::read_pitfalls(&capsule_dir_for_slug(capsule_slug.as_deref())?))
 }
 
 #[tauri::command]
 fn mem_save_pitfalls(capsule_slug: Option<String>, content: String) -> Result<String, String> {
-    memory_store::save_pitfalls(&capsule_dir_for_slug(capsule_slug.as_deref()), &content)?;
+    memory_store::save_pitfalls(&capsule_dir_for_slug(capsule_slug.as_deref())?, &content)?;
     Ok("已保存项目踩坑录".to_string())
 }
 
 #[tauri::command]
-fn mem_list_evolutions(capsule_slug: Option<String>) -> Vec<memory_store::EvolutionProposal> {
-    memory_store::list_evolution_proposals(&capsule_dir_for_slug(capsule_slug.as_deref()))
+fn mem_list_evolutions(capsule_slug: Option<String>) -> Result<Vec<memory_store::EvolutionProposal>, String> {
+    Ok(memory_store::list_evolution_proposals(&capsule_dir_for_slug(capsule_slug.as_deref())?))
 }
 
 #[tauri::command]
 fn mem_accept_evolution(capsule_slug: Option<String>, id: String) -> Result<String, String> {
-    let ws_dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let ws_dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     let core_dir = active_orch_dir();
     memory_store::accept_evolution_proposal(&ws_dir, &core_dir, &ws_dir, &id)
 }
 
 #[tauri::command]
 fn mem_reject_evolution(capsule_slug: Option<String>, id: String) -> Result<String, String> {
-    memory_store::reject_evolution_proposal(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)
+    memory_store::reject_evolution_proposal(&capsule_dir_for_slug(capsule_slug.as_deref())?, &id)
 }
 
 #[tauri::command]
@@ -941,7 +944,7 @@ async fn sessions_distill_evolution(
     title: String,
     api_model_id: Option<String>,
 ) -> Result<String, String> {
-    let target_dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let target_dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     let core_dir = active_orch_dir();
     tauri::async_runtime::spawn_blocking(move || {
         let preview = sessions::preview_session(&scope, &file_path)?;
@@ -1036,14 +1039,14 @@ fn set_capsule_role(
 
 #[tauri::command]
 fn list_capsule_docs(slug: String) -> Result<Vec<orchestration::CapsuleDocItem>, String> {
-    let dir = capsule_dir_for_slug(Some(&slug));
+    let dir = capsule_dir_for_slug(Some(&slug))?;
     let (role, tpl) = orchestration::detect_capsule_role(&dir);
     Ok(orchestration::list_capsule_docs(&dir, &role, &tpl))
 }
 
 #[tauri::command]
 fn save_capsule_doc(slug: String, rel_path: String, content: String) -> Result<String, String> {
-    let dir = capsule_dir_for_slug(Some(&slug));
+    let dir = capsule_dir_for_slug(Some(&slug))?;
     orchestration::save_capsule_doc(&dir, &rel_path, &content)?;
     Ok(format!("已保存 {}", rel_path))
 }
@@ -1055,7 +1058,7 @@ fn ext_toggle_any_skill_host(
     host_id: String,
     enabled: bool,
 ) -> Result<String, String> {
-    extensions::toggle_any_skill_host(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &host_id, enabled)
+    extensions::toggle_any_skill_host(&capsule_dir_for_slug(capsule_slug.as_deref())?, &name, &host_id, enabled)
 }
 
 #[tauri::command]
@@ -1065,7 +1068,7 @@ fn ext_toggle_any_mcp_host(
     host_id: String,
     enabled: bool,
 ) -> Result<String, String> {
-    extensions::toggle_any_mcp_host(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &host_id, enabled)
+    extensions::toggle_any_mcp_host(&capsule_dir_for_slug(capsule_slug.as_deref())?, &name, &host_id, enabled)
 }
 
 #[tauri::command]
@@ -1076,7 +1079,7 @@ fn ext_save_local_prompt(host_id: String, content: String) -> Result<String, Str
 // ==================== EXTENSIONS CENTER (CLOUD / LOCAL) ====================
 #[tauri::command]
 async fn extensions_list(capsule_slug: Option<String>) -> Result<ExtensionsSnapshot, String> {
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || extensions::list_extensions(&dir))
         .await
         .map_err(|e| e.to_string())
@@ -1084,12 +1087,12 @@ async fn extensions_list(capsule_slug: Option<String>) -> Result<ExtensionsSnaps
 
 #[tauri::command]
 fn ext_save_skill(capsule_slug: Option<String>, name: String, content: String) -> Result<String, String> {
-    extensions::save_cloud_skill(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &content)
+    extensions::save_cloud_skill(&capsule_dir_for_slug(capsule_slug.as_deref())?, &name, &content)
 }
 
 #[tauri::command]
 fn ext_import_skill(capsule_slug: Option<String>, host_id: String, name: String) -> Result<String, String> {
-    extensions::import_local_skill_to_cloud(&capsule_dir_for_slug(capsule_slug.as_deref()), &host_id, &name)
+    extensions::import_local_skill_to_cloud(&capsule_dir_for_slug(capsule_slug.as_deref())?, &host_id, &name)
 }
 
 #[tauri::command]
@@ -1099,22 +1102,22 @@ fn ext_toggle_skill_host(
     host_id: String,
     enabled: bool,
 ) -> Result<String, String> {
-    extensions::toggle_cloud_skill_host(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &host_id, enabled)
+    extensions::toggle_cloud_skill_host(&capsule_dir_for_slug(capsule_slug.as_deref())?, &name, &host_id, enabled)
 }
 
 #[tauri::command]
 fn ext_delete_skill(capsule_slug: Option<String>, name: String) -> Result<String, String> {
-    extensions::delete_cloud_skill(&capsule_dir_for_slug(capsule_slug.as_deref()), &name)
+    extensions::delete_cloud_skill(&capsule_dir_for_slug(capsule_slug.as_deref())?, &name)
 }
 
 #[tauri::command]
 fn ext_save_mcp(capsule_slug: Option<String>, entry: McpExtItem) -> Result<String, String> {
-    extensions::save_cloud_mcp(&capsule_dir_for_slug(capsule_slug.as_deref()), entry)
+    extensions::save_cloud_mcp(&capsule_dir_for_slug(capsule_slug.as_deref())?, entry)
 }
 
 #[tauri::command]
 fn ext_import_mcp(capsule_slug: Option<String>, host_id: String, name: String) -> Result<String, String> {
-    extensions::import_local_mcp_to_cloud(&capsule_dir_for_slug(capsule_slug.as_deref()), &host_id, &name)
+    extensions::import_local_mcp_to_cloud(&capsule_dir_for_slug(capsule_slug.as_deref())?, &host_id, &name)
 }
 
 #[tauri::command]
@@ -1124,37 +1127,37 @@ fn ext_toggle_mcp_host(
     host_id: String,
     enabled: bool,
 ) -> Result<String, String> {
-    extensions::toggle_cloud_mcp_host(&capsule_dir_for_slug(capsule_slug.as_deref()), &name, &host_id, enabled)
+    extensions::toggle_cloud_mcp_host(&capsule_dir_for_slug(capsule_slug.as_deref())?, &name, &host_id, enabled)
 }
 
 #[tauri::command]
 fn ext_delete_mcp(capsule_slug: Option<String>, name: String) -> Result<String, String> {
-    extensions::delete_cloud_mcp(&capsule_dir_for_slug(capsule_slug.as_deref()), &name)
+    extensions::delete_cloud_mcp(&capsule_dir_for_slug(capsule_slug.as_deref())?, &name)
 }
 
 #[tauri::command]
 fn ext_save_prompt(capsule_slug: Option<String>, entry: PromptExtItem) -> Result<String, String> {
-    extensions::save_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref()), entry)
+    extensions::save_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref())?, entry)
 }
 
 #[tauri::command]
 fn ext_toggle_prompt(capsule_slug: Option<String>, id: String, enabled: bool) -> Result<String, String> {
-    extensions::toggle_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref()), &id, enabled)
+    extensions::toggle_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref())?, &id, enabled)
 }
 
 #[tauri::command]
 fn ext_delete_prompt(capsule_slug: Option<String>, id: String) -> Result<String, String> {
-    extensions::delete_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)
+    extensions::delete_cloud_prompt(&capsule_dir_for_slug(capsule_slug.as_deref())?, &id)
 }
 
 #[tauri::command]
 fn ext_save_plugin(capsule_slug: Option<String>, entry: PluginExtItem) -> Result<String, String> {
-    extensions::save_cloud_plugin(&capsule_dir_for_slug(capsule_slug.as_deref()), entry)
+    extensions::save_cloud_plugin(&capsule_dir_for_slug(capsule_slug.as_deref())?, entry)
 }
 
 #[tauri::command]
 fn ext_delete_plugin(capsule_slug: Option<String>, id: String) -> Result<String, String> {
-    extensions::delete_cloud_plugin(&capsule_dir_for_slug(capsule_slug.as_deref()), &id)
+    extensions::delete_cloud_plugin(&capsule_dir_for_slug(capsule_slug.as_deref())?, &id)
 }
 
 #[tauri::command]
@@ -1174,7 +1177,7 @@ async fn sessions_list_local(host_filter: Option<String>) -> Result<Vec<SessionI
 
 #[tauri::command]
 async fn sessions_list_cloud(capsule_slug: Option<String>) -> Result<Vec<SessionItem>, String> {
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || sessions::list_cloud_sessions(&dir))
         .await
         .map_err(|e| e.to_string())
@@ -1195,7 +1198,7 @@ async fn sessions_sync_to_cloud(
     smart_slim: bool,
     delete_local: bool,
 ) -> Result<SyncSessionsResult, String> {
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     let tuples: Vec<(String, String, String, String)> = targets
         .into_iter()
         .map(|t| (t.id, t.host, t.file_path, t.project_name))
@@ -1213,7 +1216,7 @@ async fn sessions_restore_to_local(
     host: String,
     id: String,
 ) -> Result<String, String> {
-    let dir = capsule_dir_for_slug(capsule_slug.as_deref());
+    let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || sessions::restore_cloud_session_to_local(&dir, &host, &id))
         .await
         .map_err(|e| e.to_string())?
@@ -1233,7 +1236,7 @@ fn sessions_delete_local(host: String, file_path: String) -> Result<String, Stri
 
 #[tauri::command]
 fn sessions_delete_cloud(capsule_slug: Option<String>, host: String, id: String) -> Result<String, String> {
-    sessions::delete_cloud_session(&capsule_dir_for_slug(capsule_slug.as_deref()), &host, &id)
+    sessions::delete_cloud_session(&capsule_dir_for_slug(capsule_slug.as_deref())?, &host, &id)
 }
 
 #[tauri::command]
@@ -1366,6 +1369,7 @@ fn main() {
             copy_text,
             copy_guest_prompt,
             open_guest_folder,
+            open_recovery_folder,
             open_url,
             api_vault_status,
             api_vault_unlock,

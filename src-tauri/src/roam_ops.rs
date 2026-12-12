@@ -138,6 +138,7 @@ pub struct AppStatus {
     pub has_codex: bool,
     pub sub_harnesses: Vec<SubHarnessInfo>,
     pub has_in_memory_token: bool,
+    pub unregistered_workspace: bool,
     pub dirty_files: Vec<String>,
     pub platform: String,
 }
@@ -184,7 +185,7 @@ pub fn write_capsules_registry(reg: &CapsulesRegistry) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let body = serde_json::to_string_pretty(reg).map_err(|e| e.to_string())? + "\n";
-    fs::write(&p, body).map_err(|e| e.to_string())
+    memory_store::atomic_write(&p, &body)
 }
 
 pub fn active_default_capsule_dir() -> PathBuf {
@@ -386,6 +387,8 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
         .map(|h| h.id.clone())
         .collect();
     let has_capsules = reg.as_ref().map(|r| !r.capsules.is_empty()).unwrap_or(false);
+    let unregistered_workspace = !has_capsules && fs::read_dir(default_guest_dir())
+        .is_ok_and(|mut files| files.next().is_some());
     let mounted = has_capsules || !mounted_hosts.is_empty();
 
     let mut capsule_views = Vec::new();
@@ -509,6 +512,7 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
         has_codex: find_cli("codex").is_some(),
         sub_harnesses: discover_sub_harnesses(&guest_dir, &primary_host),
         has_in_memory_token,
+        unregistered_workspace,
         dirty_files,
         platform: std::env::consts::OS.to_string(),
     }
@@ -1576,9 +1580,19 @@ pub fn leave_guest_multi(
             vec![(active_default_capsule_dir(), String::new())]
         };
 
-        if reg.is_none() && root_guest.exists() && !root_guest.join(".git").is_dir()
+        if reg.as_ref().is_none_or(|r| r.capsules.is_empty()) && root_guest.exists() && !root_guest.join(".git").is_dir()
             && !root_guest.join(".orchroam-api-sync.json").is_file() {
             return Err(format!("无法确认仓库归属，已保留目录：{}", root_guest.display()));
+        }
+        if let Some(r) = &reg {
+            // An interrupted append may leave a directory outside the registry.
+            // Never include it in recursive cleanup without an explicit discard.
+            for item in fs::read_dir(&root_guest).map_err(|e| e.to_string())? {
+                let path = item.map_err(|e| e.to_string())?.path();
+                if path.is_dir() && !r.capsules.iter().any(|c| Path::new(&c.dir) == path) {
+                    return Err(format!("发现未登记的副本，请先备份并移出该目录：{}", path.display()));
+                }
+            }
         }
         let mut errors = Vec::new();
         for (orch_dir, acc_id) in &entries {

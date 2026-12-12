@@ -16,28 +16,23 @@ use std::path::{Path, PathBuf};
 
 fn resolve_capsule_dir(
     default_home: &Path,
-    capsules_file: Option<&Path>,
+    registry: Option<&CapsulesRegistry>,
+    registered: bool,
     capsule_arg: Option<&str>,
-) -> (String, PathBuf) {
-    if let Some(cf) = capsules_file {
-        if let Some(reg) = read_capsules_registry(cf) {
-            let target_slug = capsule_arg
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&reg.default_slug);
-            if let Some(c) = reg
-                .capsules
-                .iter()
-                .find(|x| x.slug == target_slug || x.skill == target_slug || x.repo_name == target_slug)
-            {
-                return (c.slug.clone(), PathBuf::from(&c.dir));
-            }
-            if let Some(first) = reg.capsules.first() {
-                return (first.slug.clone(), PathBuf::from(&first.dir));
-            }
-        }
+) -> Option<(String, PathBuf)> {
+    let requested = capsule_arg.map(str::trim).filter(|s| !s.is_empty());
+    if !registered {
+        return requested.is_none_or(|name| name == "default")
+            .then(|| ("default".to_string(), default_home.to_path_buf()));
     }
-    ("default".to_string(), default_home.to_path_buf())
+    let reg = registry?;
+    let key = requested.unwrap_or(&reg.default_slug);
+    let mut hits = reg.capsules.iter().filter(|c| {
+        c.slug == key || (requested.is_some() && (c.skill == key || c.repo_name == key))
+    });
+    let c = hits.next()?;
+    if hits.next().is_some() { return None; }
+    Some((c.slug.clone(), PathBuf::from(&c.dir)))
 }
 
 fn load_registry_opt(capsules_file: Option<&Path>) -> Option<CapsulesRegistry> {
@@ -49,8 +44,10 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
     let sub_harnesses = discover_sub_harnesses(&default_home, &current_host);
     let tools = build_tool_catalog(&sub_harnesses);
     let mut last_seen_vers: HashMap<String, u64> = HashMap::new();
-    let (init_slug, init_dir) = resolve_capsule_dir(&default_home, capsules_file.as_deref(), None);
-    last_seen_vers.insert(init_slug, memory_store::current_version(&init_dir));
+    if let Some((slug, dir)) = resolve_capsule_dir(&default_home,
+        load_registry_opt(capsules_file.as_deref()).as_ref(), capsules_file.is_some(), None) {
+        last_seen_vers.insert(slug, memory_store::current_version(&dir));
+    }
 
     let callable_names: Vec<String> = sub_harnesses
         .iter()
@@ -103,7 +100,7 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {}, "prompts": {} },
-                    "serverInfo": { "name": "my-orchestrator", "version": "5.0.0-native" },
+                    "serverInfo": { "name": "my-orchestrator", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": instructions
                 }
             }),
@@ -213,7 +210,14 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
 
                 let reg_opt = load_registry_opt(capsules_file.as_deref());
                 let cap_arg = args.get("capsule").and_then(|v| v.as_str());
-                let (cap_slug, orch_home) = resolve_capsule_dir(&default_home, capsules_file.as_deref(), cap_arg);
+                let Some((cap_slug, orch_home)) = resolve_capsule_dir(
+                    &default_home, reg_opt.as_ref(), capsules_file.is_some(), cap_arg
+                ) else {
+                    let err = text_err("目标仓库不存在或不唯一，请重新列出已挂载仓库".into());
+                    let _ = writeln!(stdout, "{}", json!({"jsonrpc":"2.0","id":req_id,"result":err}));
+                    let _ = stdout.flush();
+                    continue;
+                };
                 let seen_ver = last_seen_vers
                     .entry(cap_slug.clone())
                     .or_insert_with(|| memory_store::current_version(&orch_home));

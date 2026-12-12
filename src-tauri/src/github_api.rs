@@ -1,3 +1,4 @@
+mod habits;
 use crate::sync_guard::{digest, snapshot, Snapshot};
 use crate::roam_ops::parse_repo_name;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -247,7 +248,11 @@ fn changed(before: &Snapshot, now: &Snapshot) -> Vec<String> {
 }
 
 pub fn api_changes(root: &Path) -> Result<Vec<String>, String> {
-    Ok(changed(&load_meta(root)?.baseline, &snapshot(root)?))
+    let mut files = changed(&load_meta(root)?.baseline, &snapshot(root)?);
+    if root.join(".orchroam-habit-sync.json").try_exists().map_err(|e| e.to_string())? {
+        files.push("待核对的习惯提交".into());
+    }
+    Ok(files)
 }
 
 const RECORD_FILES: [&str; 2] = ["memory/decisions.jsonl", "memory/procedures.jsonl"];
@@ -262,9 +267,12 @@ fn record_baselines(root: &Path) -> std::collections::BTreeMap<String, Snapshot>
 
 /// Compare against mount-time bytes. Never overwrite a concurrent edit, even on retry.
 pub fn push_memory_via_api(root: &Path, token: &str) -> Result<usize, String> {
-    sync_api_files(root,
+    let mut meta = load_meta(root)?;
+    let grouped = habits::push(root, &mut meta, token)?;
+    let other = sync_api_files(root,
         |meta, rel| fetch_file_content_and_sha(meta, rel, token),
-        |meta, rel, bytes, sha| put_file_via_api(meta, rel, bytes, sha, token))
+        |meta, rel, bytes, sha| put_file_via_api(meta, rel, bytes, sha, token))?;
+    Ok(grouped + other)
 }
 
 fn sync_api_files(
@@ -275,6 +283,9 @@ fn sync_api_files(
     let mut meta = load_meta(root)?;
     let now = snapshot(root)?;
     let paths = changed(&meta.baseline, &now);
+    if paths.iter().any(|p| p == crate::memory_merge::EVENTS) {
+        return Err("出现新的习惯事件，请重试同步".into());
+    }
     for rel in &paths {
         if !now.contains_key(rel) {
             return Err(format!("免 Git 模式暂不自动删除远端文件：{rel}，已保留工作副本"));
@@ -328,10 +339,15 @@ fn sync_api_files(
         }
         meta.baseline.insert(rel.clone(), digest(payload));
     }
+    save_meta(root, &meta)?;
+    Ok(paths.len())
+}
+
+fn save_meta(root: &Path, meta: &ApiSyncMeta) -> Result<(), String> {
     let tmp = root.join(".orchroam-api-sync.json.tmp");
     fs::write(&tmp, serde_json::to_vec(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     fs::rename(tmp, root.join(".orchroam-api-sync.json")).map_err(|e| e.to_string())?;
-    Ok(paths.len())
+    Ok(())
 }
 
 pub fn start_device_flow() -> Result<DeviceFlowStart, String> {

@@ -286,6 +286,7 @@ async function refreshStatus() {
 function renderAll() {
   const s = statusData;
   if (!s) return;
+  $("orphanNotice").classList.toggle("hidden", !s.unregistered_workspace);
   if (!s.mounted) {
     $("view-login").classList.remove("hidden");
     $("view-app").classList.add("hidden");
@@ -311,7 +312,14 @@ function renderAll() {
   const attentionHosts = mountedHosts.filter((h) => !h.ready);
   const dirtyCount = (s.dirty_files || []).length;
 
-  $("sidebarStatusText").textContent = `已连接 ${caps.length} 仓库 · ${Math.max(1, (s.accounts || []).length)} 账号`;
+  const signedIn = new Set((s.accounts || []).map(a => a.id));
+  const recovered = caps.some(c => !signedIn.has(c.account_id)) || s.unregistered_workspace;
+  $("resumeNotice").classList.toggle("hidden", !recovered);
+  $("resumeTitle").textContent = s.unregistered_workspace ? "发现未登记的工作副本" : "上次工作副本仍在本机";
+  $("resumeDetail").textContent = s.unregistered_workspace
+    ? "请打开工作目录，先备份未登记的内容。"
+    : dirtyCount ? `有 ${dirtyCount} 项待核对。请按仓库所属账号补充授权后同步。` : "暂未检测到待同步变更。登出时将再次检查。";
+  $("sidebarStatusText").textContent = `已连接 ${caps.length} 仓库 · ${signedIn.size} 账号已授权`;
   $("navBadgeRepos").textContent = String(caps.length);
   $("navBadgeWorkbench").classList.toggle("hidden", attentionHosts.length === 0);
   $("navBadgeWorkbench").textContent = String(attentionHosts.length);
@@ -1789,7 +1797,7 @@ function renderMemoryTab() {
       const kw = (memSearchKw || "").trim().toLowerCase();
       const list = kw ? allHabitsCache.filter((h) => (h.text + " " + h.category + " " + h.source_host).toLowerCase().includes(kw)) : allHabitsCache;
       $("habitsList").innerHTML = list.length
-        ? list.map((h) => `<div class="item-row"><div class="item-main"><div class="item-title"><span class="badge">${escapeHtml(h.category)}</span><span>${escapeHtml(h.text)}</span></div><div class="item-meta">来源：${escapeHtml(h.source_host)} · ${escapeHtml(h.ts)} · v${h.ver}</div></div>${currentMemSlug === "__all__" ? "" : `<button class="btn btn-danger-outline btn-sm" data-del-habit="${escapeHtml(h.id)}">撤销</button>`}</div>`).join("")
+        ? list.map((h) => `<div class="item-row"><div class="item-main"><div class="item-title"><span class="badge">${escapeHtml(h.category)}</span><span>${escapeHtml(h.text)}</span></div><div class="item-meta">来源：${escapeHtml(h.source_host)} · ${escapeHtml(h.date || h.ts || "")} · v${h.ver}</div></div>${currentMemSlug === "__all__" ? "" : `<button class="btn btn-danger-outline btn-sm" data-del-habit="${escapeHtml(h.id)}">撤销</button>`}</div>`).join("")
         : `<div class="empty-state"><strong>暂无个人习惯</strong>在对话中说「记住一个习惯：……」即可自动记录并跨主控实时同步。</div>`;
       $("habitsList").querySelectorAll("[data-del-habit]").forEach((b) => b.addEventListener("click", async () => {
         try { showToast(await invoke("delete_habit", { target: b.dataset.delHabit, capsuleSlug: currentMemSlug })); await loadHabits(); await refreshStatus(); }
@@ -2110,7 +2118,13 @@ function syncLogoutTokenBox() {
   $("discardBox").classList.toggle("hidden", push || $("chkKeepMcpSkill").checked);
   $("confirmDiscard").checked = false;
 }
+document.querySelectorAll("[data-recovery]").forEach(btn => btn.addEventListener("click", async () => {
+  try { await invoke("open_recovery_folder"); } catch (e) { showToast(String(e), true); }
+}));
+$("btnResumeSync").addEventListener("click", openLogoutModal);
 async function openLogoutModal() {
+  $("syncFailure").classList.add("hidden");
+  $("btnConfirmLogout").textContent = "确认安全登出";
   await refreshStatus();
   const dirty = statusData?.dirty_files || [];
   $("logoutDirtyInfo").textContent = dirty.length ? `待同步变更（${dirty.length} 项）：\n` + dirty.join("\n") : "本次未产生新的记忆、扩展或会话变更。";
@@ -2155,7 +2169,14 @@ $("btnConfirmLogout").addEventListener("click", async () => {
     });
     $("logoutTokenBox").replaceChildren(); $("logoutModal").classList.add("hidden");
     showToast(res.message); await refreshStatus();
-  } catch (e) { showToast(String(e), true); } finally { btn.disabled = false; btn.textContent = "确认安全登出"; }
+    btn.textContent = "确认安全登出";
+  } catch (e) {
+    await openLogoutModal();
+    $("syncFailureText").textContent = String(e);
+    $("syncFailure").classList.remove("hidden");
+    $("syncFailure").focus();
+    btn.textContent = "重试登出";
+  } finally { btn.disabled = false; }
 });
 
 $("btnRefreshAll").addEventListener("click", refreshStatus);
