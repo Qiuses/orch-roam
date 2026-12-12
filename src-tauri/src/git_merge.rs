@@ -140,7 +140,11 @@ mod tests {
         assert_eq!(events.iter().map(|e| e.ver).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(events.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["initial", "alpha", "beta"]);
         assert_eq!(store::list_decisions(&c).len(), 2);
-        assert_eq!(fs::read_to_string(c.join(memory::HABITS)).unwrap(), store::habits_markdown(&events));
+        // A checkout may use CRLF even though the committed blob uses LF.
+        let checked_out = fs::read_to_string(c.join(memory::HABITS)).unwrap();
+        let expected = store::habits_markdown(&events);
+        assert_eq!(checked_out.replace("\r\n", "\n"), expected);
+        assert_eq!(git(&c, &["show", "HEAD:memory/habits.md"]).unwrap(), expected);
         assert_eq!(fs::read_to_string(c.join("evolution/changelog.md")).unwrap().lines().count(), 3);
         assert_eq!(fs::read_to_string(c.join("PROJECT.md")).unwrap(), "A");
         assert_eq!(fs::read_to_string(c.join("PROFILE.md")).unwrap(), "B");
