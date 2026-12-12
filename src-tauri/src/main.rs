@@ -8,6 +8,8 @@ mod hosts;
 mod jobs;
 mod mcp_server;
 mod memory_store;
+mod memory_merge;
+mod git_merge;
 mod orchestration;
 mod roam_ops;
 mod sessions;

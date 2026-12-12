@@ -72,6 +72,17 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+pub(crate) fn install_synced_records(
+    root: &Path, rel: &str, expected: &[u8], merged: &str,
+) -> Result<(), String> {
+    let _lock = acquire_lock(root)?;
+    let path = root.join(rel);
+    if fs::read(&path).map_err(|e| e.to_string())? != expected {
+        return Err(format!("{rel} 在同步期间发生变化，已保留本地更新"));
+    }
+    atomic_write(&path, merged)
+}
+
 fn make_event_id(ver: u64) -> String {
     let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) & 0xffff;
     format!("h{:04}-{:04x}", ver, nanos)
@@ -169,8 +180,8 @@ fn write_events_atomic(path: &Path, events: &[MemoryEvent]) -> Result<(), String
 pub fn materialize_active_habits(events: &[MemoryEvent]) -> Vec<ActiveHabit> {
     let mut active: Vec<ActiveHabit> = Vec::new();
     for ev in events {
-        let date = if ev.ts.len() >= 10 {
-            ev.ts[..10].to_string()
+        let date = if let Some(day) = ev.ts.get(..10) {
+            day.to_string()
         } else {
             Local::now().format("%Y-%m-%d").to_string()
         };
@@ -216,6 +227,10 @@ pub fn materialize_active_habits(events: &[MemoryEvent]) -> Vec<ActiveHabit> {
 }
 
 fn render_habits_md(orch_home: &Path, events: &[MemoryEvent]) -> Result<(), String> {
+    atomic_write(&habits_path(orch_home), &habits_markdown(events))
+}
+
+pub(crate) fn habits_markdown(events: &[MemoryEvent]) -> String {
     let active = materialize_active_habits(events);
     let default_cats = ["编排与调度", "编码与工程", "表达与交付", "避坑与禁忌"];
     let mut grouped: BTreeMap<String, Vec<&ActiveHabit>> = BTreeMap::new();
@@ -257,7 +272,7 @@ fn render_habits_md(orch_home: &Path, events: &[MemoryEvent]) -> Result<(), Stri
             out.push_str(&format!("- [{}] {}{}\n", h.date, h.text, tag));
         }
     }
-    atomic_write(&habits_path(orch_home), &out)
+    out
 }
 
 fn append_changelog_line(orch_home: &Path, kind: &str, summary: &str, trigger: &str) {
@@ -453,67 +468,6 @@ pub fn delete_habit(
     render_habits_md(orch_home, &events)?;
     append_changelog_line(orch_home, "delete", &format!("删除习惯 {}", matched.text), &ev.reason);
     Ok(ev)
-}
-
-/// Conflict-free semantic merge of `local_events` into `orch_home`'s current `events.jsonl`
-/// (typically called right after `git reset --hard origin/HEAD`).
-pub fn semantic_merge_events(orch_home: &Path, local_events: &[MemoryEvent]) -> Result<usize, String> {
-    let _lock = acquire_lock(orch_home)?;
-    let mut merged = ensure_events_bootstrapped_locked(orch_home)?;
-    let mut seen_ids: HashSet<String> = merged.iter().map(|e| e.id.clone()).collect();
-    let mut max_ver = merged.iter().map(|e| e.ver).max().unwrap_or(0);
-    let mut added = 0usize;
-
-    for ev in local_events {
-        if seen_ids.contains(&ev.id) {
-            continue;
-        }
-        // Avoid duplicating identical seed imports
-        if ev.source_host == "seed" && merged.iter().any(|m| m.op == "add" && m.text == ev.text) {
-            continue;
-        }
-        let mut cloned = ev.clone();
-        max_ver += 1;
-        cloned.ver = max_ver;
-        seen_ids.insert(cloned.id.clone());
-        merged.push(cloned);
-        added += 1;
-    }
-
-    if added > 0 {
-        write_events_atomic(&events_path(orch_home), &merged)?;
-        render_habits_md(orch_home, &merged)?;
-    }
-    Ok(added)
-}
-
-/// Conflict-free semantic merge of decisions.jsonl
-pub fn semantic_merge_decisions(orch_home: &Path, local_lines: &[String]) -> Result<usize, String> {
-    let p = orch_home.join("memory").join("decisions.jsonl");
-    let mut existing: Vec<String> = if p.is_file() {
-        fs::read_to_string(&p)
-            .unwrap_or_default()
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut seen: HashSet<String> = existing.iter().cloned().collect();
-    let mut added = 0usize;
-    for l in local_lines {
-        let s = l.trim().to_string();
-        if !s.is_empty() && !seen.contains(&s) {
-            seen.insert(s.clone());
-            existing.push(s);
-            added += 1;
-        }
-    }
-    if added > 0 {
-        atomic_write(&p, &(existing.join("\n") + "\n"))?;
-    }
-    Ok(added)
 }
 
 // ==================== v5.2 ADVANCED MEMORY & EVOLUTION ENGINE ====================

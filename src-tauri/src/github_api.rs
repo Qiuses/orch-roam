@@ -44,6 +44,8 @@ pub struct ApiSyncMeta {
     pub repo: String,
     pub branch: String,
     baseline: Snapshot,
+    #[serde(default)]
+    rows: std::collections::BTreeMap<String, Snapshot>,
 }
 
 fn split_owner_repo(repo_url: &str) -> Result<(String, String), String> {
@@ -151,6 +153,7 @@ pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Re
         repo,
         branch,
         baseline: snapshot(dest_dir)?,
+        rows: record_baselines(dest_dir),
     };
     let meta_txt = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
     fs::write(dest_dir.join(".orchroam-api-sync.json"), meta_txt).map_err(|e| e.to_string())?;
@@ -247,6 +250,16 @@ pub fn api_changes(root: &Path) -> Result<Vec<String>, String> {
     Ok(changed(&load_meta(root)?.baseline, &snapshot(root)?))
 }
 
+const RECORD_FILES: [&str; 2] = ["memory/decisions.jsonl", "memory/procedures.jsonl"];
+
+fn record_baselines(root: &Path) -> std::collections::BTreeMap<String, Snapshot> {
+    // Legacy records without stable IDs remain readable, but cannot be auto-merged.
+    RECORD_FILES.into_iter().filter_map(|rel| {
+        let body = fs::read_to_string(root.join(rel)).ok()?;
+        Some((rel.to_owned(), crate::memory_merge::record_hashes(&body).ok()?))
+    }).collect()
+}
+
 /// Compare against mount-time bytes. Never overwrite a concurrent edit, even on retry.
 pub fn push_memory_via_api(root: &Path, token: &str) -> Result<usize, String> {
     sync_api_files(root,
@@ -272,17 +285,48 @@ fn sync_api_files(
         }
         let remote = fetch(&meta, rel)?;
         let current = remote.as_ref().map(|(data, _)| digest(data));
-        if current.as_ref() != now.get(rel) {
-            if current.as_ref() != meta.baseline.get(rel) {
-                return Err(format!("远端已改动 {rel}，保留本地副本，请先处理冲突"));
+        let mut merged = None;
+        if current.as_ref() != now.get(rel) && current.as_ref() != meta.baseline.get(rel) {
+            let conflict = || format!("远端已改动 {rel}，保留本地副本，请先处理冲突");
+            if !RECORD_FILES.contains(&rel.as_str()) {
+                return Err(conflict());
             }
-            put(&meta, rel, &bytes, remote.as_ref().map(|(_, sha)| sha.as_str()))?;
+            let (other, _) = remote.as_ref().ok_or_else(conflict)?;
+            let empty = Snapshot::new();
+            let before = if meta.baseline.contains_key(rel) {
+                meta.rows.get(rel).ok_or_else(conflict)?
+            } else {
+                &empty
+            };
+            let body = crate::memory_merge::records_from_hashes(
+                before,
+                std::str::from_utf8(&bytes).map_err(|_| conflict())?,
+                std::str::from_utf8(other).map_err(|_| conflict())?,
+            ).map_err(|e| format!("{rel}：{e}"))?;
+            merged = Some(body);
+        }
+        let payload = merged.as_ref().map(|s| s.as_bytes()).unwrap_or(&bytes);
+        if payload.len() > 1_000_000 {
+            return Err(format!("合并后的 {rel} 超出免 Git 同步上限"));
+        }
+        if remote.as_ref().map(|(data, _)| data.as_slice()) != Some(payload) {
+            put(&meta, rel, payload, remote.as_ref().map(|(_, sha)| sha.as_str()))?;
             let verified = fetch(&meta, rel)?;
-            if verified.as_ref().map(|(data, _)| data) != Some(&bytes) {
+            if verified.as_ref().map(|(data, _)| data.as_slice()) != Some(payload) {
                 return Err(format!("无法确认远端写入 {rel}，已停止清理"));
             }
         }
-        meta.baseline.insert(rel.clone(), now[rel].clone());
+        if let Some(body) = &merged {
+            crate::memory_store::install_synced_records(root, rel, &bytes, body)?;
+        }
+        if RECORD_FILES.contains(&rel.as_str()) {
+            meta.rows.remove(rel);
+            if let Some(rows) = std::str::from_utf8(payload).ok()
+                .and_then(|body| crate::memory_merge::record_hashes(body).ok()) {
+                meta.rows.insert(rel.clone(), rows);
+            }
+        }
+        meta.baseline.insert(rel.clone(), digest(payload));
     }
     let tmp = root.join(".orchroam-api-sync.json.tmp");
     fs::write(&tmp, serde_json::to_vec(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -492,6 +536,7 @@ mod sync_tests {
         let meta = ApiSyncMeta {
             owner: "example".into(), repo: "fixture".into(), branch: "main".into(),
             baseline: snapshot(&dir).unwrap(),
+            rows: record_baselines(&dir),
         };
         fs::write(dir.join(".orchroam-api-sync.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
         fs::write(&file, "local").unwrap();
@@ -524,6 +569,7 @@ mod sync_tests {
         let meta = ApiSyncMeta {
             owner: "example".into(), repo: "fixture".into(), branch: "main".into(),
             baseline: snapshot(&dir).unwrap(),
+            rows: record_baselines(&dir),
         };
         fs::write(dir.join(".orchroam-api-sync.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
         assert!(api_changes(&dir).unwrap().is_empty());
@@ -538,5 +584,78 @@ mod sync_tests {
         assert!(push_memory_via_api(&dir, "test").unwrap_err().contains("PROFILE.md"));
         assert_eq!(api_changes(&dir).unwrap().len(), 4);
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod api_merge_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn api_merges_by_id_rechecks_then_refreshes_local_baseline() {
+        let dir = std::env::temp_dir().join(format!("orch-api-merge-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("memory")).unwrap();
+        let rel = "memory/decisions.jsonl";
+        let file = dir.join(rel);
+        let original = "{\"id\":\"a\"}\n";
+        fs::write(&file, original).unwrap();
+        let meta = ApiSyncMeta {
+            owner: "fixture".into(), repo: "test".into(), branch: "main".into(),
+            baseline: snapshot(&dir).unwrap(), rows: record_baselines(&dir),
+        };
+        fs::write(dir.join(".orchroam-api-sync.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let local = "{\"id\":\"a\",\"status\":\"archived\"}\n";
+        fs::write(&file, local).unwrap();
+        let remote = RefCell::new(format!("{original}{{\"id\":\"b\"}}\n").into_bytes());
+        let fetch = |_: &ApiSyncMeta, _: &str| Ok(Some((remote.borrow().clone(), "sha".into())));
+        let mut writes = 0;
+        sync_api_files(&dir, fetch, |_, path, body, sha| {
+            assert_eq!(path, rel);
+            assert_eq!(sha, Some("sha"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), local);
+            *remote.borrow_mut() = body.to_vec();
+            writes += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(fs::read(&file).unwrap(), *remote.borrow());
+        assert_eq!(fs::read_to_string(&file).unwrap(), format!("{local}{{\"id\":\"b\"}}\n"));
+        assert!(api_changes(&dir).unwrap().is_empty());
+        assert_eq!(load_meta(&dir).unwrap().rows[rel].len(), 2);
+        fs::write(&file, local).unwrap();
+        *remote.borrow_mut() = format!("{local}{{\"id\":\"b\",\"hits\":1}}\n").into_bytes();
+        assert!(sync_api_files(&dir, fetch, |_, _, _, _| panic!("delete/edit conflict")).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), local);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edit_during_upload_is_never_replaced_by_readback() {
+        let dir = std::env::temp_dir().join(format!("orch-api-race-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("memory")).unwrap();
+        let meta = ApiSyncMeta {
+            owner: "fixture".into(), repo: "test".into(), branch: "main".into(),
+            baseline: snapshot(&dir).unwrap(), rows: record_baselines(&dir),
+        };
+        fs::write(dir.join(".orchroam-api-sync.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let rel = "memory/procedures.jsonl";
+        let file = dir.join(rel);
+        fs::write(&file, r#"{"id":"local"}"#).unwrap();
+        let latest = "{\"id\":\"local\"}\n{\"id\":\"late\"}\n";
+        let remote = RefCell::new(br#"{"id":"remote"}"#.to_vec());
+        let result = sync_api_files(&dir,
+            |_, _| Ok(Some((remote.borrow().clone(), "sha".into()))),
+            |_, _, body, _| {
+                *remote.borrow_mut() = body.to_vec();
+                fs::write(&file, latest).unwrap();
+                Ok(())
+            });
+        assert!(result.unwrap_err().contains("同步期间"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), latest);
+        assert_eq!(api_changes(&dir).unwrap(), vec![rel]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

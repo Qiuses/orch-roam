@@ -43,7 +43,7 @@ pub fn snapshot(root: &Path) -> Result<Snapshot, String> {
     Ok(out)
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git").current_dir(root).args(args).output()
         .map_err(|e| format!("无法执行 Git：{e}"))?;
     if !out.status.success() {
@@ -86,8 +86,16 @@ pub fn push(root: &Path, token: &str) -> Result<(), String> {
         commit.extend_from_slice(&paths);
         git(root, &commit)?;
     }
-    // Never reset the user's files. A concurrent remote edit must reject this push.
-    let result = crate::roam_ops::run_git_with_token(&["push", "origin", "HEAD"], token, Some(root))?;
+    let send = || crate::roam_ops::run_git_with_token(
+        &["push", "--porcelain", "origin", "HEAD"], token, Some(root));
+    let mut result = send()?;
+    // Do not retry authentication errors, policy failures or transport failures.
+    if !result.status.success() && String::from_utf8_lossy(&result.stdout)
+        .lines().any(|line| line.starts_with("!\t") && line.contains("[rejected]")) {
+        crate::git_merge::reconcile(root, token)
+            .map_err(|e| format!("自动合并已停止，保留本地提交：{e}"))?;
+        result = send()?;
+    }
     if !result.status.success() {
         return Err(format!("推送失败，已保留本地提交，请检查网络或远端分歧：{}",
             String::from_utf8_lossy(&result.stderr)));
