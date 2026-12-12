@@ -2,7 +2,7 @@ name: Verify and package OrchRoam
 
 on:
   push:
-    branches: ['fix/5.2.1-sync-guards']
+    branches: ['fix/delegation-reliability']
     tags: ['v*']
   workflow_dispatch:
 
@@ -85,6 +85,7 @@ jobs:
           if [[ "$TARGET" == aarch64-* ]]; then arch=arm64; fi
           lipo "$bin" -verify_arch "$arch"
           node scripts/smoke.cjs "$bin"
+          node scripts/delegation.cjs "$bin"
           "$bin" &
           pid=$!
           sleep 5
