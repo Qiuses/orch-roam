@@ -226,4 +226,58 @@ mod tests {
         let remote = Bodies::from([(HABITS.into(), "manual".into())]);
         assert!(plan(&Snapshot::new(), &local, &remote).is_err());
     }
+
+    #[test]
+    fn git_and_api_round_trip_through_one_repository() {
+        // Use real Git objects as the backing store for the API transport.
+        // Deliberately leave the Git client one commit behind the API writer.
+        use crate::sync_guard::{git, push as git_push};
+        let dir = std::env::temp_dir().join(format!("orch-cross-{}-{}", std::process::id(),
+            chrono::Utc::now().timestamp_micros()));
+        fs::create_dir(&dir).unwrap();
+        git(&dir, &["init","--bare","origin.git"]).unwrap();
+        git(&dir, &["clone","origin.git","client"]).unwrap();
+        let client = dir.join("client");
+        fs::create_dir_all(client.join("evolution")).unwrap();
+        add_habit(&client, "test", "seed", "test", "initial").unwrap();
+        git(&client, &["add", EVENTS, HABITS, LOG]).unwrap();
+        git(&client, &["-c","user.name=test","-c","user.email=t@localhost","commit","-m","seed"]).unwrap();
+        git(&client, &["push","-u","origin","HEAD"]).unwrap();
+        let api = dir.join("api");
+        fs::create_dir_all(api.join("memory")).unwrap();
+        fs::create_dir_all(api.join("evolution")).unwrap();
+        let bare = dir.join("origin.git");
+        let load = || -> Result<_, String> {
+            let mut files = Bodies::new();
+            let head = git(&bare, &["rev-parse","HEAD"])?;
+            for name in FILES {
+                files.insert(name.into(), git(&bare, &["show", &format!("HEAD:{name}")])?);
+            }
+            Ok((head.trim().to_owned(), String::new(), files))
+        };
+        for (name, body) in load().unwrap().2 { fs::write(api.join(name), body).unwrap(); }
+        let mut meta = ApiSyncMeta {
+            owner:"fixture".into(), repo:"test".into(), branch:"main".into(),
+            baseline:snapshot(&api).unwrap(), rows:record_baselines(&api),
+        };
+        add_habit(&client, "test", "git", "test", "git").unwrap();
+        git_push(&client, "fixture").unwrap();
+        add_habit(&api, "test", "api", "test", "api").unwrap();
+        sync(&api, &mut meta, load, |head, _, contents| {
+            git(&dir, &["clone","origin.git","bridge"])?;
+            let bridge = dir.join("bridge");
+            assert_eq!(git(&bridge, &["rev-parse","HEAD"])?.trim(), head);
+            for (name, body) in contents { fs::write(bridge.join(name), body).unwrap(); }
+            git_push(&bridge, "fixture")
+        }).unwrap();
+        assert!(api_changes(&api).unwrap().is_empty());
+        add_habit(&client, "test", "back", "test", "git").unwrap();
+        git_push(&client, "fixture").unwrap();
+        git(&dir, &["clone","origin.git","fresh"]).unwrap();
+        let fresh = dir.join("fresh");
+        let texts: Vec<_> = list_active_habits(&fresh).unwrap().into_iter().map(|h| h.text).collect();
+        assert_eq!(texts, ["seed","git","api","back"]);
+        assert_eq!(current_version(&fresh), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

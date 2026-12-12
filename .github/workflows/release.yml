@@ -14,6 +14,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/recovery-browser.cjs
+
   package:
     strategy:
       fail-fast: false
@@ -66,11 +78,20 @@ jobs:
           mount="$RUNNER_TEMP/orch-volume"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
           trap 'hdiutil detach "$mount"' EXIT
-          bin="$mount/OrchRoam.app/Contents/MacOS/orch-roam"
+          app="$mount/OrchRoam.app/Contents"
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          bin="$app/MacOS/$exe"
           arch=x86_64
           if [[ "$TARGET" == aarch64-* ]]; then arch=arm64; fi
-          lipo -verify_arch "$arch" "$bin"
+          lipo "$bin" -verify_arch "$arch"
           node scripts/smoke.cjs "$bin"
+          "$bin" &
+          pid=$!
+          sleep 5
+          kill -0 "$pid"
+          kill "$pid"
+          wait "$pid" || true
+          echo "Desktop startup verified for $TARGET"
       - name: Extract MSI and smoke test both Windows installers
         if: runner.os == 'Windows'
         shell: pwsh
@@ -89,6 +110,15 @@ jobs:
             node scripts/smoke.cjs $bin[0].FullName
             if ($LASTEXITCODE -ne 0) { throw "Smoke failed for $dir" }
           }
+          $desktop = Start-Process -FilePath $bin[0].FullName -PassThru
+          try {
+            Start-Sleep -Seconds 6
+            $desktop.Refresh()
+            if ($desktop.HasExited) { throw "Desktop exited during startup" }
+            Write-Output "Desktop startup verified for $env:TARGET"
+          } finally {
+            if (-not $desktop.HasExited) { Stop-Process -Id $desktop.Id }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.target }}
@@ -96,7 +126,7 @@ jobs:
           if-no-files-found: error
 
   verify:
-    needs: package
+    needs: [package, recovery]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

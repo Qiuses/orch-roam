@@ -860,11 +860,13 @@ fn handle_tool_call(
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("日常互动沉淀");
             let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("current");
-            let target_dir = if scope == "core" {
-                reg_opt
-                    .and_then(|r| r.capsules.iter().find(|c| c.slug == r.default_slug))
-                    .map(|c| PathBuf::from(&c.dir))
-                    .unwrap_or_else(|| orch_home.to_path_buf())
+            let target_dir = if scope == "core" && reg_opt.is_some() {
+                let Some(core) = reg_opt.and_then(|r| r.capsules.iter().find(|c| c.slug == r.default_slug)) else {
+                    return text_err("核心身份不可用，请重新挂载".into());
+                };
+                let path = PathBuf::from(&core.dir);
+                if !path.is_dir() { return text_err("核心身份目录不存在".into()); }
+                path
             } else {
                 orch_home.to_path_buf()
             };
