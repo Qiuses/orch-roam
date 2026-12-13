@@ -677,3 +677,13 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:f
 #pickerRepos label:has(input:disabled) { opacity: .65; cursor: default; }
 #pickerRepos strong { flex: 1; overflow-wrap: anywhere; }
 #pickerStatus.error { color: var(--red); }
+
+
+/* Local work remains available independently of GitHub. */
+#resumeNotice.local-ready { border-left-color: #10946b; }
+#resumeNotice .page-actions { justify-content: flex-start; flex-wrap: wrap; }
+.device-option { margin: 12px 0 16px; line-height: 1.55; }
+.device-option small { color: var(--text-secondary); font-size: 12px; }
+#resumeStatus { margin: 12px 0 0; overflow-wrap: anywhere; }
+#resumeAccount { width: 100%; }
+#accountsList .item-row, #accountsList .item-actions { flex-wrap: wrap; gap: 8px; }

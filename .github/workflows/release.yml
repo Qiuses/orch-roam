@@ -64,6 +64,8 @@ jobs:
           npm ci
       - name: Run regression suite
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Verify device login storage with an isolated synthetic credential
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml synthetic_credential_round_trip -- --ignored
       - name: Build installers
         run: npm run tauri -- build --target ${{ matrix.target }}
       - name: Collect expected installer formats

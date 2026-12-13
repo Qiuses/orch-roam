@@ -8,11 +8,12 @@ const {spawnSync} = require("node:child_process");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-browser-"));
 
 function fixture() {
-  const state = {attempts:0, opened:false, creates:0, mounts:0, signedIn:false};
+  const state = {attempts:0, opened:false, creates:0, mounts:0, signedIn:false, remembered:false, restores:0, pairs:0};
   window.fixture = state;
   window.addEventListener("error", e => document.body.dataset.failure = e.message);
   window.__TAURI__ = {core:{invoke:async (command, args) => {
     if (command === "get_status") return {
+      remembered_accounts: state.remembered ? ["oauth:demo"] : [],
       mounted:state.attempts < 2, accounts:state.signedIn ? [
         {id:"oauth:other",username:"other",auth_type:"oauth",repo_count:0},
         {id:"oauth:demo",username:"demo",auth_type:"oauth",repo_count:1+state.mounts}
@@ -23,6 +24,32 @@ function fixture() {
         ...(state.mounts ? [{slug:"notes",skill_name:"orch-notes",skill_alias:"notes",account_id:"oauth:demo",
           dirty_count:0,repo_name:"demo/Notebook",role:"workspace",enabled_in_all:true,size_human:"1 KB"}] : [])]
     };
+    if (command === "github_device_start") {
+      state.pairs++;
+      return {device_code:"fixture",user_code:"demo-code",interval:5,verification_uri:"https://example.org"};
+    }
+    if (command === "github_device_poll") return {status:"authorized",message:"ok"};
+    if (command === "resume_github") {
+      if (args.accountId !== "oauth:demo") throw Error("wrong user");
+      if (args.saved) {
+        if (!state.remembered) throw Error("no opt-in");
+        state.restores++;
+        if (state.offline) throw Error("offline");
+      } else {
+        if (state.wrongAccount) throw Error("wrong account");
+        state.remembered = args.rememberDevice;
+      }
+      state.signedIn = true;
+      return "ok";
+    }
+    if (command === "set_remembered") {
+      if (args.accountId !== "oauth:demo") throw Error("incorrect account to forget");
+      state.remembered = args.enabled;
+      return;
+    }
+    if (command === "mount_capsules" || command === "append_capsules_oauth") {
+      document.body.dataset.failure = "recovery attempted a new mount";
+    }
     if (command === "workspace_repos") {
       if (args.accountId === "oauth:other") return new Promise(resolve => {
         state.finishOther = () => resolve([{full_name:"other/notebook"}]);
@@ -74,8 +101,37 @@ async function exercise() {
   };
   try {
     await step(() => visible("btnResumeSync"), "resume banner");
-    window.fixture.signedIn = true;
+    const f = window.fixture;
+    if (f.pairs || f.restores || el("rememberLogin").checked) throw Error("guest attempted restore");
+    el("btnContinueLocal").click();
+    if (visible("resumeNotice") || visible("logoutModal") || f.attempts) throw Error("continue local");
+    document.querySelector('[data-tab="repos"]').click();
+    el("accountsList").querySelector("[data-reconnect]").click();
+    if (!visible("resumeModal") || el("rememberResume").checked) throw Error("opt-in not optional");
+    f.wrongAccount = true;
+    const pair = async () => {
+      el("btnStartResume").click();
+      await step(()=>visible("btnPollResume"), "pairing");
+      el("btnPollResume").click();
+    };
+    await pair();
+    await step(()=>el("resumeStatus").textContent.includes("wrong account"), "wrong account blocked");
+    if (f.signedIn || f.remembered) throw Error("account mismatch saved");
+    f.wrongAccount = false;
+    el("rememberResume").click();
+    await pair();
+    await step(()=>!visible("resumeModal") && f.remembered && f.signedIn,"reconnect");
+    document.querySelector('[data-tab="workbench"]').click();
+    f.signedIn = false;
+    f.offline = true;
     await refreshStatus();
+    await restoreSavedAccounts();
+    if (!visible("btnRetrySaved") || !el("resumeDetail").textContent.includes("offline") ||
+        !el("resumeDetail").textContent.includes("1 项待同步")) throw Error("offline recovery");
+    f.offline = false;
+    el("btnRetrySaved").click();
+    await step(()=>!visible("resumeNotice") && f.signedIn, "retry saved login");
+    if (f.pairs !== 2 || f.attempts || f.restores !== 2) throw Error("unexpected login or logout");
     document.querySelector('[data-tab="repos"]').click();
     const radio = name => el("pickerRepos").querySelector('input[value="'+name+'"]');
     const switchTo = id => {
@@ -107,8 +163,17 @@ async function exercise() {
     el("btnAttachWorkspace").click();
     await step(()=>radio("demo/Notebook")?.disabled, "already attached");
     el("btnDismissPicker").click();
-    window.fixture.signedIn = false;
+    f.signedIn = false;
     await refreshStatus();
+    await restoreSavedAccounts();
+    if (f.restores !== 3 || !f.signedIn || f.mounts !== 1 || f.attempts ||
+        !document.querySelector('[data-cap-in-all="notes"]')?.checked) throw Error("one restore per account");
+    el("accountsList").querySelector('[data-remember="oauth:demo"]').click();
+    await step(()=>!f.remembered,"forget device");
+    f.signedIn = false;
+    await refreshStatus();
+    await restoreSavedAccounts();
+    if (f.signedIn || f.restores !== 3) throw Error("forgotten account restored");
     document.querySelector('[data-tab="jobs"]').click();
     await step(() => el("tracesList").textContent.includes("workbuddy → antigravity"), "trace route");
     if (!el("activeCalls").textContent.includes("同步等待中") ||
@@ -121,7 +186,7 @@ async function exercise() {
     await loadJobsBoard();
     if (!output().open || output().querySelector("script")) throw Error("job details lost");
     document.querySelector('[data-tab="workbench"]').click();
-    el("btnResumeSync").click();
+    el("btnOpenLogout").click();
     await step(() => visible("logoutTokenBox"), "account input");
     const input = () => el("logoutTokenBox").querySelector("input");
     input().value = "fixture";
@@ -177,7 +242,7 @@ try {
   const body = child.stdout?.match(/<body[^>]*>/)?.[0] || "";
   if (child.status || !body.includes('data-result="passed"') || body.includes("data-failure="))
     throw Error(String(child.error || body || child.stderr?.slice(-500)));
-  console.log("Browser recovery passed: workspace, accounts, board, login, duplicate, missing token, conflict, folder, retry, teardown");
+  console.log("Browser recovery passed: local continuation, opt-in, retry, forget, workspace, accounts, board, login, duplicate, missing token, conflict, folder, retry, teardown");
 } finally {
   fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
 }

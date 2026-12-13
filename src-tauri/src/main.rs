@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api_vault;
+mod device_login;
 mod extensions;
 mod github_api;
 mod harnesses;
@@ -130,13 +131,6 @@ async fn github_discover_repos(
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| {
-            state
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.values().next().map(|a| a.token.clone()))
-        })
         .ok_or_else(|| "尚未完成 GitHub 授权，请先点击 GitHub 登录".to_string())?;
     let (username, repos) =
         tauri::async_runtime::spawn_blocking(move || github_api::list_user_repos(&tok, include_other.unwrap_or(false)))
@@ -190,13 +184,6 @@ async fn github_create_repo(
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| {
-            state
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.values().next().map(|a| a.token.clone()))
-        })
         .ok_or_else(|| "尚未完成 GitHub 授权".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         github_api::create_capsule_from_template(&tok, &repo_name)
@@ -217,13 +204,6 @@ async fn mount_capsules(
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| {
-            state
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.values().next().map(|a| a.token.clone()))
-        })
         .ok_or_else(|| "缺少内存 GitHub 授权 Token，请重新登录".to_string())?;
     let user = github_user.unwrap_or_else(|| "github".to_string());
     let acc_id = format!("oauth:{}", user.to_lowercase());
@@ -267,13 +247,6 @@ async fn append_capsules_oauth(
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| {
-            state
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.values().next().map(|a| a.token.clone()))
-        })
         .ok_or_else(|| "缺少新账号的 GitHub 授权 Token，请先完成授权".to_string())?;
     let user = github_user.unwrap_or_else(|| "github".to_string());
     let acc_id = format!("oauth:{}", user.to_lowercase());
@@ -418,6 +391,7 @@ async fn unmount_single_capsule(
             .map(|a| a.token.clone())
     });
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
         roam_ops::unmount_single_capsule(&slug, push_to_cloud, tok.as_deref())
     })
     .await
@@ -437,6 +411,7 @@ async fn logout_account(
         .and_then(|g| g.get(&account_id).map(|a| a.token.clone()));
     let aid_clone = account_id.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
         roam_ops::logout_account(&aid_clone, push_to_cloud, tok.as_deref())
     })
     .await
@@ -1308,6 +1283,7 @@ async fn leave_guest(
     }
     let fallback = token_override.filter(|s| !s.trim().is_empty());
     let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
         roam_ops::leave_guest_multi(
             push_to_cloud,
             keep_mcp_and_skill,
@@ -1377,6 +1353,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            device_login::resume_github,
+            device_login::set_remembered,
             check_mcp_approval,
             github_device_start,
             github_device_poll,

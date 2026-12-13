@@ -264,6 +264,7 @@ document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => btn.addEventLi
 document.querySelectorAll("[data-close-modal]").forEach((btn) => {
   btn.addEventListener("click", () => {
     $(btn.dataset.closeModal).classList.add("hidden");
+    if (btn.dataset.closeModal === "resumeModal") resetResume();
     if (btn.dataset.closeModal === "workspacePicker") resetWorkspacePicker();
     if (btn.dataset.closeModal === "addAccountModal") stopOAuthFlow(addOAuth);
   });
@@ -289,6 +290,8 @@ function renderAll() {
   if (!s) return;
   $("orphanNotice").classList.toggle("hidden", !s.unregistered_workspace);
   if (!s.mounted) {
+    recovery.dismissed = false;
+    recovery.failures.clear();
     $("view-login").classList.remove("hidden");
     $("view-app").classList.add("hidden");
     if (durationTimer) clearInterval(durationTimer);
@@ -313,14 +316,7 @@ function renderAll() {
   const attentionHosts = mountedHosts.filter((h) => !h.ready);
   const dirtyCount = (s.dirty_files || []).length;
 
-  const signedIn = new Set((s.accounts || []).map(a => a.id));
-  const recovered = caps.some(c => !signedIn.has(c.account_id)) || s.unregistered_workspace;
-  $("resumeNotice").classList.toggle("hidden", !recovered);
-  $("resumeTitle").textContent = s.unregistered_workspace ? "发现未登记的工作副本" : "上次工作副本仍在本机";
-  $("resumeDetail").textContent = s.unregistered_workspace
-    ? "请打开工作目录，先备份未登记的内容。"
-    : dirtyCount ? `有 ${dirtyCount} 项待核对。请按仓库所属账号补充授权后同步。` : "暂未检测到待同步变更。登出时将再次检查。";
-  $("sidebarStatusText").textContent = `已连接 ${caps.length} 仓库 · ${signedIn.size} 账号已授权`;
+  renderRecovery(s);
   $("navBadgeRepos").textContent = String(caps.length);
   $("navBadgeWorkbench").classList.toggle("hidden", attentionHosts.length === 0);
   $("navBadgeWorkbench").textContent = String(attentionHosts.length);
@@ -735,10 +731,7 @@ $("btnSaveCapDoc").addEventListener("click", async () => {
 });
 
 function renderAccountsAndCapsules(accounts, caps) {
-  $("accountsList").innerHTML = accounts.length
-    ? accounts.map((a) => `<div class="item-row"><div class="item-main"><div class="item-title"><strong>@${escapeHtml(a.username)}</strong><span class="badge badge-blue">${a.auth_type === "oauth" ? "GitHub OAuth" : "Fine-Grained Token"}</span><span class="badge">${a.repo_count} 仓库</span></div><div class="item-meta">凭据仅存内存，登出即销毁</div></div><div class="item-actions"><button class="btn btn-danger-outline btn-sm" data-logout-acc="${escapeHtml(a.id)}">登出此账号</button></div></div>`).join("")
-    : `<div class="muted">当前为重启恢复态，登出推送时可按需补充 Token。</div>`;
-
+  renderDeviceAccounts(accounts, caps);
   $("accountsList").querySelectorAll("[data-logout-acc]").forEach((btn) => btn.addEventListener("click", async () => {
     btn.disabled = true;
     try { showToast((await invoke("logout_account", { accountId: btn.dataset.logoutAcc, pushToCloud: true })).message); await refreshStatus(); }
@@ -1720,9 +1713,10 @@ $("btnSelectAllSess").addEventListener("click", () => {
 // Native desktop keyboard shortcuts (Esc to close modal, Cmd/Ctrl+1..8 to switch tabs)
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (picker.mounting) return;
+    if (picker.mounting || $("btnCloseResume").disabled) return;
     document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => {
       m.classList.add("hidden");
+      if (m.id === "resumeModal") resetResume();
       if (m.id === "workspacePicker") resetWorkspacePicker();
       if (m.id === "addAccountModal") stopOAuthFlow(addOAuth);
     });
@@ -2147,7 +2141,12 @@ $("btnMountSelectedRepos").addEventListener("click", async () => {
   const selectedHosts = Array.from(document.querySelectorAll('input[name="oauthHostSelect"]:checked')).map((i) => i.value);
   if (!repoUrls.length) return showToast("请至少勾选一个仓库", true);
   const btn = $("btnMountSelectedRepos"); btn.disabled = true; btn.textContent = "正在挂载...";
-  try { showToast((await invoke("mount_capsules", { repoUrls, selectedHosts, githubUser: loginOAuth.username || null })).message); await refreshStatus(); switchTab("workbench"); }
+  try {
+    showToast((await invoke("mount_capsules", { repoUrls, selectedHosts, githubUser: loginOAuth.username || null })).message);
+    await rememberIfRequested("rememberLogin", loginOAuth.username);
+    await refreshStatus();
+    switchTab("workbench");
+  }
   catch (e) { showToast(String(e), true); } finally { btn.disabled = false; btn.textContent = "挂载所选仓库并进入工作台"; }
 });
 
@@ -2220,7 +2219,7 @@ async function loadPickerRepos() {
 $("btnAttachWorkspace").addEventListener("click", () => {
   const accounts = statusData?.accounts || [];
   if (!accounts.length) {
-    showToast("当前授权已失效。请添加账号恢复授权，无需退出工作区。", true);
+    if (missingOAuth().length) return openResume();
     return openAddAccountModal();
   }
   resetWorkspacePicker();
@@ -2247,6 +2246,7 @@ $("btnMountProject").addEventListener("click", () => {
 function openAddAccountModal() {
   stopOAuthFlow(addOAuth);
   $("addOAuthIdle").classList.remove("hidden"); $("addOAuthPending").classList.add("hidden"); $("addOAuthReposWrap").classList.add("hidden");
+  $("rememberAdded").checked = false;
   $("addOAuthReposList").replaceChildren();
   addOAuth.username = "";
   addOAuth.repos = [];
@@ -2336,7 +2336,9 @@ async function submitAppend(ctx, aliasOverrides = {}, existingRenames = {}) {
     if (!res.ok) throw Error(res.message);
     if (workspace) $("workspacePicker").classList.add("hidden");
     $("addAccountModal").classList.add("hidden"); $("conflictModal").classList.add("hidden"); pendingAppendCtx = null;
-    showToast(res.message); await refreshStatus();
+    showToast(res.message);
+    if (ctx.mode === "oauth") await rememberIfRequested("rememberAdded", ctx.username);
+    await refreshStatus();
   } catch (e) {
     if (workspace && $("conflictModal").classList.contains("hidden")) pickerMessage(String(e), true);
     else showToast(String(e), true);
@@ -2373,6 +2375,200 @@ $("btnResolveConflicts").addEventListener("click", () => {
   submitAppend(pendingAppendCtx, aliasOverrides, existingRenames);
 });
 
+// Local copies are immediately usable. Cloud sign-in is an independent step.
+const recovery = { busy:false, dismissed:false, failures:new Map() };
+const resumeFlow = { sid:0, timer:null, busy:false, deviceCode:"", intervalSec:6 };
+
+function missingOAuth(s = statusData) {
+  const connected = new Set((s?.accounts || []).map(a => a.id));
+  return [...new Set((s?.capsules || []).map(c => c.account_id)
+    .filter(id => id?.startsWith("oauth:") && !connected.has(id)))];
+}
+
+function renderRecovery(s) {
+  const signedIn = new Set((s.accounts || []).map(a => a.id));
+  const caps = s.capsules || [];
+  const orphan = s.unregistered_workspace;
+  const missing = caps.some(c => !signedIn.has(c.account_id));
+  const oauth = missingOAuth(s);
+  const count = (s.dirty_files || []).length;
+  const pending = count ? `有 ${count} 项待同步。` : "";
+  const retry = oauth.some(id => s.remembered_accounts?.includes(id));
+  const reason = oauth.map(id => recovery.failures.get(id)).find(Boolean);
+  $("resumeNotice").classList.toggle("hidden", !orphan && (!missing || recovery.dismissed));
+  $("resumeNotice").classList.toggle("local-ready", !orphan && !reason);
+  $("resumeTitle").textContent = orphan ? "发现未登记的工作副本" : "已恢复本地工作区";
+  $("resumeDetail").textContent = orphan ? "请打开工作目录，先备份未登记的内容。"
+    : `${caps.length} 个仓库可继续使用。${pending}` + (recovery.busy ? "正在恢复 GitHub 连接…"
+      : reason || "仅在同步或添加仓库时需要授权。稍后可在「仓库与账号」恢复。");
+  $("btnContinueLocal").classList.toggle("hidden", !!orphan);
+  $("btnResumeSync").classList.toggle("hidden", !!orphan || recovery.busy);
+  $("btnResumeSync").textContent = oauth.length ? "恢复 GitHub 授权" : "补充账号授权";
+  $("btnRetrySaved").classList.toggle("hidden", !!orphan || !retry || recovery.busy);
+  $("sidebarStatusText").textContent = missing && !signedIn.size
+    ? `${caps.length} 个本地仓库 · 离线可用` : `已连接 ${caps.length} 仓库 · ${signedIn.size} 账号已授权`;
+}
+
+async function restoreSavedAccounts() {
+  if (recovery.busy || !statusData?.mounted || statusData.unregistered_workspace) return;
+  const ids = missingOAuth().filter(id => statusData.remembered_accounts?.includes(id));
+  if (!ids.length) return;
+  recovery.busy = true;
+  renderRecovery(statusData);
+  try {
+    for (const accountId of ids) {
+      try {
+        await invoke("resume_github", {accountId, saved:true, rememberDevice:false});
+        recovery.failures.delete(accountId);
+      } catch (e) { recovery.failures.set(accountId, String(e)); }
+    }
+  } finally {
+    recovery.busy = false;
+    await refreshStatus();
+  }
+}
+
+function resetResume() {
+  stopOAuthFlow(resumeFlow);
+  resumeFlow.deviceCode = "";
+  $("resumeCode").textContent = $("resumeStatus").textContent = "";
+  $("resumePairing").classList.add("hidden");
+  $("btnStartResume").classList.remove("hidden");
+  $("resumeAccount").disabled = $("rememberResume").disabled = $("btnStartResume").disabled = false;
+  $("btnCloseResume").disabled = false;
+}
+
+function openResume(id) {
+  if (recovery.busy) return showToast("正在恢复 GitHub 连接，请稍候。");
+  const ids = missingOAuth();
+  if (!ids.length) {
+    openAddAccountModal();
+    document.querySelector('[data-add-mode="pat"]').click();
+    return;
+  }
+  resetResume();
+  $("resumeAccount").innerHTML = ids.map(key => `<option value="${escapeHtml(key)}">@${escapeHtml(key.slice(6))}</option>`).join("");
+  if (ids.includes(id)) $("resumeAccount").value = id;
+  $("resumeAccount").dispatchEvent(new Event("change"));
+  $("resumeModal").classList.remove("hidden");
+}
+
+$("resumeAccount").addEventListener("change", () => {
+  const id = $("resumeAccount").value;
+  $("rememberResume").checked = statusData.remembered_accounts?.includes(id) || false;
+  $("resumeStatus").textContent = recovery.failures.get(id) || "";
+});
+$("btnResumeSync").addEventListener("click", () => openResume());
+$("btnContinueLocal").addEventListener("click", () => {
+  recovery.dismissed = true;
+  renderRecovery(statusData);
+  showToast("已继续本地工作，待同步改动已保留。");
+});
+$("btnRetrySaved").addEventListener("click", restoreSavedAccounts);
+
+function pollResume() {
+  if (resumeFlow.busy || !resumeFlow.deviceCode) return;
+  if (resumeFlow.timer) clearTimeout(resumeFlow.timer);
+  runOAuthPollTick(resumeFlow, resumeFlow.sid, "resumeStatus", async () => {
+    const accountId = $("resumeAccount").value;
+    const rememberDevice = $("rememberResume").checked;
+    $("btnCloseResume").disabled = true;
+    $("resumeStatus").textContent = "正在核对账号…";
+    $("resumePairing").classList.add("hidden");
+    resumeFlow.deviceCode = "";
+    try {
+      const message = await invoke("resume_github", {accountId, saved:false, rememberDevice});
+      recovery.failures.delete(accountId);
+      recovery.dismissed = false;
+      $("resumeModal").classList.add("hidden");
+      resetResume();
+      await refreshStatus();
+      showToast(message);
+    } catch (e) {
+      resetResume();
+      $("resumeStatus").textContent = String(e);
+    }
+  }, resetResume);
+}
+$("btnStartResume").addEventListener("click", async () => {
+  const sid = resumeFlow.sid;
+  $("resumeAccount").disabled = $("rememberResume").disabled = $("btnStartResume").disabled = true;
+  $("resumeStatus").textContent = "正在请求 GitHub 配对码…";
+  try {
+    const start = await invoke("github_device_start", {openBrowser:true});
+    if (sid !== resumeFlow.sid) return;
+    resumeFlow.deviceCode = start.device_code;
+    resumeFlow.url = start.verification_uri;
+    resumeFlow.intervalSec = Math.max(6, (start.interval || 5) + 1);
+    $("resumeCode").textContent = start.user_code;
+    $("resumeStatus").textContent = "正在等待浏览器确认授权…";
+    $("resumePairing").classList.remove("hidden");
+    $("btnStartResume").classList.add("hidden");
+    resumeFlow.timer = setTimeout(pollResume, resumeFlow.intervalSec * 1000);
+  } catch (e) {
+    if (sid !== resumeFlow.sid) return;
+    resetResume();
+    $("resumeStatus").textContent = String(e);
+  }
+});
+$("btnCopyResumeCode").addEventListener("click", e => copyText($("resumeCode").textContent, e.currentTarget));
+$("btnOpenResumeUrl").addEventListener("click", () => openUrl(resumeFlow.url));
+$("btnPollResume").addEventListener("click", pollResume);
+
+async function rememberIfRequested(checkbox, username) {
+  const choice = $(checkbox);
+  if (!username) return;
+  const accountId = "oauth:"+username.toLowerCase();
+  const enabled = choice.checked;
+  if (!enabled && !statusData?.remembered_accounts?.includes(accountId)) return;
+  choice.checked = false;
+  try {
+    await invoke("set_remembered", {accountId, enabled});
+  } catch (e) { showToast("已登录，未能更新本机登录偏好。" + String(e), true); }
+}
+
+function renderDeviceAccounts(accounts, caps) {
+  const saved = new Set(statusData.remembered_accounts || []);
+  const linked = new Set(accounts.map(a => a.id));
+  const ids = new Set([...linked, ...caps.map(c => c.account_id).filter(Boolean), ...saved]);
+  const list = $("accountsList");
+  list.innerHTML = [...ids].map(id => {
+    const a = accounts.find(a => a.id === id);
+    const name = a?.username || id.substring(id.indexOf(":")+1);
+    const count = a?.repo_count ?? caps.filter(c => c.account_id === id).length;
+    const oauth = id.startsWith("oauth:");
+    const remembered = saved.has(id);
+    const label = a ? (remembered ? "已记住登录 · 重启后自动连接" : "仅本次运行有效")
+      : recovery.failures.get(id) || (count ? "本地可用 · 云端待授权" : "本机仍记住登录");
+    return `<div class="item-row"><div class="item-main"><div class="item-title">
+      <strong>@${escapeHtml(name)}</strong><span class="badge badge-blue">${oauth ? "GitHub OAuth" : "Fine-Grained Token"}</span><span class="badge">${count} 仓库</span></div>
+      <div class="item-meta">${escapeHtml(label)}</div></div><div class="item-actions">
+      ${!a && count ? `<button class="btn btn-primary btn-sm" data-reconnect="${escapeHtml(id)}">恢复授权</button>` : ""}
+      ${!a && remembered && count ? '<button class="btn btn-secondary btn-sm" data-retry-login>重试连接</button>' : ""}
+      ${oauth && (a || remembered) ? `<button class="btn btn-secondary btn-sm" data-remember="${escapeHtml(id)}">${remembered ? "忘记本机登录" : "在本机记住我"}</button>` : ""}
+      ${a ? `<button class="btn btn-danger-outline btn-sm" data-logout-acc="${escapeHtml(id)}">登出此账号</button>` : ""}
+      </div></div>`;
+  }).join("") || '<div class="muted">暂无已连接账号。</div>';
+  list.querySelectorAll("[data-reconnect]").forEach(btn => btn.addEventListener("click", () => {
+    if (btn.dataset.reconnect.startsWith("oauth:")) openResume(btn.dataset.reconnect);
+    else { openAddAccountModal(); document.querySelector('[data-add-mode="pat"]').click(); }
+  }));
+  list.querySelectorAll("[data-retry-login]").forEach(btn => btn.addEventListener("click", restoreSavedAccounts));
+  list.querySelectorAll("[data-remember]").forEach(btn => btn.addEventListener("click", async () => {
+    const accountId = btn.dataset.remember;
+    const enabled = !saved.has(accountId);
+    if (enabled && !confirm("仅限私人电脑。将 GitHub 授权存入系统凭据库，重启后自动恢复。确定在本机记住此账号？")) return;
+    btn.disabled = true;
+    try {
+      await invoke("set_remembered", { accountId, enabled });
+      recovery.failures.delete(accountId);
+      await refreshStatus();
+      showToast(enabled ? "已在本机记住登录。" : "已移除保存的授权，当前工作不受影响。");
+    } catch (e) { showToast(String(e), true); }
+    finally { btn.disabled = false; }
+  }));
+}
+
 // ==================== SAFE LOGOUT & CLOSE GUARD ====================
 function syncLogoutTokenBox() {
   const push = $("chkLogoutPush").checked;
@@ -2383,7 +2579,6 @@ function syncLogoutTokenBox() {
 document.querySelectorAll("[data-recovery]").forEach(btn => btn.addEventListener("click", async () => {
   try { await invoke("open_recovery_folder"); } catch (e) { showToast(String(e), true); }
 }));
-$("btnResumeSync").addEventListener("click", openLogoutModal);
 async function openLogoutModal() {
   $("syncFailure").classList.add("hidden");
   $("btnConfirmLogout").textContent = "确认安全登出";
@@ -2448,4 +2643,4 @@ $("btnGuardGoLogout").addEventListener("click", () => { $("closeGuardModal").cla
 if (listen) listen("close-requested-while-mounted", () => $("closeGuardModal").classList.remove("hidden"));
 
 applyLang();
-refreshStatus();
+refreshStatus().then(restoreSavedAccounts);

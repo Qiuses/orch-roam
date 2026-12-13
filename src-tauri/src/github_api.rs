@@ -23,6 +23,7 @@ pub struct DeviceFlowStart {
 pub struct DeviceFlowPoll {
     /// "pending" | "slow_down" | "authorized" | "expired" | "denied"
     pub status: String,
+    #[serde(skip_serializing)]
     pub access_token: Option<String>,
     pub message: String,
     pub retry_after: Option<u64>,
@@ -430,6 +431,29 @@ pub fn poll_device_flow(device_code: &str) -> Result<DeviceFlowPoll, String> {
             retry_after: None,
         }),
         other => Err(format!("GitHub 登录返回错误：{}", other)),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct UserIdentity {
+    pub id: u64,
+    pub login: String,
+}
+
+/// Only revalidate identity. Recovery never fetches, clones or pushes a project.
+pub fn verified_identity(token: &str) -> Result<UserIdentity, String> {
+    if token.trim().is_empty() { return Err("请重新授权 GitHub。".into()); }
+    let req = ureq::AgentBuilder::new().redirects(0)
+        .timeout(std::time::Duration::from_secs(8)).build()
+        .get("https://api.github.com/user")
+        .set("User-Agent", "OrchRoam")
+        .set("Accept", "application/vnd.github+json")
+        .set("Authorization", &format!("Bearer {}", token.trim()));
+    match req.call() {
+        Ok(resp) if resp.status() == 200 => resp.into_json::<UserIdentity>()
+            .map_err(|_| "无法确认 GitHub 账号，请稍后重试。".into()),
+        Err(ureq::Error::Status(401, _)) => Err("GitHub 授权已失效，请重新授权。".into()),
+        _ => Err("暂时无法连接或验证 GitHub，请稍后重试。".into()),
     }
 }
 

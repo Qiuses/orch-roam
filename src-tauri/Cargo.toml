@@ -1,6 +1,6 @@
 [package]
 name = "orch-roam"
-version = "5.2.3"
+version = "5.2.4"
 description = "OrchRoam — Personal Agent Orchestrator roaming app & embedded MCP server"
 authors = ["Qiuses"]
 edition = "2021"
@@ -28,3 +28,9 @@ strip = true
 lto = true
 codegen-units = 1
 opt-level = "s"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.5.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }

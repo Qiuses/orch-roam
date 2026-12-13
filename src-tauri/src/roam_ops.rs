@@ -138,6 +138,7 @@ pub struct AppStatus {
     pub has_codex: bool,
     pub sub_harnesses: Vec<SubHarnessInfo>,
     pub has_in_memory_token: bool,
+    pub remembered_accounts: Vec<String>,
     pub unregistered_workspace: bool,
     pub dirty_files: Vec<String>,
     pub platform: String,
@@ -512,6 +513,7 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
         has_codex: find_cli("codex").is_some(),
         sub_harnesses: discover_sub_harnesses(&guest_dir, &primary_host),
         has_in_memory_token,
+        remembered_accounts: crate::device_login::remembered(),
         unregistered_workspace,
         dirty_files,
         platform: std::env::consts::OS.to_string(),
@@ -1347,6 +1349,9 @@ pub fn unmount_single_capsule(
 
     reg.capsules.remove(pos);
     if push_to_cloud { ensure_synced(&cap_dir)?; }
+    if !reg.capsules.iter().any(|c| c.account_id == cap.account_id) {
+        crate::device_login::forget(Some(&cap.account_id))?;
+    }
     remove_workspace(&default_guest_dir(), &cap_dir)?;
 
     if reg.capsules.is_empty() {
@@ -1403,6 +1408,7 @@ pub fn logout_account(
         }
     }
 
+    crate::device_login::forget(Some(account_id))?;
     for c in &targets {
         let p = PathBuf::from(&c.dir);
         if push_to_cloud && p.exists() { ensure_synced(&p)?; }
@@ -1708,6 +1714,8 @@ pub fn leave_guest_multi(
     if clean_chat_mode != "keep" && (started_ms == 0 || repo_name_str.is_empty()) {
         return Err("缺少会话归属信息，请选择保留本地对话".into());
     }
+    // A deliberate logout also forgets sign-in when the user retains the workspace.
+    crate::device_login::forget(None)?;
     if mounted_hosts.iter().any(|h| h == "workbuddy") {
         cleaned_chats += clean_workbuddy_conversations(clean_chat_mode, started_ms, repo_name_str);
     }
