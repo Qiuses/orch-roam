@@ -8,7 +8,7 @@ const {spawnSync} = require("node:child_process");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-browser-"));
 
 function fixture() {
-  const state = {attempts:0, opened:false, creates:0, mounts:0, signedIn:false, remembered:false, restores:0, pairs:0};
+  const state = {attempts:0, opened:false, creates:0, mounts:0, signedIn:false, remembered:false, restores:0, pairs:0, syncs:[]};
   window.fixture = state;
   window.addEventListener("error", e => document.body.dataset.failure = e.message);
   window.__TAURI__ = {core:{invoke:async (command, args) => {
@@ -61,6 +61,18 @@ function fixture() {
       if (args.accountId !== "oauth:demo" || args.fullName !== "demo/Notebook") throw Error("Wrong project");
       state.mounts++;
       return {ok:true,added_count:1,message:"ok"};
+    }
+    if (command === "sessions_list_local" || command === "sessions_list_cloud") return [];
+    if (command === "import_dialogue") {
+      if (args.slug !== "notes" || args.content !== "Selected chat") throw Error("wrong transcript");
+      state.imported = true;
+      return "conversations/chatgpt/example.md";
+    }
+    if (command === "synchronize_repository") {
+      if (args.slug !== "notes" || args.tokenOverride) throw Error("wrong repository or auth");
+      state.syncs.push(args.direction);
+      if (state.syncs.length === 1) throw Error("PROJECT.md conflict");
+      return {message:"checked",revision:"0123456789abcdef",pending:0};
     }
     if (command === "leave_guest") {
       if (!args.pushToCloud || args.cleanChatMode !== "keep" ||
@@ -163,6 +175,42 @@ async function exercise() {
     el("btnAttachWorkspace").click();
     await step(()=>radio("demo/Notebook")?.disabled, "already attached");
     el("btnDismissPicker").click();
+    document.querySelector('[data-tab="workbench"]').click();
+    el("syncRepo").value = "notes";
+    el("syncRepo").dispatchEvent(new Event("change"));
+    for (const direction of ["download","upload"]) {
+      document.querySelector('[data-sync-action="'+direction+'"]').click();
+      await step(()=>visible("syncModal"),"sync review");
+      if (!el("syncTarget").textContent.includes("demo/Notebook")) throw Error("sync target");
+      el("btnRunSync").click();
+      el("btnRunSync").click();
+      await step(()=>visible("syncOutcome") && !el("btnRunSync").disabled, "sync feedback");
+      if (direction === "download") {
+        if (!el("syncOutcome").textContent.includes("PROJECT.md")) throw Error("conflict not surfaced");
+        el("btnRunSync").click();
+        await step(()=>el("syncOutcome").textContent.includes("0123456789"), "retry sync");
+      }
+      el("btnRunSync").click();
+      if (visible("syncModal") || f.attempts || !f.signedIn) throw Error("session ended during sync");
+    }
+    el("btnGoArchive").click();
+    el("btnOpenImport").click();
+    if (el("importRepo").value !== "notes") throw Error("lost destination");
+    const excerpt = visibleTranscript({current_node:"b",mapping:{
+      b:{parent:"a",message:{author:{role:"assistant"},content:{parts:["Answer"]}}},
+      a:{parent:"s",message:{author:{role:"user"},content:{parts:["Question"]}}},
+      s:{message:{author:{role:"system"},content:{parts:["private"]}}}
+    }});
+    if (!excerpt.includes("Answer") || !excerpt.includes("Question") || excerpt.includes("private")) throw Error("chat selection");
+    el("chatText").value = "Selected chat";
+    el("btnImportSync").click();
+    await step(()=>visible("syncModal") && f.imported, "archive before sync");
+    if (f.syncs.join() !== "download,download,upload") throw Error("premature push");
+    el("btnRunSync").click();
+    await step(()=>el("btnRunSync").textContent==="完成" && visible("syncOutcome"),"combined sync");
+    if (f.syncs.join() !== "download,download,upload,both") throw Error("wrong mode");
+    el("btnRunSync").click();
+    document.querySelector('[data-tab="repos"]').click();
     f.signedIn = false;
     await refreshStatus();
     await restoreSavedAccounts();
@@ -199,7 +247,7 @@ async function exercise() {
     input().value = "fixture";
     el("btnConfirmLogout").click();
     await step(() => visible("view-login") && !visible("logoutModal"), "retry logout");
-    if (input() || window.fixture.attempts !== 2) throw Error("unexpected retry state");
+    if (input() || window.fixture.attempts !== 2 || !visible("logoutReceipt")) throw Error("unexpected retry state");
     await loadLoginOAuthRepos();
     const repos = () => el("oauthReposList").querySelectorAll("input");
     const create = name => {

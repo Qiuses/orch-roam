@@ -36,15 +36,42 @@ impl Index {
     }
 }
 
+fn markdown(base: &str, left: &str, right: &str) -> Result<String, String> {
+    if base.is_empty() { return Err("两边独立创建了同名文档".into()); }
+    let dir = std::env::temp_dir().join(crate::jobs::gen_id("orch-text-merge"));
+    let mut make = fs::DirBuilder::new();
+    #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; make.mode(0o700); }
+    make.create(&dir).map_err(|e| e.to_string())?;
+    struct Scratch(PathBuf);
+    impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+    let _cleanup = Scratch(dir.clone());
+    for (name, text) in [("base", base),("left",left),("right",right)] {
+        fs::write(dir.join(name),text).map_err(|e| e.to_string())?;
+    }
+    git(&dir, &["merge-file", "-p", "left", "base", "right"])
+        .map_err(|_| "两端修改重叠，保留各自版本，请手动合并".into())
+}
+
 pub fn reconcile(root: &Path, token: &str) -> Result<(), String> {
+    integrate(root, token).map(|_| ())
+}
+
+pub fn integrate(root: &Path, token: &str) -> Result<String, String> {
     let branch = git(root, &["symbolic-ref", "HEAD"])?;
     let fetch = run_git_with_token(&["fetch", "--no-tags", "origin", branch.trim()], token, Some(root))?;
     if !fetch.status.success() { return Err("无法读取远端分支".into()); }
     let local = git(root, &["rev-parse", "HEAD"])?;
     let remote = git(root, &["rev-parse", "FETCH_HEAD"])?;
     let (local, remote) = (local.trim(), remote.trim());
-    let bases = git(root, &["merge-base", "--all", local, remote])?;
-    if bases.lines().count() != 1 || bases.trim() == remote {
+    if local == remote { return Ok(remote.into()); }
+    let bases = git(root, &["merge-base", "--all", local, remote])
+        .map_err(|_| "无法确认共同历史，已保留两端版本。请检查分支。")?;
+    if bases.trim() == remote { return Ok(remote.into()); }
+    if bases.trim() == local {
+        git(root, &["merge", "--ff-only", "--no-overwrite-ignore", remote])?;
+        return Ok(remote.into());
+    }
+    if bases.lines().count() != 1 {
         return Err("无法确定唯一的分歧起点".into());
     }
     let (b, l, r) = (tree(root, bases.trim())?, tree(root, local)?, tree(root, remote)?);
@@ -85,6 +112,8 @@ pub fn reconcile(root: &Path, token: &str) -> Result<(), String> {
             let combine = match path {
                 "memory/decisions.jsonl" | "memory/procedures.jsonl" => memory::records,
                 "evolution/changelog.md" => memory::changelog,
+                "sessions/index.json" => crate::sessions::merge_index,
+                _ if path.ends_with(".md") && path != memory::HABITS => markdown,
                 _ => return Err(format!("两端都修改了 {path}，请手动处理")),
             };
             let text = combine(&read(&b, path)?, &read(&l, path)?, &read(&r, path)?)
@@ -111,13 +140,22 @@ pub fn reconcile(root: &Path, token: &str) -> Result<(), String> {
         return Err("同步期间本地仓库发生变化，请重试".into());
     }
     git(root, &["merge", "--ff-only", "--no-overwrite-ignore", commit.trim()])?;
-    Ok(())
+    Ok(remote.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{memory_store as store, sync_guard::{push, pending}};
+
+    #[test]
+    fn markdown_merges_distant_edits_and_refuses_overlaps() {
+        let base = "one\n2\n3\n4\n5\n6\n7\nend\n";
+        let l = base.replace("one","local");
+        let r = base.replace("end","remote");
+        assert_eq!(markdown(base,&l,&r).unwrap(),l.replace("end","remote"));
+        assert!(markdown(base,&l,&base.replace("one","other")).is_err());
+    }
 
     #[test]
     fn two_devices_merge_and_a_fresh_checkout_reads_both() {

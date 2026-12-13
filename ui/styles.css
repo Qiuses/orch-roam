@@ -687,3 +687,19 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:f
 #resumeStatus { margin: 12px 0 0; overflow-wrap: anywhere; }
 #resumeAccount { width: 100%; }
 #accountsList .item-row, #accountsList .item-actions { flex-wrap: wrap; gap: 8px; }
+
+.repo-sync-card .card-title-row { margin-bottom: 8px; }
+.repo-sync-controls select { flex: 1 1 190px; width: auto; min-width: 0; }
+#repoSyncHint, .chat-import-strip p { margin: 7px 0 0; }
+#syncExplanation, #syncAccountHint, #chatImportStatus { line-height: 1.6; margin: 12px 0; }
+#syncOutcome, #repoSyncReceipt { margin-top: 12px; border-radius: 8px; padding: 11px 13px; background: #e9f8f1; color: #116c50; overflow-wrap: anywhere; font-size: 13px; }
+#syncOutcome.error, #repoSyncReceipt.error { color: #a0291e; background: #fef1f1; }
+#syncCredentials summary { font-size:13px; cursor:pointer; }
+#syncCredentials input { margin-top:9px; }
+#chatImportModal textarea { width:100%; min-height:140px; resize:vertical; }
+#chatImportModal .modal, #syncModal .modal { max-height:90vh; overflow-y:auto; }
+#syncReview { max-height:150px; overflow:auto; overflow-wrap:anywhere; }
+.chat-import-strip { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:14px 0; padding:14px; border:1px solid var(--border); border-radius:12px; background:var(--surface); font-size:13px; }
+#sessBatchBar { position:sticky; top:0; bottom:auto; flex-wrap:wrap; z-index:2; margin-bottom:10px; }
+#panel-sessions .ccs-page-head, #panel-sessions .ccs-page-head > div { flex-wrap: wrap; }
+#logoutReceipt { border-left-color:#10946b; }

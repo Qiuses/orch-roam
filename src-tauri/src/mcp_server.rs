@@ -36,7 +36,12 @@ fn resolve_capsule_dir(
 }
 
 fn load_registry_opt(capsules_file: Option<&Path>) -> Option<CapsulesRegistry> {
-    capsules_file.and_then(read_capsules_registry)
+    capsules_file.and_then(|path| {
+        // Configurations installed before 5.2.5 can still name the old temporary path.
+        if path == crate::roam_ops::legacy_root().join("capsules.json") {
+            read_capsules_registry(&crate::roam_ops::capsules_file_path())
+        } else { read_capsules_registry(path) }
+    })
 }
 
 pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<PathBuf>) {
@@ -437,6 +442,18 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
                     "confidence": { "type": "string", "enum": ["high", "med", "low"] }
                 },
                 "required": ["domain", "rule", "trigger"]
+            }
+        }),
+        json!({
+            "name": "orch_archive_conversation",
+            "description": format!("{} 仅在用户要求时归档其指定的可见对话文字。请先确认目标仓库，不含隐藏信息、工具日志或附件。只写本机工作副本，仍需在工作台同步。", tag),
+            "inputSchema": {
+                "type":"object",
+                "properties":{
+                    "capsule":{"type":"string","description":"明确指定已挂载的仓库全名或 slug"},
+                    "content":{"type":"string","description":"用户指定的对话正文或标明是摘要的 Markdown 文本"}
+                },
+                "required":["capsule","content"]
             }
         }),
         json!({
@@ -887,6 +904,15 @@ fn handle_tool_call(
                         text_ok(format!("习惯已存在（跳过重复）: {}", ev.text))
                     }
                 }
+                Err(e) => text_err(e),
+            }
+        }
+        "orch_archive_conversation" => {
+            if args["capsule"].as_str().is_none_or(|s| s.trim().is_empty()) {
+                return text_err("请明确指定要归档的项目仓库。".into());
+            }
+            match crate::sessions::import_dialogue(orch_home, args["content"].as_str().unwrap_or("")) {
+                Ok(path) => text_ok(format!("已保存到本机工作副本 {cap_slug}/{path}，尚未上传。请在工作台确认双向同步。")),
                 Err(e) => text_err(e),
             }
         }

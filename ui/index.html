@@ -14,7 +14,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.4</span></div>
+          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.5</span></div>
           <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 跨机漫游</div>
         </div>
       </div>
@@ -25,6 +25,10 @@
     </header>
 
     <main class="login-center">
+      <div id="logoutReceipt" class="sync-notice local-ready hidden" role="status"></div>
+      <div id="staleHostNotice" class="sync-notice hidden" role="status">
+        <strong>未挂载仓库</strong><p>检测到保留的主控配置，但没有有效的工作副本。请重新连接仓库。此次没有上传或清理任何文件。</p>
+      </div>
       <div id="orphanNotice" class="sync-notice hidden" role="status">
         <strong>发现未登记的工作副本</strong>
         <p>请将其中的文件移到安全位置，再重新挂载。原目录不会自动覆盖。</p>
@@ -121,7 +125,7 @@
         <div class="brand">
           <div class="logo">OR</div>
           <div>
-            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.4</span></div>
+            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.5</span></div>
             <div class="brand-sub" data-i18n="app_sub">跨宿主异步工作台</div>
           </div>
         </div>
@@ -217,6 +221,20 @@
             <button id="btnRetrySaved" class="btn btn-secondary btn-sm hidden">重试连接</button>
             <button data-recovery class="btn btn-ghost btn-sm">打开工作目录</button>
           </div>
+        </div>
+        <div class="card repo-sync-card">
+          <div class="card-title-row">
+            <h2>仓库同步</h2>
+            <button class="btn btn-ghost btn-sm" id="btnGoArchive">归档聊天记录 →</button>
+          </div>
+          <div class="page-actions repo-sync-controls">
+            <select id="syncRepo" aria-label="要同步的仓库"></select>
+            <button class="btn btn-secondary btn-sm" data-sync-action="download">拉取云端</button>
+            <button class="btn btn-secondary btn-sm" data-sync-action="upload">上传本地</button>
+            <button class="btn btn-primary btn-sm" data-sync-action="both">双向同步</button>
+          </div>
+          <p id="repoSyncHint" class="item-meta"></p>
+          <div id="repoSyncReceipt" class="hidden" role="status"></div>
         </div>
         <!-- Cospan-style Compact Quick Command Grid -->
         <div class="card">
@@ -512,12 +530,19 @@
           </div>
         </div>
 
+        <div class="chat-import-strip">
+          <div><strong>会话归档</strong><p class="item-meta">勾选本机记录后可直接同步。ChatGPT 对话未出现在列表时，可导入文件或粘贴正文。</p></div>
+          <div class="page-actions">
+            <button id="btnPullSessions" class="btn btn-secondary btn-sm hidden">从 GitHub 拉取</button>
+            <button id="btnOpenImport" class="btn btn-primary btn-sm">导入 ChatGPT 对话</button>
+          </div>
+        </div>
         <div class="ccs-sess-toolbar">
           <select id="sessHostFilter" class="ccs-host-select">
+            <option value="all">全部宿主</option>
             <option value="antigravity">Antigravity</option>
             <option value="workbuddy">WorkBuddy</option>
             <option value="codex">Codex</option>
-            <option value="all">全部宿主</option>
           </select>
           <input id="sessSearchInput" type="text" class="ccs-search" placeholder="搜索标题、目录、首末消息或会话 ID" />
           <div class="segmented" id="sessGroupSeg">
@@ -526,7 +551,7 @@
           </div>
         </div>
 
-        <div id="sessionsListWrap" class="ccs-sess-container"></div>
+
 
         <!-- Sticky Batch Sync Bar for Local Sessions -->
         <div id="sessBatchBar" class="batch-bar hidden">
@@ -538,9 +563,11 @@
             </label>
           </div>
           <div style="display:flex;gap:8px;">
-            <button id="btnSyncKeepLocal" class="btn btn-secondary btn-sm">归档到工作副本（保留原件）</button>
+            <button id="btnSyncKeepLocal" class="btn btn-secondary btn-sm">仅归档到本机</button>
+            <button id="btnArchiveUpload" class="btn btn-primary btn-sm">归档并同步</button>
           </div>
         </div>
+        <div id="sessionsListWrap" class="ccs-sess-container"></div>
       </section>
 
       <!-- ==================== PANEL 8: WHITE-BOX MEMORY & EVOLUTION CENTER ==================== -->
@@ -850,6 +877,42 @@
   </div>
 
   <!-- ==================== MODAL: SAFE LOGOUT ==================== -->
+  <div id="syncModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="syncHeading">
+    <div class="modal">
+      <div class="modal-head"><h3 id="syncHeading">双向同步</h3><button id="closeSync" class="btn btn-ghost btn-sm" data-close-modal="syncModal" aria-label="关闭">✕</button></div>
+      <strong id="syncTarget"></strong>
+      <p id="syncExplanation" class="muted"></p>
+      <div id="syncReview" class="dirty-pre"></div>
+      <p id="syncAccountHint" class="muted"></p>
+      <details id="syncCredentials">
+        <summary>仅本次使用 GitHub Token</summary>
+        <input id="syncToken" type="password" autocomplete="off" placeholder="仅用于上方仓库，不保存在本机">
+      </details>
+      <div id="syncOutcome" class="hidden" role="status"></div>
+      <div class="modal-foot">
+        <button id="btnSyncReconnect" class="btn btn-secondary btn-sm">恢复账号授权</button>
+        <button id="btnRunSync" class="btn btn-primary">确认同步</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="chatImportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="chatImportHeading">
+    <div class="modal">
+      <div class="modal-head"><h3 id="chatImportHeading">导入 ChatGPT 对话</h3><button class="btn btn-ghost btn-sm" data-close-modal="chatImportModal" aria-label="关闭">✕</button></div>
+      <div class="field"><label for="importRepo">目标仓库</label><select id="importRepo"></select></div>
+      <div class="field"><label for="chatFile">选择 Markdown、TXT 或已解压的 conversations.json</label>
+        <input id="chatFile" type="file" accept=".md,.txt,.json" /></div>
+      <select id="importChoice" class="hidden" aria-label="选择一条导出记录"></select>
+      <div class="field"><label for="chatText">确认要保存的正文，也可在这里直接粘贴</label>
+        <textarea id="chatText" rows="8" placeholder="仅保存这里显示的文字，不包含附件。请先移除不希望同步的内容。"></textarea></div>
+      <p class="muted" id="chatImportStatus" role="status"></p>
+      <div class="modal-foot">
+        <button id="btnImportLocal" class="btn btn-secondary btn-sm">仅归档到本机</button>
+        <button id="btnImportSync" class="btn btn-primary btn-sm">归档并同步</button>
+      </div>
+    </div>
+  </div>
+
   <div id="logoutModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-head">
@@ -862,7 +925,7 @@
         <p>网络中断可直接重试。遇到内容冲突，请先复制完整工作目录（含隐藏文件），核对两端修改后再同步。</p>
         <button data-recovery class="btn btn-secondary btn-sm">打开工作目录</button>
       </div>
-      <p class="muted">安全登出将清除此应用在本机记住的 GitHub 登录，即使保留工作副本也需重新授权。</p>
+      <p class="muted">已授权的账号直接使用现有授权，无需再填密钥。登出只推送工作副本中已有的改动。聊天记录请先到「会话历史」归档。安全登出将清除此应用在本机记住的 GitHub 登录，即使保留工作副本也需重新授权。</p>
       <div id="logoutDirtyInfo" class="dirty-pre">检查变更中...</div>
       <label class="radio-row"><input id="chkLogoutPush" type="checkbox" checked /><span><strong>登出前检查并推送各仓库变更</strong></span></label>
       <label class="radio-row"><input id="chkKeepMcpSkill" type="checkbox" /><span><strong>保留本机工作副本、MCP 与 Skill</strong>（他人电脑请勿勾选）</span></label>
@@ -887,7 +950,7 @@
   <!-- ==================== MODAL: HELP & CLOSE GUARD ==================== -->
   <div id="guideModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head"><h3>OrchRoam v5.2.4 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
+      <div class="modal-head"><h3>OrchRoam v5.2.5 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
         <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
         <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>

@@ -140,6 +140,7 @@ pub struct AppStatus {
     pub has_in_memory_token: bool,
     pub remembered_accounts: Vec<String>,
     pub unregistered_workspace: bool,
+    pub legacy_workspace: bool,
     pub dirty_files: Vec<String>,
     pub platform: String,
 }
@@ -167,8 +168,69 @@ pub fn skill_dir_path() -> PathBuf {
     workbuddy_dir().join("skills").join(SKILL_NAME)
 }
 
-pub fn default_guest_dir() -> PathBuf {
+pub fn legacy_root() -> PathBuf {
     std::env::temp_dir().join("my-orch-guest")
+}
+
+fn data_dir() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(home_dir).join("com.qiuses.orchroam")
+}
+
+pub fn default_guest_dir() -> PathBuf {
+    let stable = data_dir().join("workspaces");
+    let old = legacy_root();
+    if !stable.exists() && old.exists() { old } else { stable }
+}
+
+// Run only when launching the desktop, never from an MCP call. A single
+// directory rename preserves uncommitted files, the Git index and API state.
+fn relocate(old: &Path, stable: &Path) -> Result<(), String> {
+    if !old.exists() || stable.exists() { return Ok(()); }
+    let mut reg = read_capsules_registry(&old.join("capsules.json")).ok_or("旧目录没有完整的挂载记录")?;
+    if !usable_registry(&reg, old) { return Err("旧工作区目录不完整".into()); }
+    for c in &mut reg.capsules {
+        let before = Path::new(&c.dir);
+        check_linked_worktrees(before)?;
+        c.dir = stable.join(before.file_name().ok_or("工作区路径无效")?).to_string_lossy().into_owned();
+    }
+    let body = serde_json::to_string_pretty(&reg).map_err(|e| e.to_string())?;
+    fs::create_dir_all(stable.parent().ok_or("应用目录不可用")?).map_err(|e| e.to_string())?;
+    fs::rename(old, stable).map_err(|e| e.to_string())?;
+    if let Err(e) = memory_store::atomic_write(&stable.join("capsules.json"), &body) {
+        fs::rename(stable, old).map_err(|_| format!("工作副本保留在 {}", stable.display()))?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn migrate_guest() {
+    let old = legacy_root();
+    let stable = data_dir().join("workspaces");
+    if !old.exists() || stable.exists() { return; }
+    if let Err(e) = relocate(&old, &stable) {
+        eprintln!("旧工作区未迁移：{e}");
+        return;
+    }
+    let previous = std::env::temp_dir().join("orch-roam-session.json");
+    if let Ok(raw) = fs::read(previous) {
+        if let Ok(mut meta) = serde_json::from_slice::<SessionMeta>(&raw) {
+            if let Ok(rel) = Path::new(&meta.guest_dir).strip_prefix(&old) {
+                meta.guest_dir = stable.join(rel).to_string_lossy().into_owned();
+                if write_session_meta(&meta).is_ok() {
+                    let _ = fs::remove_file(std::env::temp_dir().join("orch-roam-session.json"));
+                }
+            }
+        }
+    }
+}
+
+fn usable_registry(reg: &CapsulesRegistry, root: &Path) -> bool {
+    !root.is_symlink() && reg.capsules.iter().any(|c| c.slug == reg.default_slug)
+        && reg.capsules.iter().all(|c| {
+            let p = Path::new(&c.dir);
+            p.parent() == Some(root) && p.is_dir() && !p.is_symlink()
+                && (p.join(".git").is_dir() || p.join(".orchroam-api-sync.json").is_file())
+        })
 }
 
 pub fn capsules_file_path() -> PathBuf {
@@ -201,7 +263,11 @@ pub fn active_default_capsule_dir() -> PathBuf {
 }
 
 pub fn session_meta_path() -> PathBuf {
-    std::env::temp_dir().join("orch-roam-session.json")
+    if default_guest_dir() == legacy_root() {
+        std::env::temp_dir().join("orch-roam-session.json")
+    } else {
+        data_dir().join("session.json")
+    }
 }
 
 pub fn onboard_flag_path() -> PathBuf {
@@ -229,7 +295,7 @@ pub fn read_session_meta() -> Option<SessionMeta> {
 
 pub fn write_session_meta(meta: &SessionMeta) -> Result<(), String> {
     let text = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-    fs::write(session_meta_path(), text).map_err(|e| e.to_string())
+    memory_store::atomic_write(&session_meta_path(), &text)
 }
 
 pub fn parse_repo_name(url: &str) -> String {
@@ -387,10 +453,10 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
         .filter(|h| h.mounted)
         .map(|h| h.id.clone())
         .collect();
-    let has_capsules = reg.as_ref().map(|r| !r.capsules.is_empty()).unwrap_or(false);
+    let has_capsules = reg.as_ref().is_some_and(|r| usable_registry(r, &default_guest_dir()));
     let unregistered_workspace = !has_capsules && fs::read_dir(default_guest_dir())
         .is_ok_and(|mut files| files.next().is_some());
-    let mounted = has_capsules || !mounted_hosts.is_empty();
+    let mounted = has_capsules;
 
     let mut capsule_views = Vec::new();
     let mut all_dirty = Vec::new();
@@ -464,7 +530,7 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
     let started_at_iso = meta.as_ref().map(|m| m.started_at_iso.clone()).unwrap_or_default();
     let github_user = meta.as_ref().map(|m| m.github_user.clone()).unwrap_or_default();
     // v4.0: no forced blocking login wizard; mounted == ready to enter Workbench
-    let login_completed = mounted;
+    let login_completed = mounted && has_in_memory_token;
     let needs_workbuddy_approval = mounted_hosts.iter().any(|h| h == "workbuddy");
     let mcp_approved = mounted && (!needs_workbuddy_approval || hosts::is_workbuddy_mcp_approved());
 
@@ -515,6 +581,7 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
         has_in_memory_token,
         remembered_accounts: crate::device_login::remembered(),
         unregistered_workspace,
+        legacy_workspace: default_guest_dir() == legacy_root(),
         dirty_files,
         platform: std::env::consts::OS.to_string(),
     }
@@ -1270,6 +1337,12 @@ pub fn push_single_capsule(orch_dir: &Path, tok: &str) -> Result<bool, String> {
 }
 
 fn ensure_synced(root: &Path) -> Result<(), String> {
+    if root.join(".git").is_dir() {
+        let other = crate::sync_guard::git(root, &["status", "--porcelain", "-uall", "--", ".", ":(exclude)memory/.mem.lock"])?;
+        if !other.is_empty() {
+            return Err(format!("仓库仍有未同步文件，已停止清理。请先备份并核对：{}", other.chars().take(400).collect::<String>()));
+        }
+    }
     if !crate::sync_guard::pending(root)?.is_empty() {
         return Err(format!("{} 仍有待同步变更，已停止清理", root.display()));
     }
@@ -1640,6 +1713,9 @@ pub fn leave_guest_multi(
     let meta = read_session_meta();
     let root_guest = default_guest_dir();
     let reg = read_capsules_registry(&capsules_file_path());
+    if push_to_cloud && !reg.as_ref().is_some_and(|r| usable_registry(r, &root_guest)) {
+        return Err("没有可同步的完整工作区，未推送、未清理。请检查工作目录后重新挂载。".into());
+    }
 
     if !keep_mcp_and_skill {
         check_linked_worktrees(&root_guest)?;
@@ -1760,7 +1836,9 @@ pub fn leave_guest_multi(
 
     let mut summary = Vec::new();
     if pushed {
-        summary.push("新记忆已推回云端".to_string());
+        summary.push(format!("已推送并核对 {pushed_count} 个仓库"));
+    } else if push_to_cloud {
+        summary.push("没有待推送的仓库改动，未上传新会话".to_string());
     }
     if cleaned_chats > 0 {
         summary.push(format!("已清理 {} 条本地 Orchestrator 对话记录", cleaned_chats));
@@ -1771,7 +1849,7 @@ pub fn leave_guest_multi(
     if keep_mcp_and_skill {
         summary.push("已保留本机工作副本、MCP 与 Skill".to_string());
     } else {
-        summary.push("临时工作目录已清理".to_string());
+        summary.push("工作副本已清理".to_string());
         let remaining: Vec<_> = hosts::all_host_ids().into_iter()
             .filter(|h| hosts::is_host_mounted(h)).collect();
         if !remaining.is_empty() {
@@ -1936,6 +2014,30 @@ pub fn fix_doctor_issue(action: &str) -> Result<String, String> {
 #[cfg(test)]
 mod logout_tests {
     use super::*;
+
+    #[test]
+    fn migrate_workspace_survives_temp_cleanup_without_overwrite() {
+        let top = std::env::temp_dir().join(crate::jobs::gen_id("move"));
+        let old = top.join("temp");
+        let new = top.join("app/workspaces");
+        let core = old.join("core");
+        fs::create_dir_all(core.join(".git")).unwrap();
+        fs::write(core.join("pending.md"),"edit").unwrap();
+        let meta=serde_json::json!({"default_slug":"core","capsules":[{
+            "slug":"core","skill":"orch-test","dir":core,"repo_name":"demo/sample","repo_url":"fixture"
+        }]});
+        fs::write(old.join("capsules.json"),meta.to_string()).unwrap();
+        relocate(&old, &new).unwrap();
+        let reg = read_capsules_registry(&new.join("capsules.json")).unwrap();
+        assert!(!usable_registry(&reg,&old));
+        assert!(usable_registry(&reg,&new));
+        assert_eq!(fs::read_to_string(new.join("core/pending.md")).unwrap(),"edit");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("extra"),"untouched").unwrap();
+        relocate(&old, &new).unwrap();
+        assert!(old.join("extra").exists());
+        fs::remove_dir_all(top).unwrap();
+    }
 
     #[test]
     fn append_project_keeps_core_and_picks_up_existing_alias() {

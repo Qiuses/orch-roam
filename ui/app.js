@@ -264,6 +264,8 @@ document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => btn.addEventLi
 document.querySelectorAll("[data-close-modal]").forEach((btn) => {
   btn.addEventListener("click", () => {
     $(btn.dataset.closeModal).classList.add("hidden");
+    if (btn.dataset.closeModal === "syncModal") closeLiveSync();
+    if (btn.dataset.closeModal === "chatImportModal") resetImport();
     if (btn.dataset.closeModal === "resumeModal") resetResume();
     if (btn.dataset.closeModal === "workspacePicker") resetWorkspacePicker();
     if (btn.dataset.closeModal === "addAccountModal") stopOAuthFlow(addOAuth);
@@ -289,7 +291,9 @@ function renderAll() {
   const s = statusData;
   if (!s) return;
   $("orphanNotice").classList.toggle("hidden", !s.unregistered_workspace);
+  $("staleHostNotice").classList.toggle("hidden", !!s.mounted || !!s.unregistered_workspace || !s.mounted_hosts?.length);
   if (!s.mounted) {
+    liveSync.receipts.clear();
     recovery.dismissed = false;
     recovery.failures.clear();
     $("view-login").classList.remove("hidden");
@@ -301,6 +305,7 @@ function renderAll() {
     return;
   }
 
+  $("logoutReceipt").classList.add("hidden");
   $("view-login").classList.add("hidden");
   $("view-app").classList.remove("hidden");
   startDurationTicker(s.started_at_ms);
@@ -346,6 +351,10 @@ function syncCapsuleSelectors(caps) {
   if (!extCapsuleSlug || !caps.some((c) => c.slug === extCapsuleSlug)) extCapsuleSlug = defSlug;
   if (!sessCapsuleSlug || !caps.some((c) => c.slug === sessCapsuleSlug)) sessCapsuleSlug = defSlug;
 
+  const lastRepo = $("syncRepo").value;
+  $("syncRepo").innerHTML = opts;
+  $("syncRepo").value = caps.some(c=>c.slug===lastRepo) ? lastRepo : defSlug;
+  renderSyncCard();
   $("orchCapsuleSelect").innerHTML = opts;
   $("orchCapsuleSelect").value = currentOrchSlug;
   $("extCapsuleSelect").innerHTML = opts;
@@ -1504,6 +1513,188 @@ $("btnSaveExtItem").addEventListener("click", async () => {
   } catch (e) { showToast(String(e), true); }
 });
 
+// In-session synchronization is always scoped to one explicitly displayed repository.
+const liveSync = { slug:"", action:"both", busy:false, complete:false, receipts:new Map() };
+const syncLabels = {upload:"上传本地",download:"拉取云端",both:"双向同步"};
+const syncDescriptions = {
+  upload:"将所列仓库改动提交到 GitHub。远端有分歧时停止，请改用双向同步。",
+  download:"拉取远端改动并保留本机修改。Git 工作副本有改动时会先创建本机提交。不会上传。",
+  both:"先保留本机改动，再合并两端独立修改。遇到无法合并的冲突会停止并提示文件名。"
+};
+function syncCap(slug) {
+  return statusData?.capsules?.find(c => c.slug === slug);
+}
+function renderSyncCard() {
+  const c = syncCap($("syncRepo").value);
+  if (!c) return;
+  const connected = statusData.accounts?.some(a => a.id === c.account_id);
+  $("repoSyncHint").textContent = [
+    statusData.legacy_workspace ? "当前仍在临时目录，请及时同步或备份" : "",
+    connected ? "所属账号已连接" : "同步时可补充授权",
+    c.dirty_count ? c.dirty_count+" 项本机改动" : "未发现本机改动",
+    "同步只处理仓库内文件，不会自动收集聊天"
+  ].filter(Boolean).join(" · ");
+  const last = liveSync.receipts.get(c.repo_name);
+  $("repoSyncReceipt").classList.toggle("hidden", !last);
+  $("repoSyncReceipt").classList.toggle("error", !!last?.failed);
+  $("repoSyncReceipt").textContent = last?.text || "";
+}
+async function reviewSync(slug, action, queued = "") {
+  if (liveSync.busy) return;
+  await refreshStatus();
+  const cap = syncCap(slug);
+  if (!cap) return showToast("未找到目标仓库，请重新挂载。", true);
+  liveSync.slug = slug;
+  liveSync.action = action;
+  liveSync.complete = false;
+  liveSync.repo = cap.repo_name;
+  $("syncRepo").value = slug;
+  renderSyncCard();
+  const auth = statusData.accounts?.some(a=>a.id === cap.account_id);
+  const files = (statusData.dirty_files || []).filter(f=>f.startsWith("["+cap.repo_name+"] "));
+  $("syncHeading").textContent = syncLabels[action];
+  $("syncTarget").textContent = cap.repo_name;
+  $("syncExplanation").textContent = queued + syncDescriptions[action];
+  $("syncReview").textContent = files.length
+    ? "本机待核对的改动（包含之前尚未推送的内容）\n"+files.join("\n")
+    : "没有新的本机改动。仍可检查远端提交。";
+  $("syncAccountHint").textContent = auth ? "将使用此仓库所属账号。可在下方临时更换凭据。"
+    : "当前未授权。可恢复账号或仅本次填写 Token，本地工作副本会保留。";
+  $("syncToken").value = "";
+  $("syncCredentials").open = !auth;
+  $("btnSyncReconnect").classList.toggle("hidden", auth);
+  $("syncOutcome").classList.add("hidden");
+  $("btnRunSync").textContent = "确认"+syncLabels[action];
+  $("syncModal").classList.remove("hidden");
+}
+function closeLiveSync() {
+  $("syncToken").value = "";
+  $("syncModal").classList.add("hidden");
+}
+$("syncRepo").addEventListener("change", renderSyncCard);
+document.querySelectorAll("[data-sync-action]").forEach(btn => btn.addEventListener("click", () =>
+  reviewSync($("syncRepo").value,btn.dataset.syncAction)));
+$("btnGoArchive").addEventListener("click", () => {
+  sessCapsuleSlug = $("syncRepo").value;
+  $("sessTargetCapsule").value = $("sessCapsuleSelect").value = sessCapsuleSlug;
+  switchTab("sessions");
+});
+$("btnPullSessions").addEventListener("click", () => reviewSync($("sessCapsuleSelect").value, "download"));
+$("btnSyncReconnect").addEventListener("click", () => {
+  const c = syncCap(liveSync.slug);
+  closeLiveSync();
+  if (c?.account_id.startsWith("oauth:")) openResume(c.account_id);
+  else { openAddAccountModal(); document.querySelector('[data-add-mode="pat"]').click(); }
+});
+$("btnRunSync").addEventListener("click", async () => {
+  if (liveSync.busy) return;
+  if (liveSync.complete) return closeLiveSync();
+  const {slug, action, repo} = liveSync;
+  const cap = syncCap(slug);
+  if (!cap || cap.repo_name !== repo) return showToast("工作区已变更，请重新选择。", true);
+  const tokenOverride = $("syncToken").value.trim() || null;
+  $("syncToken").value = "";
+  const btn = $("btnRunSync");
+  btn.disabled = $("closeSync").disabled = $("btnSyncReconnect").disabled = $("syncToken").disabled = liveSync.busy = true;
+  btn.textContent = "正在同步…";
+  let failed = false, text;
+  try {
+    const r = await invoke("synchronize_repository", {slug, direction:action, tokenOverride});
+    text = r.message + " · GitHub " + r.revision.slice(0,10) + (r.pending ? " · "+r.pending+" 项待上传" : "");
+    liveSync.complete = true;
+  } catch (err) {
+    text = "未确认同步完成。本机工作副本已保留。" + String(err);
+    failed = true;
+  } finally {
+    const result = {failed, text:new Date().toLocaleTimeString()+" · "+syncLabels[action]+" · "+text};
+    liveSync.receipts.set(repo, result);
+    $("syncOutcome").textContent = result.text;
+    $("syncOutcome").classList.remove("hidden");
+    $("syncOutcome").classList.toggle("error", failed);
+    btn.textContent = failed ? "重试" : "完成";
+    btn.disabled = $("closeSync").disabled = $("btnSyncReconnect").disabled = $("syncToken").disabled = liveSync.busy = false;
+    if (!failed) { $("syncCredentials").open = false; $("btnSyncReconnect").classList.add("hidden"); }
+    await refreshStatus();
+  }
+});
+
+// Import exactly one selected visible text branch. No full ChatGPT export is sent to IPC.
+let chatChoices = [];
+function resetImport() {
+  chatChoices = [];
+  $("chatFile").value = $("chatText").value = $("chatImportStatus").textContent = "";
+  $("importChoice").replaceChildren();
+  $("importChoice").classList.add("hidden");
+}
+function visibleTranscript(chat) {
+  const messages = [], seen = new Set();
+  let key = chat.current_node;
+  while (key && !seen.has(key)) {
+    seen.add(key);
+    const node = chat.mapping?.[key];
+    const msg = node?.message;
+    const role = msg?.author?.role;
+    if (["user","assistant"].includes(role) && !msg.metadata?.is_visually_hidden_from_conversation &&
+        (!msg.recipient || msg.recipient === "all") && (!msg.channel || msg.channel === "final")) {
+      const parts = msg.content?.parts;
+      const body = Array.isArray(parts) ? parts.filter(part=>typeof part==="string").join("\n") : "";
+      if (body.trim()) messages.push("## "+(role==="user" ? "用户" : "ChatGPT")+"\n\n"+body);
+    }
+    key = node?.parent;
+  }
+  if (!messages.length) throw Error("未找到可导入的对话正文，请粘贴文本。");
+  return "# "+(chat.title || "ChatGPT")+"\n\n"+messages.reverse().join("\n\n")+"\n";
+}
+$("btnOpenImport").addEventListener("click", () => {
+  resetImport();
+  $("importRepo").innerHTML = $("syncRepo").innerHTML;
+  $("importRepo").value = sessCapsuleSlug || $("syncRepo").value;
+  $("chatImportModal").classList.remove("hidden");
+});
+$("chatFile").addEventListener("change", async () => {
+  const file = $("chatFile").files[0];
+  if (!file) return;
+  $("chatText").value = "";
+  $("importChoice").classList.add("hidden");
+  chatChoices = [];
+  try {
+    const text = await file.text();
+    if (file !== $("chatFile").files[0]) return;
+    if (/\.json$/i.test(file.name)) {
+      const value = JSON.parse(text);
+      chatChoices = (Array.isArray(value) ? value : [value]).filter(c=>c?.mapping && c.current_node);
+      if (!chatChoices.length) throw Error("未识别导出格式，请选择 Markdown 或直接粘贴。");
+      $("importChoice").replaceChildren(new Option("请选择要导入的一条对话", ""));
+      chatChoices.forEach((c,i)=>$("importChoice").add(new Option(c.title || "对话 "+(i+1),String(i))));
+      $("importChoice").classList.remove("hidden");
+      $("chatImportStatus").textContent = "仅读取所选对话当前分支的用户和助手文字。";
+    } else { $("chatText").value = text; $("chatImportStatus").textContent = ""; }
+  } catch (e) { $("chatImportStatus").textContent = String(e); }
+});
+$("importChoice").addEventListener("change", () => {
+  $("chatText").value = "";
+  try {
+    const item = chatChoices[$("importChoice").value];
+    if (item) $("chatText").value = visibleTranscript(item);
+  } catch (e) { $("chatImportStatus").textContent = String(e); }
+});
+async function importChat(sync) {
+  const slug = $("importRepo").value, content = $("chatText").value;
+  if (!content.trim()) { $("chatImportStatus").textContent = "请先选择对话或粘贴正文。"; return; }
+  $("btnImportSync").disabled = $("btnImportLocal").disabled = true;
+  try {
+    await invoke("import_dialogue",{slug,content});
+    resetImport();
+    $("chatImportModal").classList.add("hidden");
+    sessCapsuleSlug = slug;
+    if (sync) await reviewSync(slug,"both","已将对话保存到本机工作副本，尚未上传。");
+    else { await refreshStatus(); showToast("已归档到本机，尚未推送到 GitHub。"); }
+  } catch (e) { $("chatImportStatus").textContent = String(e); }
+  finally { $("btnImportSync").disabled = $("btnImportLocal").disabled = false; }
+}
+$("btnImportLocal").addEventListener("click", () => importChat(false));
+$("btnImportSync").addEventListener("click", () => importChat(true));
+
 // ==================== PANEL 7: SESSIONS HISTORY (CC SWITCH 1:1 PARITY) ====================
 async function loadSessionsPanel() {
   if (!invoke) return;
@@ -1512,13 +1703,14 @@ async function loadSessionsPanel() {
   const isLocal = sessScope === "local";
   $("sessCapsuleSelect").classList.toggle("hidden", isLocal);
   $("sessHostFilter").classList.toggle("hidden", !isLocal);
+  $("btnPullSessions").classList.toggle("hidden", isLocal);
   try {
     if (isLocal) {
       sessAllLocalCache = await invoke("sessions_list_local", { hostFilter: "all" });
       const cAgy = sessAllLocalCache.filter((s) => s.host === "antigravity").length;
       const cWb = sessAllLocalCache.filter((s) => s.host === "workbuddy").length;
       const cCodex = sessAllLocalCache.filter((s) => s.host === "codex").length;
-      const curHost = $("sessHostFilter").value || "antigravity";
+      const curHost = $("sessHostFilter").value || "all";
       $("sessHostFilter").innerHTML = `
         <option value="antigravity" ${curHost === "antigravity" ? "selected" : ""}>Antigravity ${cAgy}</option>
         <option value="workbuddy" ${curHost === "workbuddy" ? "selected" : ""}>WorkBuddy ${cWb}</option>
@@ -1550,13 +1742,13 @@ function renderSessionRow(s, showProjHint) {
       <span class="ccs-sess-title" data-sess-preview="${escapeHtml(key)}" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
       ${showProjHint && s.project_name ? `<span class="badge">${escapeHtml(s.project_name)}</span>` : ""}
       ${s.is_orchestrator ? '<span class="badge badge-blue">Orchestrator</span>' : ""}
-      ${!isLocal ? `<span class="muted" style="font-size:11px;">Gzip ${escapeHtml(s.compressed_human)}</span>` : ""}
+      ${!isLocal && s.host !== "markdown" ? `<span class="muted" style="font-size:11px;">Gzip ${escapeHtml(s.compressed_human)}</span>` : ""}
     </div>
     <div class="ccs-sess-right">
       <div class="ccs-sess-actions">
-        ${isLocal ? `<button class="btn btn-ghost btn-sm" data-sess-distill="${escapeHtml(key)}" title="从本条会话蒸馏过程记忆 / 进化建议">提炼</button>` : `<button class="btn btn-orange btn-sm" data-sess-restore="${escapeHtml(key)}">还原</button>`}
+        ${isLocal ? `<button class="btn btn-ghost btn-sm" data-sess-distill="${escapeHtml(key)}" title="从本条会话蒸馏过程记忆 / 进化建议">提炼</button>` : s.host === "markdown" ? "" : `<button class="btn btn-orange btn-sm" data-sess-restore="${escapeHtml(key)}">还原</button>`}
         <button class="btn btn-ghost btn-sm" data-sess-preview="${escapeHtml(key)}">预览</button>
-        <button class="btn btn-ghost btn-sm" data-sess-del="${escapeHtml(key)}">删除</button>
+        ${s.host === "markdown" ? "" : `<button class="btn btn-ghost btn-sm" data-sess-del="${escapeHtml(key)}">删除</button>`}
       </div>
       <span class="ccs-sess-time">${escapeHtml(s.updated_label)}</span>
     </div>
@@ -1573,7 +1765,7 @@ function renderSessionsList() {
   });
 
   if (!list.length) {
-    $("sessionsListWrap").innerHTML = `<div class="empty-state" style="border:none;"><strong>暂无匹配的${sessScope === "local" ? "本机" : "仓库副本"}会话</strong>${sessScope === "cloud" ? "可在「本机记录」勾选聊天记录后一键 Gzip 压缩同步到此仓库。" : "（注：Claude Desktop 对话仅存云端）"}</div>`;
+    $("sessionsListWrap").innerHTML = `<div class="empty-state" style="border:none;"><strong>暂无匹配的${sessScope === "local" ? "本机" : "仓库副本"}会话</strong>${sessScope === "cloud" ? "可从 GitHub 拉取已有归档，或在本机记录中选择会话。" : "（注：Claude Desktop 对话仅存云端）"}</div>`;
     return;
   }
 
@@ -1661,23 +1853,26 @@ function renderSessionsList() {
   }));
 }
 
-async function runBatchSyncSessions() {
+async function runBatchSyncSessions(upload = false) {
   const byKey = new Map(sessCache.map((s) => [`${s.host}::${s.id}`, s]));
   const targets = Array.from(sessSelected).map((k) => byKey.get(k)).filter(Boolean).map((s) => ({
     id: s.id, host: s.host, file_path: s.file_path, project_name: s.project_name,
   }));
   if (!targets.length) return;
+  const slug = $("sessTargetCapsule").value || sessCapsuleSlug;
+  $("btnArchiveUpload").disabled = $("btnSyncKeepLocal").disabled = true;
   try {
     const res = await invoke("sessions_sync_to_cloud", {
-      capsuleSlug: $("sessTargetCapsule").value || sessCapsuleSlug,
+      capsuleSlug: slug,
       targets,
       smartSlim: $("chkSmartSlim").checked,
       deleteLocal: false,
     });
-    showToast(res.message);
-    await loadSessionsPanel();
-    await refreshStatus();
+    sessCapsuleSlug = slug;
+    if (upload) await reviewSync(slug, "both", res.message);
+    else { showToast(res.message); await refreshStatus(); }
   } catch (e) { showToast(String(e), true); }
+  finally { $("btnArchiveUpload").disabled = $("btnSyncKeepLocal").disabled = false; }
 }
 
 document.querySelectorAll("#sessScopeSeg .seg-btn").forEach((b) => b.addEventListener("click", () => {
@@ -1695,6 +1890,8 @@ $("sessCapsuleSelect").addEventListener("change", (e) => { sessCapsuleSlug = e.t
 $("sessSearchInput").addEventListener("input", renderSessionsList);
 $("chkOnlyOrchSess").addEventListener("change", renderSessionsList);
 $("btnRefreshSessions").addEventListener("click", loadSessionsPanel);
+$("btnArchiveUpload").addEventListener("click", () => runBatchSyncSessions(true));
+$("sessTargetCapsule").addEventListener("change", e => { sessCapsuleSlug = e.target.value; });
 $("btnSyncKeepLocal").addEventListener("click", () => runBatchSyncSessions());
 $("btnCopySessContext").addEventListener("click", (e) => copyText(lastPreviewText, e.currentTarget));
 $("btnSelectAllSess").addEventListener("click", () => {
@@ -1713,9 +1910,12 @@ $("btnSelectAllSess").addEventListener("click", () => {
 // Native desktop keyboard shortcuts (Esc to close modal, Cmd/Ctrl+1..8 to switch tabs)
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (picker.mounting || $("btnCloseResume").disabled) return;
+    if (picker.mounting || liveSync.busy || $("btnCloseResume").disabled || $("btnConfirmLogout").disabled) return;
     document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => {
       m.classList.add("hidden");
+      if (m.id === "syncModal") closeLiveSync();
+      if (m.id === "chatImportModal") resetImport();
+      if (m.id === "logoutModal") $("logoutTokenBox").replaceChildren();
       if (m.id === "resumeModal") resetResume();
       if (m.id === "workspacePicker") resetWorkspacePicker();
       if (m.id === "addAccountModal") stopOAuthFlow(addOAuth);
@@ -2591,7 +2791,7 @@ async function openLogoutModal() {
   const box = $("logoutTokenBox");
   box.replaceChildren();
   const known = new Set((statusData?.accounts || []).map(a => a.id));
-  const missing = new Set((statusData?.capsules || []).filter(c => c.dirty_count && !known.has(c.account_id)).map(c => c.account_id || ""));
+  const missing = new Set((statusData?.capsules || []).filter(c => !known.has(c.account_id)).map(c => c.account_id || ""));
   if (!statusData?.capsules?.length && dirty.length) missing.add("");
   for (const id of missing) {
     const label = document.createElement("label");
@@ -2615,7 +2815,8 @@ $("btnConfirmLogout").addEventListener("click", async () => {
       !$("confirmDiscard").checked) return showToast("请先确认放弃未推送的变更", true);
   const tokens = Object.fromEntries(Array.from($("logoutTokenBox").querySelectorAll("input"),
     input => [input.dataset.account, input.value.trim()]));
-  const btn = $("btnConfirmLogout"); btn.disabled = true; btn.textContent = "正在登出...";
+  const btn = $("btnConfirmLogout"); btn.disabled = true;
+  document.querySelectorAll('[data-close-modal="logoutModal"]').forEach(b => b.disabled = true); btn.textContent = "正在登出...";
   try {
     const res = await invoke("leave_guest", {
       pushToCloud: $("chkLogoutPush").checked,
@@ -2626,6 +2827,16 @@ $("btnConfirmLogout").addEventListener("click", async () => {
     });
     $("logoutTokenBox").replaceChildren(); $("logoutModal").classList.add("hidden");
     showToast(res.message); await refreshStatus();
+    if (!statusData?.mounted) {
+      $("logoutReceipt").textContent = res.message;
+      $("logoutReceipt").classList.remove("hidden");
+      $("oauthReposWrap").classList.add("hidden");
+      $("oauthPendingWrap").classList.add("hidden");
+      $("oauthIdleWrap").classList.remove("hidden");
+      $("oauthReposList").replaceChildren();
+      loginOAuth.repos = [];
+      loginOAuth.username = "";
+    }
     btn.textContent = "确认安全登出";
   } catch (e) {
     await openLogoutModal();
@@ -2633,7 +2844,10 @@ $("btnConfirmLogout").addEventListener("click", async () => {
     $("syncFailure").classList.remove("hidden");
     $("syncFailure").focus();
     btn.textContent = "重试登出";
-  } finally { btn.disabled = false; }
+  } finally {
+    btn.disabled = false;
+    document.querySelectorAll('[data-close-modal="logoutModal"]').forEach(b => b.disabled = false);
+  }
 });
 
 $("btnRefreshAll").addEventListener("click", refreshStatus);

@@ -45,6 +45,15 @@ try {
   assert.equal(fs.readFileSync(events, "utf8").trim().split("\n").length, 1);
   const [found] = invoke([call("orch_memory_search", {capsule:"work", keyword:"smoke 521"})]);
   assert.match(found.content[0].text, /跨机 smoke 521/);
+  const archive = {capsule:"fixture/work",content:"# Sample"};
+  const [missingTarget, saved, retry] = invoke([
+    call("orch_archive_conversation",{content:"private"}),
+    call("orch_archive_conversation",archive), call("orch_archive_conversation",archive)]);
+  assert.ok(missingTarget.isError && !saved.isError && !retry.isError);
+  const dir = path.join(capsules[1].dir,"conversations","chatgpt");
+  assert.equal(fs.readdirSync(dir).length,1);
+  assert.equal(fs.readFileSync(path.join(dir,fs.readdirSync(dir)[0]),"utf8"),archive.content);
+  assert.ok(!fs.existsSync(path.join(capsules[0].dir,"conversations")));
   fs.unlinkSync(registry);
   assert.ok(invoke([add("work")])[0].isError);
   assert.ok(!fs.existsSync(path.join(capsules[0].dir, "memory", "events.jsonl")));

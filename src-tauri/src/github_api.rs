@@ -103,9 +103,13 @@ pub fn check_repo_via_api(repo_url: &str, token: Option<&str>) -> Result<(String
 pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Result<ApiSyncMeta, String> {
     let (owner, repo) = split_owner_repo(repo_url)?;
     let (_, branch) = check_repo_via_api(repo_url, Some(token))?;
+    download_at(owner, repo, branch.clone(), &branch, token, dest_dir)
+}
+
+fn download_at(owner: String, repo: String, branch: String, rev: &str, token: &str, dest_dir: &Path) -> Result<ApiSyncMeta, String> {
     let tree_url = format!(
         "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
-        owner, repo, encode_path(&branch)
+        owner, repo, encode_path(rev)
     );
     let tree_val = api_get_json(&tree_url, Some(token))?;
     if tree_val["truncated"].as_bool() == Some(true) {
@@ -123,9 +127,9 @@ pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Re
         let Some(rel_path) = item.get("path").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(blob_url) = item.get("url").and_then(|v| v.as_str()) else {
-            continue;
-        };
+        let sha = item["sha"].as_str().filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("远端文件缺少摘要")?;
+        let blob_url = format!("https://api.github.com/repos/{owner}/{repo}/git/blobs/{sha}");
         if rel_path.split('/').any(|part| matches!(part, "" | "." | ".." | ".git") || part.contains(['\\', ':'])) {
             return Err("仓库路径无效".into());
         }
@@ -133,7 +137,8 @@ pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Re
         if item.get("size").and_then(|v| v.as_u64()).unwrap_or(0) > 1_000_000 {
             return Err(format!("文件 {rel_path} 超出免 Git 同步上限，请使用 Git 挂载"));
         }
-        let blob = api_get_json(blob_url, Some(token))?;
+        let blob = api_get_json(&blob_url, Some(token))?;
+        if blob["encoding"] != "base64" || !blob["content"].is_string() { return Err("文件内容不完整".into()); }
         let raw_b64 = blob
             .get("content")
             .and_then(|v| v.as_str())
@@ -349,6 +354,78 @@ fn save_meta(root: &Path, meta: &ApiSyncMeta) -> Result<(), String> {
     fs::write(&tmp, serde_json::to_vec(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     fs::rename(tmp, root.join(".orchroam-api-sync.json")).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn install_remote(root: &Path, scratch: &Path, mut local: ApiSyncMeta, remote: ApiSyncMeta) -> Result<(), String> {
+    let now = snapshot(root)?;
+    let mut plan = Vec::new();
+    for rel in changed(&local.baseline, &remote.baseline) {
+        if now.get(&rel) == remote.baseline.get(&rel) { continue; }
+        if now.get(&rel) != local.baseline.get(&rel) {
+            return Err(format!("{rel} 两端有不同改动，已保留两端版本。请使用双向同步或手动处理。"));
+        }
+        let hash = remote.baseline.get(&rel)
+            .ok_or_else(|| format!("云端已删除 {rel}，免 Git 模式保留本地文件，请手动核对。"))?;
+        let bytes = fs::read(scratch.join(&rel)).map_err(|e| e.to_string())?;
+        if &digest(&bytes) != hash { return Err("下载校验失败".into()); }
+        plan.push((rel, bytes));
+    }
+    let _guard = crate::memory_store::acquire_lock(root)?;
+    if snapshot(root)? != now { return Err("拉取时本机有新改动，请重试。".into()); }
+    for (rel, bytes) in plan {
+        let path = root.join(&rel);
+        fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        let tmp = root.join(".orchroam-download.tmp");
+        fs::OpenOptions::new().create_new(true).write(true).open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes)).map_err(|e| e.to_string())?;
+        let current = match fs::read(&path) {
+            Ok(data) => Some(digest(&data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        if current.as_ref() != now.get(&rel) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{rel} 刚刚有新改动，请重试。"));
+        }
+        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    }
+    local.baseline = remote.baseline;
+    local.rows = remote.rows;
+    save_meta(root, &local)
+}
+
+pub fn synchronize_api(root: &Path, repo: &str, token: &str, direction: crate::sync_guard::Direction)
+    -> Result<crate::sync_guard::Receipt, String> {
+    use crate::sync_guard::{Direction, Receipt};
+    let mut local = load_meta(root)?;
+    if !format!("{}/{}",local.owner,local.repo).eq_ignore_ascii_case(repo) {
+        return Err("工作副本与登记的仓库不一致。".into());
+    }
+    if direction != Direction::Download {
+        push_memory_via_api(root,token)?;
+        local = load_meta(root)?;
+    }
+    let url = format!("https://api.github.com/repos/{repo}/commits/{}", encode_path(&local.branch));
+    let rev = api_get_json(&url, Some(token))?["sha"].as_str().ok_or("无法确认云端提交")?.to_owned();
+    if direction != Direction::Upload {
+        let scratch = std::env::temp_dir().join(crate::jobs::gen_id("orch-pull"));
+        let mut make = fs::DirBuilder::new();
+        #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; make.mode(0o700); }
+        make.create(&scratch).map_err(|e| e.to_string())?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(scratch.clone());
+        let remote = download_at(local.owner.clone(), local.repo.clone(), local.branch.clone(), &rev, token, &scratch)?;
+        install_remote(root, &scratch, local, remote)?;
+    }
+    let pending = api_changes(root)?.len();
+    if direction != Direction::Download && pending != 0 { return Err("仍有本机改动未确认，请重试。".into()); }
+    let message = match direction {
+        Direction::Upload => "已上传并核对改动文件。",
+        Direction::Download => "已合入云端文件，未上传本地改动。",
+        Direction::Both => "双向同步完成，已核对两端版本。",
+    };
+    Ok(Receipt { revision:rev, pending, message:message.into() })
 }
 
 pub fn start_device_flow() -> Result<DeviceFlowStart, String> {
@@ -722,6 +799,27 @@ mod sync_tests {
 mod api_merge_tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn api_download_retains_local_edits_and_stops_on_conflict() {
+        let root = std::env::temp_dir().join(crate::jobs::gen_id("download"));
+        let remote = root.join("other");
+        fs::create_dir_all(&remote).unwrap();
+        let meta = |p: &Path| ApiSyncMeta {owner:"test".into(),repo:"demo".into(),
+            branch:"main".into(),baseline:snapshot(p).unwrap(),rows:Default::default()};
+        let initial = meta(&root);
+        fs::write(root.join("PROJECT.md"), "ours").unwrap();
+        fs::write(remote.join("PROJECT.md"), "theirs").unwrap();
+        fs::write(remote.join("PROFILE.md"), "new").unwrap();
+        assert!(install_remote(&root,&remote,initial.clone(),meta(&remote)).is_err());
+        assert!(!root.join("PROFILE.md").exists());
+        fs::remove_file(remote.join("PROJECT.md")).unwrap();
+        install_remote(&root,&remote,initial,meta(&remote)).unwrap();
+        assert_eq!(fs::read_to_string(root.join("PROFILE.md")).unwrap(),"new");
+        assert_eq!(fs::read_to_string(root.join("PROJECT.md")).unwrap(),"ours");
+        assert_eq!(api_changes(&root).unwrap(),["PROJECT.md"]);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn api_merges_by_id_rechecks_then_refreshes_local_baseline() {

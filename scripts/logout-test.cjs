@@ -6,6 +6,7 @@ const elements={};
 function make(){return {dataset:{},focus(){},classList:{toggle(){},remove(){},add(){}},children:[],append(...a){this.children.push(...a)},get childElementCount(){return this.children.length},replaceChildren(){this.children=[]},querySelectorAll(){return this.children.filter(e=>e.type==='password')},addEventListener(k,f){this[k]=f}}}
 const $=id=>{assert(html.includes('id="'+id+'"'),id);return elements[id]??=make()};
 const document={querySelectorAll:()=>[],createElement:make,querySelector:()=>({value:'keep'})};
+let loginOAuth={};
 let statusData={accounts:[{id:"known"}],capsules:["a","a","b","known"].map(account_id=>({account_id,dirty_count:1})),dirty_files:['updated']};
 let payload;
 const refreshStatus=async()=>{},invoke=async(n,p)=>{payload=p;return {message:'ok'}},showToast=()=>{};

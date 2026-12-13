@@ -1183,6 +1183,53 @@ async fn ext_install_plugin(install_cmd: String) -> Result<String, String> {
 
 // ==================== SESSIONS HISTORY (BIDIRECTIONAL GZIP) ====================
 #[tauri::command]
+async fn synchronize_repository(
+    slug: String,
+    direction: sync_guard::Direction,
+    token_override: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<sync_guard::Receipt, String> {
+    let cap = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+        .and_then(|r| r.capsules.into_iter().find(|c| c.slug == slug))
+        .ok_or("仓库未挂载，请刷新工作台。")?;
+    let token = token_override.filter(|t| !t.trim().is_empty())
+        .or_else(|| selected_account(&state.accounts, &cap.account_id).ok().map(|a| a.token))
+        .ok_or("此仓库尚未授权。请恢复所属账号的登录，或仅为本次同步填写 Token。")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
+        let dir = capsule_dir_for_slug(Some(&slug))?;
+        let current = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+            .and_then(|r| r.capsules.into_iter().find(|c| c.slug == slug)).ok_or("仓库已卸载")?;
+        if current.account_id != cap.account_id || current.repo_name != cap.repo_name ||
+            current.dir != cap.dir || dir.is_symlink() || dir.parent() != Some(roam_ops::default_guest_dir().as_path()) {
+            return Err("仓库状态已改变，请重新选择。".into());
+        }
+        let owner = cap.repo_name.split('/').next().unwrap_or("");
+        let expected = github_api::owned_repo_url(owner, &cap.repo_name)?;
+        if dir.join(".git").is_dir() {
+            for args in [vec!["remote","get-url","--all","origin"], vec!["remote","get-url","--push","--all","origin"]] {
+                let remote = sync_guard::git(&dir, &args)?;
+                if !remote.trim().trim_end_matches(".git").eq_ignore_ascii_case(expected.trim_end_matches(".git")) {
+                    return Err("Git 远端地址与已挂载的 GitHub 仓库不一致，未执行同步。".into());
+                }
+            }
+            sync_guard::synchronize_git(&dir, token.trim(), direction)
+        } else {
+            github_api::synchronize_api(&dir, &cap.repo_name, token.trim(), direction)
+        }
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_dialogue(slug: String, content: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
+        let dir = capsule_dir_for_slug(Some(&slug))?;
+        sessions::import_dialogue(&dir, &content)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn sessions_list_local(host_filter: Option<String>) -> Result<Vec<SessionItem>, String> {
     tauri::async_runtime::spawn_blocking(move || sessions::list_local_sessions(host_filter.as_deref()))
         .await
@@ -1194,7 +1241,7 @@ async fn sessions_list_cloud(capsule_slug: Option<String>) -> Result<Vec<Session
     let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || sessions::list_cloud_sessions(&dir))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(serde::Deserialize)]
@@ -1218,6 +1265,8 @@ async fn sessions_sync_to_cloud(
         .map(|t| (t.id, t.host, t.file_path, t.project_name))
         .collect();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
+        if !dir.is_dir() { return Err("工作区已不可用，未归档。".into()); }
         sessions::sync_sessions_to_cloud(&dir, &tuples, smart_slim, delete_local)
     })
     .await
@@ -1278,7 +1327,7 @@ async fn leave_guest(
     }
     for (id, token) in account_tokens.unwrap_or_default() {
         if !id.is_empty() && !token.trim().is_empty() {
-            tok_map.entry(id).or_insert(token);
+            tok_map.insert(id, token);
         }
     }
     let fallback = token_override.filter(|s| !s.trim().is_empty());
@@ -1333,6 +1382,7 @@ fn main() {
         return;
     }
 
+    roam_ops::migrate_guest();
     tauri::Builder::default()
         .manage(AppState {
             accounts: Mutex::new(HashMap::new()),
@@ -1343,7 +1393,7 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
                 if !state.allow_close.load(Ordering::SeqCst) {
-                    let any_mounted = hosts::discover_hosts().iter().any(|h| h.mounted);
+                    let any_mounted = roam_ops::capsules_file_path().is_file();
                     if any_mounted {
                         api.prevent_close();
                         let _ = window.emit("close-requested-while-mounted", ());
@@ -1440,6 +1490,8 @@ fn main() {
             sessions_distill_evolution,
             doctor_run,
             doctor_fix,
+            synchronize_repository,
+            import_dialogue,
             sessions_list_local,
             sessions_list_cloud,
             sessions_sync_to_cloud,

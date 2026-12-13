@@ -6,7 +6,7 @@ use flate2::Compression;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -635,29 +635,115 @@ fn cloud_sessions_dir(capsule_dir: &Path) -> PathBuf {
     capsule_dir.join("sessions")
 }
 
-fn load_cloud_index(capsule_dir: &Path) -> CloudSessionsIndex {
-    let p = cloud_sessions_dir(capsule_dir).join("index.json");
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn load_cloud_index(dir: &Path) -> Result<CloudSessionsIndex, String> {
+    let p = cloud_sessions_dir(dir).join("index.json");
+    match fs::read(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e.to_string()),
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|_| "会话索引无法解析，已停止覆盖。".into()),
+    }
+}
+
+fn archive_path(root: &Path, host: &str, id: &str) -> Result<PathBuf, String> {
+    if !matches!(host, "codex" | "workbuddy" | "antigravity") || id.is_empty()
+        || id.contains(['/', '\\', ':']) || matches!(id, "." | "..") {
+        return Err("会话标识无效".into());
+    }
+    let base = cloud_sessions_dir(root);
+    let path = base.join(host).join(format!("{id}.jsonl.gz"));
+    if base.is_symlink() || base.join(host).is_symlink() || path.is_symlink() {
+        return Err("请检查会话归档目录".into());
+    }
+    Ok(path)
+}
+
+/// A session is addressed by (host,id), independently of the device it came from.
+pub fn merge_index(base: &str, local: &str, remote: &str) -> Result<String, String> {
+    fn rows(text: &str) -> Result<BTreeMap<(String,String),Value>, String> {
+        if text.is_empty() { return Ok(BTreeMap::new()); }
+        let mut doc: Value = serde_json::from_str(text).map_err(|_| "会话索引损坏")?;
+        let mut map = BTreeMap::new();
+        for row in doc["sessions"].as_array_mut().ok_or("缺少会话列表")? {
+            let key = (row["host"].as_str().ok_or("缺少宿主")?.to_owned(),
+                       row["id"].as_str().ok_or("缺少会话编号")?.to_owned());
+            row["file_path"] = Value::from("");
+            row["project_path"] = Value::from("");
+            if map.insert(key, row.take()).is_some() { return Err("重复的会话标识".into()); }
+        }
+        Ok(map)
+    }
+    let (b,l,r) = (rows(base)?, rows(local)?, rows(remote)?);
+    let mut merged = Vec::new();
+    for key in b.keys().chain(l.keys()).chain(r.keys()).collect::<BTreeSet<_>>() {
+        let (before, left, right) = (b.get(key), l.get(key), r.get(key));
+        let chosen = if left == right || right == before { left }
+            else if left == before { right }
+            else { return Err("同一条会话在两端都有修改，已保留两份记录。".into()); };
+        if let Some(row) = chosen { merged.push(row); }
+    }
+    Ok(serde_json::to_string_pretty(&serde_json::json!({"sessions":merged})).unwrap() + "\n")
+}
+
+pub fn import_dialogue(dir: &Path, content: &str) -> Result<String, String> {
+    let data = content.as_bytes();
+    if content.trim().is_empty() || data.len() > 8_000_000 {
+        return Err("请选择一段非空的聊天文本，单次最多 8 MB。".into());
+    }
+    let base = dir.join("conversations");
+    let folder = base.join("chatgpt");
+    if base.is_symlink() || folder.is_symlink() { return Err("请检查对话目录。".into()); }
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let key = crate::sync_guard::digest(data).replace('/', "_").replace('+', "-");
+    let rel = format!("conversations/chatgpt/{}.md", &key[..24]);
+    let file = dir.join(&rel);
+    if file.is_symlink() { return Err("会话目标不可写。".into()); }
+    if !file.exists() { crate::memory_store::atomic_write(&file, content)?; }
+    if fs::read(&file).map_err(|e| e.to_string())? != data { return Err("同名文件内容不同，已停止写入。".into()); }
+    Ok(rel)
+}
+
+fn collect_dialogues(root: &Path, dir: &Path, depth: u8, out: &mut Vec<SessionItem>) {
+    if dir.is_symlink() || depth > 6 { return; }
+    let Ok(files) = fs::read_dir(dir) else { return; };
+    for f in files.flatten() {
+        let p = f.path();
+        if p.is_symlink() { continue; }
+        if p.is_dir() { collect_dialogues(root, &p, depth+1, out); continue; }
+        if !p.is_file() || p.extension().and_then(|v| v.to_str()) != Some("md") { continue; }
+        let bytes = p.metadata().map(|m| m.len()).unwrap_or(0);
+        let ms = mod_ms_of(&p);
+        let rel = p.strip_prefix(root).unwrap().to_string_lossy();
+        let title = fs::File::open(&p).ok().and_then(|file| {
+            let mut buf = Vec::new();
+            file.take(1024).read_to_end(&mut buf).ok()?;
+            Some(String::from_utf8_lossy(&buf).lines().find(|l| !l.trim().is_empty())?
+                .trim_start_matches('#').trim().chars().take(90).collect())
+        }).unwrap_or_else(|| rel.to_string());
+        out.push(SessionItem { id:rel.to_string(), host:"markdown".into(), scope:"cloud".into(),
+            project_name:"对话文档".into(),project_path:"conversations".into(),title,preview:String::new(),
+            updated_at_ms:ms,updated_label:format_ts_label(ms),size_bytes:bytes,size_human:format_bytes(bytes),
+            compressed_bytes:0,compressed_human:String::new(),is_orchestrator:true,file_path:p.to_string_lossy().into_owned() });
+    }
 }
 
 fn save_cloud_index(capsule_dir: &Path, idx: &CloudSessionsIndex) -> Result<(), String> {
     let dir = cloud_sessions_dir(capsule_dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let body = serde_json::to_string_pretty(idx).map_err(|e| e.to_string())? + "\n";
-    fs::write(dir.join("index.json"), body).map_err(|e| e.to_string())
+    crate::memory_store::atomic_write(&dir.join("index.json"), &body)
 }
 
-pub fn list_cloud_sessions(capsule_dir: &Path) -> Vec<SessionItem> {
-    let mut idx = load_cloud_index(capsule_dir);
+pub fn list_cloud_sessions(capsule_dir: &Path) -> Result<Vec<SessionItem>, String> {
+    let mut idx = load_cloud_index(capsule_dir)?;
     for s in &mut idx.sessions {
+        s.file_path = archive_path(capsule_dir, &s.host, &s.id)?.to_string_lossy().into_owned();
+        s.project_path = String::new();
         s.scope = "cloud".to_string();
         s.updated_label = format_ts_label(s.updated_at_ms);
     }
+    collect_dialogues(capsule_dir, &capsule_dir.join("conversations"), 0, &mut idx.sessions);
     idx.sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-    idx.sessions
+    Ok(idx.sessions)
 }
 
 pub fn sync_sessions_to_cloud(
@@ -673,7 +759,7 @@ pub fn sync_sessions_to_cloud(
     if targets.is_empty() {
         return Err("请至少勾选一条本地会话".to_string());
     }
-    let mut idx = load_cloud_index(capsule_dir);
+    let mut idx = load_cloud_index(capsule_dir)?;
     let mut synced = 0usize;
     let mut total_orig = 0u64;
     let mut total_comp = 0u64;
@@ -699,10 +785,12 @@ pub fn sync_sessions_to_cloud(
         let comp_len = gz.len() as u64;
         total_comp += comp_len;
 
+        let dst = archive_path(capsule_dir, host, id)?;
         let host_dir = cloud_sessions_dir(capsule_dir).join(host);
         fs::create_dir_all(&host_dir).map_err(|e| e.to_string())?;
-        let dst = host_dir.join(format!("{}.jsonl.gz", id));
-        fs::write(&dst, &gz).map_err(|e| format!("写入云端压缩会话失败: {}", e))?;
+        let tmp = dst.with_extension("writing");
+        fs::write(&tmp, &gz).and_then(|_| fs::rename(&tmp, &dst))
+            .map_err(|e| format!("写入本地会话归档失败: {}", e))?;
 
         let (title, preview, is_orch) = extract_head_snippet(src);
         let ms = mod_ms_of(src);
@@ -711,7 +799,7 @@ pub fn sync_sessions_to_cloud(
             host: host.clone(),
             scope: "cloud".to_string(),
             project_name: project_name.clone(),
-            project_path: dst.to_string_lossy().to_string(),
+            project_path: String::new(),
             title,
             preview,
             updated_at_ms: ms,
@@ -721,7 +809,7 @@ pub fn sync_sessions_to_cloud(
             compressed_bytes: comp_len,
             compressed_human: format_bytes(comp_len),
             is_orchestrator: is_orch,
-            file_path: dst.to_string_lossy().to_string(),
+            file_path: String::new(),
         };
 
         if let Some(pos) = idx.sessions.iter().position(|x| x.id == *id && x.host == *host) {
@@ -757,9 +845,7 @@ pub fn sync_sessions_to_cloud(
 }
 
 pub fn restore_cloud_session_to_local(capsule_dir: &Path, host: &str, id: &str) -> Result<String, String> {
-    let gz_path = cloud_sessions_dir(capsule_dir)
-        .join(host)
-        .join(format!("{}.jsonl.gz", id));
+    let gz_path = archive_path(capsule_dir, host, id)?;
     let gz = fs::read(&gz_path).map_err(|e| format!("读取云端压缩会话失败: {}", e))?;
     let raw = gunzip_bytes(&gz)?;
 
@@ -786,7 +872,12 @@ pub fn restore_cloud_session_to_local(capsule_dir: &Path, host: &str, id: &str) 
         }
         _ => return Err(format!("不支持还原到宿主 {}", host)),
     };
-    fs::write(&dst, &raw).map_err(|e| format!("写入本地会话失败: {}", e))?;
+    if dst.exists() {
+        if fs::read(&dst).map_err(|e| e.to_string())? == raw { return Ok("相同的会话已在本机。".into()); }
+        return Err("本机已有不同版本的会话，未覆盖原件。".into());
+    }
+    fs::OpenOptions::new().write(true).create_new(true).open(&dst)
+        .and_then(|mut f| f.write_all(&raw)).map_err(|e| format!("写入本地会话失败: {}", e))?;
     Ok(format!("已无损解压并还原到 {} 本地目录：{}", host, dst.display()))
 }
 
@@ -806,7 +897,7 @@ pub fn preview_session(scope: &str, file_path: &str) -> Result<String, String> {
             sz
         ));
     }
-    let raw = if scope == "cloud" || file_path.ends_with(".gz") {
+    let raw = if (scope == "cloud" && !file_path.ends_with(".md")) || file_path.ends_with(".gz") {
         let gz = fs::read(p).map_err(|e| format!("读取压缩文件失败: {}", e))?;
         String::from_utf8_lossy(&gunzip_bytes(&gz)?).to_string()
     } else {
@@ -855,16 +946,12 @@ pub fn delete_local_session(host: &str, file_path: &str) -> Result<String, Strin
 }
 
 pub fn delete_cloud_session(capsule_dir: &Path, host: &str, id: &str) -> Result<String, String> {
-    let gz_path = cloud_sessions_dir(capsule_dir)
-        .join(host)
-        .join(format!("{}.jsonl.gz", id));
-    if gz_path.is_file() {
-        let _ = fs::remove_file(&gz_path);
-    }
-    let mut idx = load_cloud_index(capsule_dir);
+    let gz_path = archive_path(capsule_dir, host, id)?;
+    let mut idx = load_cloud_index(capsule_dir)?;
+    if gz_path.is_file() { fs::remove_file(&gz_path).map_err(|e| e.to_string())?; }
     idx.sessions.retain(|x| !(x.id == id && x.host == host));
     save_cloud_index(capsule_dir, &idx)?;
-    Ok("已从云端仓库删除该会话".to_string())
+    Ok("本地副本已删除，尚未同步到 GitHub".to_string())
 }
 
 #[cfg(test)]
@@ -891,7 +978,34 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), raw);
         let gz = fs::read(root.join("sessions/codex/one.jsonl.gz")).unwrap();
         assert_eq!(gunzip_bytes(&gz).unwrap(), raw);
-        assert_eq!(list_cloud_sessions(&root).len(), 1);
+        assert_eq!(list_cloud_sessions(&root).unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merge_independent_session_indexes_without_absorbing_conflicting_versions() {
+        let index = |id: &str, text: &str| serde_json::json!({"sessions":[{
+            "host":"codex","id":id,"title":text,"file_path":"/another/computer"
+        }]}).to_string();
+        let x = index("a","first");
+        let y = index("b","second");
+        let merged = merge_index("",&x,&y).unwrap();
+        assert!(!merged.contains("another/computer"));
+        assert_eq!(serde_json::from_str::<Value>(&merged).unwrap()["sessions"].as_array().unwrap().len(),2);
+        assert!(merge_index("",&x,&index("a","different")).is_err());
+        assert!(merge_index("",&x,"broken").is_err());
+    }
+
+    #[test]
+    fn markdown_import_is_idempotent_and_portable() {
+        let root = std::env::temp_dir().join(crate::jobs::gen_id("chat-archive"));
+        let message = "# Greeting\\nHello";
+        let path = import_dialogue(&root,message).unwrap();
+        assert_eq!(path,import_dialogue(&root,message).unwrap());
+        let list = list_cloud_sessions(&root).unwrap();
+        assert_eq!(list.len(),1);
+        assert_eq!(preview_session("cloud",&list[0].file_path).unwrap(),message);
+        assert!(archive_path(&root,"codex","../data").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
