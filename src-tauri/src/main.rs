@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api_vault;
+mod chat_capture;
 mod device_login;
 mod extensions;
 mod github_api;
@@ -1186,6 +1187,7 @@ async fn ext_install_plugin(install_cmd: String) -> Result<String, String> {
 async fn synchronize_repository(
     slug: String,
     direction: sync_guard::Direction,
+    expected_dialogue: Option<String>,
     token_override: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<sync_guard::Receipt, String> {
@@ -1206,7 +1208,13 @@ async fn synchronize_repository(
         }
         let owner = cap.repo_name.split('/').next().unwrap_or("");
         let expected = github_api::owned_repo_url(owner, &cap.repo_name)?;
-        if dir.join(".git").is_dir() {
+        if let Some(rel) = expected_dialogue.as_deref() {
+            chat_capture::validate_path(rel)?;
+            if direction == sync_guard::Direction::Download {
+                return Err("拉取不会上传本机归档。".into());
+            }
+        }
+        let mut receipt = if dir.join(".git").is_dir() {
             for args in [vec!["remote","get-url","--all","origin"], vec!["remote","get-url","--push","--all","origin"]] {
                 let remote = sync_guard::git(&dir, &args)?;
                 if !remote.trim().trim_end_matches(".git").eq_ignore_ascii_case(expected.trim_end_matches(".git")) {
@@ -1216,7 +1224,13 @@ async fn synchronize_repository(
             sync_guard::synchronize_git(&dir, token.trim(), direction)
         } else {
             github_api::synchronize_api(&dir, &cap.repo_name, token.trim(), direction)
+        }?;
+        if let Some(rel) = expected_dialogue {
+            chat_capture::verify_archive(&dir, &rel, &receipt.revision, token.trim())
+                .map_err(|e| format!("仓库已同步，但未能确认指定对话。{e}"))?;
+            receipt.message.push_str(&format!(" 已核对该提交中的聊天正文 {rel}。"));
         }
+        Ok(receipt)
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -1355,6 +1369,10 @@ async fn leave_guest(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--orch-chat-event") {
+        chat_capture::handle_event();
+        return;
+    }
     if args.iter().any(|a| a == "--mcp-stdio") {
         // Hard fork-bomb guard: if spawned recursively by a sub-CLI we invoked, exit immediately.
         if std::env::var("ORCH_ROAM_NO_RECURSION").is_ok() {
@@ -1490,6 +1508,8 @@ fn main() {
             sessions_distill_evolution,
             doctor_run,
             doctor_fix,
+            chat_capture::chat_inbox,
+            chat_capture::chat_hook_example,
             synchronize_repository,
             import_dialogue,
             sessions_list_local,

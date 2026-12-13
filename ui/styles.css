@@ -703,3 +703,15 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:f
 #sessBatchBar { position:sticky; top:0; bottom:auto; flex-wrap:wrap; z-index:2; margin-bottom:10px; }
 #panel-sessions .ccs-page-head, #panel-sessions .ccs-page-head > div { flex-wrap: wrap; }
 #logoutReceipt { border-left-color:#10946b; }
+
+.chat-receive-bar { display:flex; align-items:center; justify-content:space-between; gap:14px; border-top:1px solid var(--border); padding-top:12px; margin-top:12px; }
+.chat-receive-bar strong {font-size:13px}
+.chat-receive-bar p {margin:3px 0 0;overflow-wrap:anywhere}
+.chat-receive-bar button {flex-shrink:0}
+#receiveModal .modal {width:min(600px,92vw);max-height:90vh;overflow-y:auto}
+#receiveModal p {font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+#receiveModal details {margin-top:14px;font-size:13px}
+#receiveModal summary {cursor:pointer;font-weight:600}
+#receiveModal .modal-foot {flex-wrap:wrap}
+#receiveModal textarea {width:100%;resize:vertical;min-height:180px;line-height:1.55}
+#receiveModal .chat-info {padding:10px 12px;background:var(--bg);border-left:3px solid var(--accent,#246ae3);border-radius:5px}

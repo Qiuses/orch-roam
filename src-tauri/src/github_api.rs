@@ -179,6 +179,13 @@ fn encode_path(path: &str) -> String {
     out
 }
 
+pub(crate) fn dialogue_at(root: &Path, rel: &str, rev: &str, token: &str) -> Result<Vec<u8>, String> {
+    let mut pinned = load_meta(root)?;
+    pinned.branch = rev.into();
+    fetch_file_content_and_sha(&pinned, rel, token)?
+        .map(|(bytes,_)| bytes).ok_or_else(||"远端提交中未找到这份对话。".into())
+}
+
 fn fetch_file_content_and_sha(
     meta: &ApiSyncMeta,
     rel_path: &str,

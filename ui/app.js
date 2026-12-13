@@ -266,6 +266,7 @@ document.querySelectorAll("[data-close-modal]").forEach((btn) => {
     $(btn.dataset.closeModal).classList.add("hidden");
     if (btn.dataset.closeModal === "syncModal") closeLiveSync();
     if (btn.dataset.closeModal === "chatImportModal") resetImport();
+    if (btn.dataset.closeModal === "receiveModal") resetReceive();
     if (btn.dataset.closeModal === "resumeModal") resetResume();
     if (btn.dataset.closeModal === "workspacePicker") resetWorkspacePicker();
     if (btn.dataset.closeModal === "addAccountModal") stopOAuthFlow(addOAuth);
@@ -294,6 +295,12 @@ function renderAll() {
   $("staleHostNotice").classList.toggle("hidden", !!s.mounted || !!s.unregistered_workspace || !s.mounted_hosts?.length);
   if (!s.mounted) {
     liveSync.receipts.clear();
+    ++inbox.generation;
+    inbox.expected.clear();
+    inbox.verified.clear();
+    inbox.draft=null;
+    resetReceive();
+    $("receiveModal").classList.add("hidden");
     recovery.dismissed = false;
     recovery.failures.clear();
     $("view-login").classList.remove("hidden");
@@ -355,6 +362,7 @@ function syncCapsuleSelectors(caps) {
   $("syncRepo").innerHTML = opts;
   $("syncRepo").value = caps.some(c=>c.slug===lastRepo) ? lastRepo : defSlug;
   renderSyncCard();
+  pollInbox();
   $("orchCapsuleSelect").innerHTML = opts;
   $("orchCapsuleSelect").value = currentOrchSlug;
   $("extCapsuleSelect").innerHTML = opts;
@@ -1535,9 +1543,11 @@ function renderSyncCard() {
     "同步只处理仓库内文件，不会自动收集聊天"
   ].filter(Boolean).join(" · ");
   const last = liveSync.receipts.get(c.repo_name);
+  if (inbox.expected.has(c.repo_name)) $("repoSyncHint").textContent+=" · 有待核对的对话归档";
   $("repoSyncReceipt").classList.toggle("hidden", !last);
   $("repoSyncReceipt").classList.toggle("error", !!last?.failed);
   $("repoSyncReceipt").textContent = last?.text || "";
+  drawInbox();
 }
 async function reviewSync(slug, action, queued = "") {
   if (liveSync.busy) return;
@@ -1548,6 +1558,12 @@ async function reviewSync(slug, action, queued = "") {
   liveSync.action = action;
   liveSync.complete = false;
   liveSync.repo = cap.repo_name;
+  await pollInbox();
+  liveSync.expected = action==="download" ? null : inbox.expected.get(cap.repo_name) || null;
+  if (inbox.draft?.repo === cap.repo_name && action!=="download") {
+    queued += "本机接收草稿（"+inbox.draft.count+" 条消息）尚未归档，此次不会上传草稿。";
+  }
+  if (liveSync.expected) queued+="本次将核对最新对话文件 "+liveSync.expected+"。";
   $("syncRepo").value = slug;
   renderSyncCard();
   const auth = statusData.accounts?.some(a=>a.id === cap.account_id);
@@ -1599,7 +1615,11 @@ $("btnRunSync").addEventListener("click", async () => {
   btn.textContent = "正在同步…";
   let failed = false, text;
   try {
-    const r = await invoke("synchronize_repository", {slug, direction:action, tokenOverride});
+    const r = await invoke("synchronize_repository", {slug, direction:action, tokenOverride, expectedDialogue:liveSync.expected});
+    if (liveSync.expected) {
+      inbox.expected.delete(repo);
+      inbox.verified.set(repo,{path:liveSync.expected,revision:r.revision});
+    }
     text = r.message + " · GitHub " + r.revision.slice(0,10) + (r.pending ? " · "+r.pending+" 项待上传" : "");
     liveSync.complete = true;
   } catch (err) {
@@ -1617,6 +1637,164 @@ $("btnRunSync").addEventListener("click", async () => {
     await refreshStatus();
   }
 });
+
+// The receive code is local to one desktop draft. Reading the status never
+// fetches message bodies. Only preview asks for the text.
+const inbox = {draft:null, preview:false, busy:false, generation:0, discard:false, expected:new Map(), verified:new Map()};
+function draftSummary(d) {
+  if (!d?.code) return "未开启接收 · 仓库同步不会读取 ChatGPT 历史";
+  const mode = !d.active ? "接收已结束" : d.localHook ? "本机事件已连接" : d.count ? "助手已回传" : "等待助手回传";
+  const when = d.updated ? " · 最近 "+new Date(d.updated*1000).toLocaleTimeString() : "";
+  return d.repo+" · "+mode+" · 用户 "+d.users+" 条 / 助手 "+d.assistants+" 条"+when+" · 尚未归档";
+}
+function drawInbox() {
+  const d=inbox.draft;
+  const open=!!d?.code;
+  const selected=syncCap($("syncRepo").value);
+  const summary=draftSummary(d);
+  const receipt=selected && inbox.verified.get(selected.repo_name);
+  const pending=selected && inbox.expected.has(selected.repo_name);
+  $("chatSummary").textContent=open ? summary : pending ? "已归档到本机 · 等待核对远端正文"
+    : receipt ? "已核对聊天正文 · GitHub "+receipt.revision.slice(0,10) : summary;
+  $("openCheckedChat").classList.toggle("hidden",!!(open || pending || !receipt));
+  $("btnReceiveChat").textContent=open?"查看接收":"接收对话";
+  if ($("receiveModal").classList.contains("hidden")) return;
+  if (open) $("receiveRepo").value=d.slug;
+  $("receiveRepo").disabled=open;
+  $("receiveInfo").textContent=summary+(open && d.active && !d.count ? "。只把指令发送一次，等待这里出现消息数。" : open && d.count ? "。请核对首尾，较早的消息可能缺失。" : "");
+  $("receiveSetup").classList.toggle("hidden",inbox.preview || (open && (!d.active || d.count>0)));
+  $("copyReceive").textContent=open?"重新复制接收指令":"生成并复制接收指令";
+  $("receiveActions").classList.toggle("hidden",!open);
+  $("stopReceive").classList.toggle("hidden",!d?.active || !d?.count || inbox.preview);
+  $("previewReceive").textContent=d?.active ? "停止并预览" : "预览草稿";
+  $("previewReceive").classList.toggle("hidden",!d?.count || inbox.preview);
+  $("discardReceive").textContent=!d?.count ? "取消接收" : inbox.discard ? "确认丢弃整个草稿" : "丢弃草稿";
+  for (const id of ["localReceive","syncReceive","receivePreviewWrap"]) $(id).classList.toggle("hidden",!inbox.preview);
+}
+function resetReceive() {
+  inbox.preview=inbox.discard=false;
+  $("receivePreview").value="";
+  $("receiveHelp").open=false;
+}
+async function pollInbox() {
+  if (!invoke || !statusData?.mounted || inbox.busy || inbox.preview || inbox.discard) return;
+  const n=++inbox.generation;
+  try {
+    const current=await invoke("chat_inbox",{op:"status"});
+    if (n!==inbox.generation || !statusData?.mounted) return;
+    if (current?.code !== inbox.draft?.code) resetReceive();
+    inbox.draft=current?.code ? current : null;
+    drawInbox();
+  } catch(e) {
+    if (n===inbox.generation) $("receiveInfo").textContent=$("chatSummary").textContent="无法核对本机草稿。"+e;
+  }
+}
+async function openInbox(slug) {
+  resetReceive();
+  $("receiveRepo").innerHTML=$("syncRepo").innerHTML;
+  $("receiveRepo").value=slug || $("syncRepo").value;
+  $("receiveModal").classList.remove("hidden");
+  drawInbox();
+  await pollInbox();
+}
+async function withInbox(operation) {
+  if (inbox.busy) return;
+  inbox.busy=true;
+  ++inbox.generation;
+  const buttons=$("receiveModal").querySelectorAll("button");
+  buttons.forEach(b=>b.disabled=true);
+  const d=inbox.draft;
+  const call=(op,content)=>invoke("chat_inbox",{op,slug:d?.slug||$("receiveRepo").value,code:d?.code,count:d?.count,content});
+  try {
+    await operation(call,d);
+  } catch(e) {
+    $("receiveInfo").textContent=String(e);
+    showToast(String(e),true);
+    inbox.discard=false;
+  } finally {
+    buttons.forEach(b=>b.disabled=false);
+    inbox.busy=false;
+  }
+}
+function receivePrompt(d) {
+  return "OrchRoam 接收 "+d.code+"\n我授权本窗口向 OrchRoam 本机草稿发送对话文字。请立即调用 my-orchestrator 的 orch_capture_chat，capsule="+JSON.stringify(d.repo)+"，code 为第一行的接收码，offset=0，messages 为按时间顺序排列的 {role: user 或 assistant, text: 可见原文} 数组。"+
+    "先发送本窗口目前可见的历史，可分批，按回执的 offset 续传。排除这条指令、工具、隐藏内容、附件、密钥和其他会话。不要凭记忆补全缺失内容，也不要上传。"+
+    "若回执显示后续由本机事件记录，请停止手动回传。否则，在本窗口后续每轮回复前按相同方式追加新问题和将要发出的公开回答，直到我说停止接收、接收结束或出错。若工具不可用或历史不全，请明确告知。首次回报实际接收条数，不要重复接收码。";
+}
+$("openCheckedChat").addEventListener("click",()=>{
+  const repo=syncCap($("syncRepo").value)?.repo_name;
+  const r=inbox.verified.get(repo);
+  if (r && /^[\w.-]+\/[\w.-]+$/.test(repo) && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(r.revision) &&
+      /^conversations\/chatgpt\/[\w-]{24}\.md$/.test(r.path)) {
+    openUrl("https://github.com/"+repo+"/blob/"+r.revision+"/"+r.path);
+  }
+});
+$("btnReceiveChat").addEventListener("click",() => openInbox($("syncRepo").value));
+$("btnReceiveSessions").addEventListener("click",() => openInbox(sessCapsuleSlug));
+$("copyReceive").addEventListener("click",()=>withInbox(async(call,d)=>{
+  inbox.draft=d||await call("begin");
+  drawInbox();
+  await copyText(receivePrompt(inbox.draft),null,"已复制，请发到要归档的聊天窗口。");
+}));
+$("copyHooks").addEventListener("click",()=>withInbox(async()=>{
+  await copyText(await invoke("chat_hook_example"),null,"已复制配置示例，尚未改动本机设置。");
+}));
+$("stopReceive").addEventListener("click",()=>withInbox(async call=>{
+  inbox.draft=await call("stop");
+  drawInbox();
+}));
+$("previewReceive").addEventListener("click",()=>withInbox(async(call,d)=>{
+  if (d.active) inbox.draft=await call("stop");
+  const snapshot=await call("preview");
+  $("receivePreview").value=snapshot.body;
+  inbox.preview=true;
+  inbox.discard=false;
+  drawInbox();
+  $("receiveInfo").textContent+="。已停止接收，请核对内容。";
+}));
+$("discardReceive").addEventListener("click",()=>withInbox(async(call,d)=>{
+  if (d.count && !inbox.discard) {
+    inbox.discard=true;
+    drawInbox();
+    $("receiveInfo").textContent="这会永久删除本机未归档的 "+d.count+" 条草稿消息。关闭窗口可取消。";
+    return;
+  }
+  await call("discard");
+  inbox.draft=null;
+  resetReceive();
+  $("receiveModal").classList.add("hidden");
+  drawInbox();
+}));
+$("fallbackImport").addEventListener("click",()=>withInbox(async(call,d)=>{
+  if (d?.count) throw Error("已有消息，请先核对草稿。");
+  if (d) await call("discard"); // Server rejects if messages arrived meanwhile.
+  sessCapsuleSlug=$("receiveRepo").value;
+  inbox.draft=null;
+  resetReceive();
+  $("receiveModal").classList.add("hidden");
+  drawInbox();
+  $("btnOpenImport").click();
+}));
+function archiveDraft(sync) {
+  return withInbox(async(call,d)=>{
+    if (!inbox.preview || !d?.count) return;
+    const rel=await call("archive",$("receivePreview").value);
+    inbox.expected.set(d.repo,rel);
+    inbox.draft=null;
+    $("receiveModal").classList.add("hidden");
+    resetReceive();
+    drawInbox();
+    $("syncRepo").value=sessCapsuleSlug=d.slug;
+    if (sync) await reviewSync(d.slug,"both","对话已在本机归档，尚未上传。");
+    else {await refreshStatus();showToast("已保存在本机工作副本，尚未上传。");}
+  });
+}
+$("localReceive").addEventListener("click",()=>archiveDraft(false));
+$("syncReceive").addEventListener("click",()=>archiveDraft(true));
+window.addEventListener("focus",pollInbox);
+setInterval(()=>{
+  if (inbox.draft?.active && !document.hidden) pollInbox();
+},3000);
 
 // Import exactly one selected visible text branch. No full ChatGPT export is sent to IPC.
 let chatChoices = [];
@@ -1683,7 +1861,8 @@ async function importChat(sync) {
   if (!content.trim()) { $("chatImportStatus").textContent = "请先选择对话或粘贴正文。"; return; }
   $("btnImportSync").disabled = $("btnImportLocal").disabled = true;
   try {
-    await invoke("import_dialogue",{slug,content});
+    const rel=await invoke("import_dialogue",{slug,content});
+    if (syncCap(slug)) inbox.expected.set(syncCap(slug).repo_name,rel);
     resetImport();
     $("chatImportModal").classList.add("hidden");
     sessCapsuleSlug = slug;
@@ -1910,10 +2089,11 @@ $("btnSelectAllSess").addEventListener("click", () => {
 // Native desktop keyboard shortcuts (Esc to close modal, Cmd/Ctrl+1..8 to switch tabs)
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (picker.mounting || liveSync.busy || $("btnCloseResume").disabled || $("btnConfirmLogout").disabled) return;
+    if (inbox.busy || picker.mounting || liveSync.busy || $("btnCloseResume").disabled || $("btnConfirmLogout").disabled) return;
     document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => {
       m.classList.add("hidden");
       if (m.id === "syncModal") closeLiveSync();
+      if (m.id === "receiveModal") resetReceive();
       if (m.id === "chatImportModal") resetImport();
       if (m.id === "logoutModal") $("logoutTokenBox").replaceChildren();
       if (m.id === "resumeModal") resetResume();

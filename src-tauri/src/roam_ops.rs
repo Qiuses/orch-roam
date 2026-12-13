@@ -1410,6 +1410,7 @@ pub fn unmount_single_capsule(
         return Err(format!("未找到仓库 '{}'", slug));
     };
     let cap = reg.capsules[pos].clone();
+    crate::chat_capture::before_detach(&default_guest_dir(), Some(slug))?;
     let cap_dir = PathBuf::from(&cap.dir);
     let mut pushed = false;
     if push_to_cloud && !get_dirty_memory_files(&cap_dir).is_empty() {
@@ -1465,6 +1466,9 @@ pub fn logout_account(
         .cloned()
         .collect();
 
+    for c in &targets {
+        crate::chat_capture::before_detach(&default_guest_dir(), Some(&c.slug))?;
+    }
     let mut pushed = 0usize;
     if push_to_cloud {
         for c in &targets {
@@ -1713,6 +1717,7 @@ pub fn leave_guest_multi(
     let meta = read_session_meta();
     let root_guest = default_guest_dir();
     let reg = read_capsules_registry(&capsules_file_path());
+    crate::chat_capture::before_detach(&root_guest, None)?;
     if push_to_cloud && !reg.as_ref().is_some_and(|r| usable_registry(r, &root_guest)) {
         return Err("没有可同步的完整工作区，未推送、未清理。请检查工作目录后重新挂载。".into());
     }

@@ -684,6 +684,11 @@ pub fn merge_index(base: &str, local: &str, remote: &str) -> Result<String, Stri
     Ok(serde_json::to_string_pretty(&serde_json::json!({"sessions":merged})).unwrap() + "\n")
 }
 
+pub(crate) fn dialogue_path(data: &[u8]) -> String {
+    let key = crate::sync_guard::digest(data).replace('/', "_").replace('+', "-");
+    format!("conversations/chatgpt/{}.md", &key[..24])
+}
+
 pub fn import_dialogue(dir: &Path, content: &str) -> Result<String, String> {
     let data = content.as_bytes();
     if content.trim().is_empty() || data.len() > 8_000_000 {
@@ -693,8 +698,7 @@ pub fn import_dialogue(dir: &Path, content: &str) -> Result<String, String> {
     let folder = base.join("chatgpt");
     if base.is_symlink() || folder.is_symlink() { return Err("请检查对话目录。".into()); }
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let key = crate::sync_guard::digest(data).replace('/', "_").replace('+', "-");
-    let rel = format!("conversations/chatgpt/{}.md", &key[..24]);
+    let rel = dialogue_path(data);
     let file = dir.join(&rel);
     if file.is_symlink() { return Err("会话目标不可写。".into()); }
     if !file.exists() { crate::memory_store::atomic_write(&file, content)?; }

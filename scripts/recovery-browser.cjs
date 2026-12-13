@@ -63,6 +63,24 @@ function fixture() {
       return {ok:true,added_count:1,message:"ok"};
     }
     if (command === "sessions_list_local" || command === "sessions_list_cloud") return [];
+    if (command === "open_url") { state.openedUrl=args.url; return; }
+    if (command === "copy_text") { state.copied=args.text; return; }
+    if (command === "chat_inbox") {
+      if (args.op==="status") return state.draft||null;
+      if (args.slug!=="notes") throw Error("unexpected receive target");
+      if (args.op==="begin") state.draft={code:"pair",slug:"notes",repo:"demo/Notebook",active:true,count:0,users:0,assistants:0};
+      if (args.op==="stop") state.draft.active=false;
+      if (args.op==="preview") {
+        if (state.draft.active) throw Error("preview before stop");
+        return {...state.draft,body:"draft <b>safe</b>"};
+      }
+      if (args.op==="archive") {
+        if (args.content!=="approved" || args.count!==2 || args.code!=="pair") throw Error("unreviewed draft");
+        state.draft=null;
+        return "conversations/chatgpt/approved0000000000000000.md";
+      }
+      return state.draft;
+    }
     if (command === "import_dialogue") {
       if (args.slug !== "notes" || args.content !== "Selected chat") throw Error("wrong transcript");
       state.imported = true;
@@ -71,8 +89,9 @@ function fixture() {
     if (command === "synchronize_repository") {
       if (args.slug !== "notes" || args.tokenOverride) throw Error("wrong repository or auth");
       state.syncs.push(args.direction);
+      state.expected = args.expectedDialogue;
       if (state.syncs.length === 1) throw Error("PROJECT.md conflict");
-      return {message:"checked",revision:"0123456789abcdef",pending:0};
+      return {message:"checked",revision:"0123456789abcdef0123456789abcdef01234567",pending:0};
     }
     if (command === "leave_guest") {
       if (!args.pushToCloud || args.cleanChatMode !== "keep" ||
@@ -208,8 +227,30 @@ async function exercise() {
     if (f.syncs.join() !== "download,download,upload") throw Error("premature push");
     el("btnRunSync").click();
     await step(()=>el("btnRunSync").textContent==="完成" && visible("syncOutcome"),"combined sync");
-    if (f.syncs.join() !== "download,download,upload,both") throw Error("wrong mode");
+    if (f.syncs.join() !== "download,download,upload,both" || f.expected!=="conversations/chatgpt/example.md") throw Error("wrong mode");
     el("btnRunSync").click();
+    document.querySelector('[data-tab="workbench"]').click();
+    el("btnReceiveChat").click();
+    el("copyReceive").click();
+    await step(()=>f.copied?.includes("orch_capture_chat") && !el("copyReceive").disabled,"pairing command");
+    if (!f.copied.startsWith("OrchRoam 接收 pair") || !f.copied.includes("demo/Notebook") ||
+        visible("previewReceive") || f.syncs.length!==4) throw Error("empty inbox shown as synced");
+    Object.assign(f.draft,{count:2,users:1,assistants:1});
+    await pollInbox();
+    if (!el("chatSummary").textContent.includes("用户 1 条") || !visible("previewReceive")) throw Error("missing counts");
+    el("previewReceive").click();
+    await step(()=>visible("receivePreview") && !el("syncReceive").disabled,"preview");
+    if (el("receivePreview").value!=="draft <b>safe</b>" || f.syncs.length!==4) throw Error("wrong preview");
+    el("receivePreview").value="approved";
+    el("syncReceive").click();
+    await step(()=>visible("syncModal") && !f.draft,"review archive");
+    if (!el("syncExplanation").textContent.includes("approved0000000000000000.md") || f.syncs.length!==4) throw Error("missing file");
+    el("btnRunSync").click();
+    await step(()=>el("btnRunSync").textContent==="完成" && f.expected==="conversations/chatgpt/approved0000000000000000.md","checked dialogue");
+    el("btnRunSync").click();
+    await step(()=>visible("openCheckedChat"),"receipt link");
+    el("openCheckedChat").click();
+    await step(()=>f.openedUrl==="https://github.com/demo/Notebook/blob/0123456789abcdef0123456789abcdef01234567/conversations/chatgpt/approved0000000000000000.md","pinned conversation");
     document.querySelector('[data-tab="repos"]').click();
     f.signedIn = false;
     await refreshStatus();

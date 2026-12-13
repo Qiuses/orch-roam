@@ -198,7 +198,13 @@ mod tests {
         let run = |root: &Path, op| synchronize_git(root, "fixture", op);
         let text = "# Example\n\nNew conversation";
         let rel = crate::sessions::import_dialogue(&a, text).unwrap();
+        let seed = git(&a, &["rev-parse","HEAD"]).unwrap();
+        assert!(crate::chat_capture::verify_archive(&a,&rel,seed.trim(),"fixture").is_err());
         let upload = run(&a,Direction::Upload).unwrap();
+        crate::chat_capture::verify_archive(&a,&rel,&upload.revision,"fixture").unwrap();
+        fs::write(a.join(&rel),"changed").unwrap();
+        assert!(crate::chat_capture::verify_archive(&a,&rel,&upload.revision,"fixture").is_err());
+        fs::write(a.join(&rel),text).unwrap();
         assert_eq!(upload.pending,0);
         assert_eq!(run(&b,Direction::Download).unwrap().revision,upload.revision);
         assert_eq!(fs::read_to_string(b.join(&rel)).unwrap().replace("\r\n","\n"),text);

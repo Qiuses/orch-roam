@@ -14,7 +14,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.5</span></div>
+          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.6</span></div>
           <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 跨机漫游</div>
         </div>
       </div>
@@ -125,7 +125,7 @@
         <div class="brand">
           <div class="logo">OR</div>
           <div>
-            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.5</span></div>
+            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.6</span></div>
             <div class="brand-sub" data-i18n="app_sub">跨宿主异步工作台</div>
           </div>
         </div>
@@ -234,6 +234,13 @@
             <button class="btn btn-primary btn-sm" data-sync-action="both">双向同步</button>
           </div>
           <p id="repoSyncHint" class="item-meta"></p>
+          <div class="chat-receive-bar">
+            <div><strong>ChatGPT 对话</strong><p id="chatSummary" class="item-meta" role="status">尚未接收对话</p></div>
+            <div class="page-actions">
+              <button class="btn btn-ghost btn-sm hidden" id="openCheckedChat">在 GitHub 查看</button>
+              <button class="btn btn-secondary btn-sm" id="btnReceiveChat">接收对话</button>
+            </div>
+          </div>
           <div id="repoSyncReceipt" class="hidden" role="status"></div>
         </div>
         <!-- Cospan-style Compact Quick Command Grid -->
@@ -531,9 +538,10 @@
         </div>
 
         <div class="chat-import-strip">
-          <div><strong>会话归档</strong><p class="item-meta">勾选本机记录后可直接同步。ChatGPT 对话未出现在列表时，可导入文件或粘贴正文。</p></div>
+          <div><strong>会话归档</strong><p class="item-meta">勾选本机记录后可直接同步。ChatGPT 对话未出现在列表时，可通过工作模式接收文字或手动导入。</p></div>
           <div class="page-actions">
             <button id="btnPullSessions" class="btn btn-secondary btn-sm hidden">从 GitHub 拉取</button>
+            <button id="btnReceiveSessions" class="btn btn-secondary btn-sm">接收 ChatGPT 对话</button>
             <button id="btnOpenImport" class="btn btn-primary btn-sm">导入 ChatGPT 对话</button>
           </div>
         </div>
@@ -896,6 +904,40 @@
     </div>
   </div>
 
+  <div id="receiveModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="receiveHeading">
+    <div class="modal">
+      <div class="modal-head"><h3 id="receiveHeading">接收 ChatGPT 对话</h3><button id="closeReceive" class="btn btn-ghost btn-sm" data-close-modal="receiveModal" aria-label="关闭">✕</button></div>
+      <div class="field"><label for="receiveRepo">归档到哪个仓库</label><select id="receiveRepo"></select></div>
+      <p id="receiveInfo" class="chat-info" role="status"></p>
+      <div id="receiveSetup">
+        <p>复制指令，把它发到要保存的 ChatGPT 工作模式窗口。该窗口需要已加载新版 OrchRoam。每次只连接一个窗口，接收码 12 小时后失效。</p>
+        <p class="muted">仅接收助手实际发来的可见文字，长对话可能缺少之前的消息。草稿只留在本机，归档前请核对首尾和条数。</p>
+        <button id="copyReceive" class="btn btn-primary btn-sm">生成并复制接收指令</button>
+        <details id="receiveHelp">
+          <summary>没有收到消息？</summary>
+          <p class="item-meta">确认使用工作模式并重启 ChatGPT 以加载新版工具。若窗口没有 orch_capture_chat，或仅支持普通聊天，可导入导出文件或粘贴正文。</p>
+          <button id="fallbackImport" class="btn btn-secondary btn-sm">改用导入</button>
+        </details>
+        <details>
+          <summary>可选 · 本地 Work 和 Codex 逐轮自动记录</summary>
+          <p class="item-meta">仅适用于本地执行和编排的客户端。把配置合并进 ~/.codex/hooks.json，在 /hooks 审核后再发送接收指令。启用后本机程序会收到所有本地会话的提示与最终回复事件，仅保存已配对会话。移除配置即可禁用。个人云端工作模式不使用这些本机事件。</p>
+          <button id="copyHooks" class="btn btn-secondary btn-sm">复制本机事件配置</button>
+        </details>
+      </div>
+      <div class="field hidden" id="receivePreviewWrap">
+        <label for="receivePreview">核对正文，可删去不希望上传的内容</label>
+        <textarea id="receivePreview" rows="10" spellcheck="false"></textarea>
+      </div>
+      <div id="receiveActions" class="modal-foot hidden">
+        <button id="discardReceive" class="btn btn-ghost btn-sm">取消接收</button>
+        <button id="stopReceive" class="btn btn-secondary btn-sm">停止接收</button>
+        <button id="previewReceive" class="btn btn-primary btn-sm">停止并预览</button>
+        <button id="localReceive" class="btn btn-secondary btn-sm hidden">仅归档到本机</button>
+        <button id="syncReceive" class="btn btn-primary btn-sm hidden">归档并同步</button>
+      </div>
+    </div>
+  </div>
+
   <div id="chatImportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="chatImportHeading">
     <div class="modal">
       <div class="modal-head"><h3 id="chatImportHeading">导入 ChatGPT 对话</h3><button class="btn btn-ghost btn-sm" data-close-modal="chatImportModal" aria-label="关闭">✕</button></div>
@@ -950,7 +992,7 @@
   <!-- ==================== MODAL: HELP & CLOSE GUARD ==================== -->
   <div id="guideModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head"><h3>OrchRoam v5.2.5 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
+      <div class="modal-head"><h3>OrchRoam v5.2.6 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
         <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
         <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>

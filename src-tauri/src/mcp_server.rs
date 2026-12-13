@@ -445,6 +445,22 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
             }
         }),
         json!({
+            "name": "orch_capture_chat",
+            "description": "仅按用户从工作台发来的接收指令，将本窗口用户与助手已公开的对话文字分批加入本机草稿。按顺序传原文，不含接收指令、提示配置、推理、工具输出、附件或密钥。不可从其它对话取材。返回已收条数和下一批位置，未上传。",
+            "inputSchema": {
+                "type":"object","additionalProperties":false,
+                "properties":{
+                    "capsule":{"type":"string","description":"接收指令中的仓库全名"},
+                    "code":{"type":"string","description":"用户给出的接收码"},
+                    "offset":{"type":"integer","minimum":0,"description":"首批为 0，此后用上次回执中的 offset。重试同一批沿用原值。"},
+                    "messages":{"type":"array","minItems":1,"maxItems":512,"items":{
+                        "type":"object","additionalProperties":false,
+                        "properties":{"role":{"enum":["user","assistant"],"type":"string"},"text":{"type":"string"}},
+                        "required":["role","text"]}}
+                },"required":["capsule","code","offset","messages"]
+            }
+        }),
+        json!({
             "name": "orch_archive_conversation",
             "description": format!("{} 仅在用户要求时归档其指定的可见对话文字。请先确认目标仓库，不含隐藏信息、工具日志或附件。只写本机工作副本，仍需在工作台同步。", tag),
             "inputSchema": {
@@ -906,6 +922,9 @@ fn handle_tool_call(
                 }
                 Err(e) => text_err(e),
             }
+        }
+        "orch_capture_chat" => {
+            crate::chat_capture::receive(orch_home, cap_slug, args).map_or_else(text_err,text_ok)
         }
         "orch_archive_conversation" => {
             if args["capsule"].as_str().is_none_or(|s| s.trim().is_empty()) {
