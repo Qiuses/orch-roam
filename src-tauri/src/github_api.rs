@@ -462,13 +462,34 @@ pub fn derive_capsule_slug(repo_name: &str) -> String {
     }
 }
 
-pub fn list_user_orchestrator_repos(token: &str) -> Result<(String, Vec<DiscoveredRepo>), String> {
+pub fn list_user_repos(token: &str, include_other: bool) -> Result<(String, Vec<DiscoveredRepo>), String> {
     let username = fetch_github_username(token)?;
-    let val = api_get_json(
-        "https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner",
-        Some(token),
-    )?;
-    let arr = val.as_array().ok_or_else(|| "无法读取仓库列表".to_string())?;
+    let repos = discover_pages(include_other, |page| {
+        let endpoint = format!("https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner&page={page}");
+        api_get_json(&endpoint, Some(token))
+    })?;
+    Ok((username, repos))
+}
+
+fn discover_pages(include_other: bool, mut fetch: impl FnMut(u32) -> Result<Value, String>)
+    -> Result<Vec<DiscoveredRepo>, String>
+{
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for page in 1.. {
+        let val = fetch(page)?;
+        let arr = val.as_array().ok_or_else(|| "无法读取仓库列表".to_string())?;
+        let before = seen.len();
+        for repo in parse_repo_page(arr, include_other) {
+            if seen.insert(repo.full_name.to_lowercase()) { out.push(repo); }
+        }
+        // Only the explicit picker scans beyond the first page.
+        if !include_other || arr.len() < 100 || seen.len() == before { break; }
+    }
+    Ok(out)
+}
+
+fn parse_repo_page(arr: &[Value], include_other: bool) -> Vec<DiscoveredRepo> {
     let mut out = Vec::new();
     for item in arr {
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -489,7 +510,7 @@ pub fn list_user_orchestrator_repos(token: &str) -> Result<(String, Vec<Discover
             || lower.starts_with("orch_")
             || topics.iter().any(|t| t == "orch-capsule" || t == "personal-orchestrator");
 
-        if !is_orch {
+        if !is_orch && !include_other {
             continue;
         }
         out.push(DiscoveredRepo {
@@ -502,8 +523,23 @@ pub fn list_user_orchestrator_repos(token: &str) -> Result<(String, Vec<Discover
             updated_at: item.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         });
     }
-    Ok((username, out))
+    out
 }
+
+/// Only construct a GitHub HTTPS URL from a repository owned by the selected
+/// account. Never pass a caller-controlled URL to git with a stored credential.
+pub fn owned_repo_url(owner: &str, full_name: &str) -> Result<String, String> {
+    let (login, repo) = full_name.split_once('/').ok_or("请选择账号下的项目仓库")?;
+    if login.is_empty() || !login.eq_ignore_ascii_case(owner)
+        || !login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || matches!(repo, "" | "." | "..")
+        || !repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("仓库与所选账号不匹配，请刷新列表后重试".into());
+    }
+    Ok(format!("https://github.com/{login}/{repo}.git"))
+}
+
 
 fn create_error(body: &str) -> String {
     let json = serde_json::from_str::<Value>(body).unwrap_or_default();
@@ -559,6 +595,30 @@ pub fn create_capsule_from_template(token: &str, repo_name: &str) -> Result<Disc
 #[cfg(test)]
 mod sync_tests {
     use super::*;
+
+    #[test]
+    fn project_discovery_is_opt_in_paginated_and_account_scoped() {
+        let repo = |name: &str| json!({
+            "name":name, "full_name":format!("alice/{name}"),
+            "clone_url":format!("https://github.com/alice/{name}.git")
+        });
+        let mut page: Vec<_> = (0..99).map(|i| repo(&format!("project{i}"))).collect();
+        page.push(repo("Orchestrator"));
+        let default = discover_pages(false, |_| Ok(json!(page))).unwrap();
+        assert_eq!(default.len(), 1);
+        assert_eq!(default[0].name, "Orchestrator");
+        let all = discover_pages(true, |p| match p {
+            1 => Ok(json!(page)),
+            2 => Ok(json!([repo("Notebook"), repo("project1")])),
+            _ => panic!("should have stopped"),
+        }).unwrap();
+        assert_eq!(all.len(), 101);
+        let last = all.last().unwrap();
+        assert_eq!(owned_repo_url("Alice", &last.full_name).unwrap(), last.clone_url);
+        for name in ["bob/Notebook", "alice/../x", "alice/foo?bar", "https://outside.invalid/repo", "alice/"] {
+            assert!(owned_repo_url("alice", name).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn create_rejects_blank_and_distinguishes_name_conflicts() {

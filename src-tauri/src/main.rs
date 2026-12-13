@@ -121,7 +121,10 @@ async fn github_device_poll(
 }
 
 #[tauri::command]
-async fn github_discover_repos(state: State<'_, AppState>) -> Result<GitHubReposResp, String> {
+async fn github_discover_repos(
+    include_other: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<GitHubReposResp, String> {
     let tok = state
         .pending_oauth_token
         .lock()
@@ -136,10 +139,45 @@ async fn github_discover_repos(state: State<'_, AppState>) -> Result<GitHubRepos
         })
         .ok_or_else(|| "尚未完成 GitHub 授权，请先点击 GitHub 登录".to_string())?;
     let (username, repos) =
-        tauri::async_runtime::spawn_blocking(move || github_api::list_user_orchestrator_repos(&tok))
+        tauri::async_runtime::spawn_blocking(move || github_api::list_user_repos(&tok, include_other.unwrap_or(false)))
             .await
             .map_err(|e| e.to_string())??;
     Ok(GitHubReposResp { username, repos })
+}
+
+fn selected_account(accounts: &Mutex<HashMap<String, AccountAuth>>, id: &str) -> Result<AccountAuth, String> {
+    accounts.lock().map_err(|_| "账号状态不可用")?.get(id).cloned()
+        .ok_or_else(|| "所选账号的授权已失效。请使用「添加账号」重新授权，无需退出当前工作区。".into())
+}
+
+#[tauri::command]
+async fn workspace_repos(account_id: String, state: State<'_, AppState>) -> Result<Vec<DiscoveredRepo>, String> {
+    let acc = selected_account(&state.accounts, &account_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (owner, repos) = github_api::list_user_repos(&acc.token, true)?;
+        if !owner.eq_ignore_ascii_case(&acc.username) {
+            return Err("该凭据的所有者与仓库账号不同，请使用项目所属账号授权。".into());
+        }
+        Ok(repos.into_iter().filter(|r| github_api::owned_repo_url(&owner, &r.full_name).is_ok()).collect())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn attach_workspace(
+    account_id: String,
+    full_name: String,
+    alias_overrides: Option<HashMap<String, String>>,
+    existing_renames: Option<HashMap<String, String>>,
+    state: State<'_, AppState>,
+) -> Result<AppendCapsulesResult, String> {
+    let acc = selected_account(&state.accounts, &account_id)?;
+    let url = github_api::owned_repo_url(&acc.username, &full_name)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        roam_ops::append_capsules(
+            &[url], &acc.token, &acc.username, &acc.id,
+            &alias_overrides.unwrap_or_default(), &existing_renames.unwrap_or_default(), true,
+        )
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -246,7 +284,7 @@ async fn append_capsules_oauth(
     let er = existing_renames.unwrap_or_default();
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        roam_ops::append_capsules(&repo_urls, &tok_clone, &user_clone, &acc_id_clone, &ov, &er)
+        roam_ops::append_capsules(&repo_urls, &tok_clone, &user_clone, &acc_id_clone, &ov, &er, false)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -288,7 +326,7 @@ async fn append_capsules_manual(
     let er = existing_renames.unwrap_or_default();
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        roam_ops::append_capsules(&[repo_url], &tok_clone, &owner_clone, &acc_id_clone, &ov, &er)
+        roam_ops::append_capsules(&[repo_url], &tok_clone, &owner_clone, &acc_id_clone, &ov, &er, false)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -796,10 +834,11 @@ async fn create_capsule_in_app(
         let app_res = roam_ops::append_capsules(
             &[created.clone_url.clone()],
             &acc.token,
-            &acc.id,
             &acc.username,
+            &acc.id,
             &overrides,
             &HashMap::new(),
+            false,
         )?;
         if !app_res.ok {
             return Err(app_res.message);
@@ -1342,6 +1381,8 @@ fn main() {
             github_device_start,
             github_device_poll,
             github_discover_repos,
+            workspace_repos,
+            attach_workspace,
             github_create_repo,
             mount_capsules,
             append_capsules_oauth,
@@ -1433,4 +1474,20 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running OrchRoam application");
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_selection_never_falls_back_to_another_account() {
+        let accounts = Mutex::new(["alpha", "beta"].into_iter().map(|user| {
+            let id = format!("oauth:{user}");
+            (id.clone(), AccountAuth { id, username: user.into(), token: format!("test-{user}"), auth_type: "oauth".into() })
+        }).collect());
+        let selected = selected_account(&accounts, "oauth:beta").unwrap();
+        assert_eq!(selected.token, "test-beta");
+        assert!(selected_account(&accounts, "oauth:expired").is_err());
+    }
 }

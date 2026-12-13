@@ -668,3 +668,12 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:f
 #timingStats { margin-top: 12px; font-size: 12px; }
 #timingStats summary { cursor: pointer; color: var(--accent); }
 #timingRows { margin-top: 10px; max-height: 190px; overflow-y: auto; overflow-wrap: anywhere; }
+
+#workspacePicker .input-row, #pickerQuery, #pickerStatus { margin: 10px 0; }
+#pickerQuery, #pickerAccount { width: 100%; min-width: 0; }
+#pickerRepos { max-height: 34vh; overflow-y: auto; }
+#pickerRepos label { cursor: pointer; }
+#pickerRepos label:has(input:checked) { border-color: var(--accent); background: var(--accent-bg); }
+#pickerRepos label:has(input:disabled) { opacity: .65; cursor: default; }
+#pickerRepos strong { flex: 1; overflow-wrap: anywhere; }
+#pickerStatus.error { color: var(--red); }

@@ -8,16 +8,33 @@ const {spawnSync} = require("node:child_process");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "orch-browser-"));
 
 function fixture() {
-  const state = {attempts:0, opened:false, creates:0};
+  const state = {attempts:0, opened:false, creates:0, mounts:0, signedIn:false};
   window.fixture = state;
   window.addEventListener("error", e => document.body.dataset.failure = e.message);
   window.__TAURI__ = {core:{invoke:async (command, args) => {
     if (command === "get_status") return {
-      mounted:state.attempts < 2, accounts:[], hosts:[], sub_harnesses:[],
-      dirty_files:["[fixture/work] memory/events.jsonl"],
+      mounted:state.attempts < 2, accounts:state.signedIn ? [
+        {id:"oauth:other",username:"other",auth_type:"oauth",repo_count:0},
+        {id:"oauth:demo",username:"demo",auth_type:"oauth",repo_count:1+state.mounts}
+      ] : [], hosts:[], sub_harnesses:[],
+      dirty_files:["[demo/work] memory/events.jsonl"],
       capsules:[{slug:"work",skill_name:"orch-work",is_default:true,account_id:"oauth:demo",
-        dirty_count:1,repo_name:"fixture/work",role:"core",size_human:"23 KB"}]
+        dirty_count:1,repo_name:"demo/work",role:"core",size_human:"23 KB"},
+        ...(state.mounts ? [{slug:"notes",skill_name:"orch-notes",skill_alias:"notes",account_id:"oauth:demo",
+          dirty_count:0,repo_name:"demo/Notebook",role:"workspace",enabled_in_all:true,size_human:"1 KB"}] : [])]
     };
+    if (command === "workspace_repos") {
+      if (args.accountId === "oauth:other") return new Promise(resolve => {
+        state.finishOther = () => resolve([{full_name:"other/notebook"}]);
+      });
+      if (args.accountId !== "oauth:demo") throw Error("Unexpected account");
+      return [{full_name:"demo/work",private:true},{full_name:"demo/Notebook",private:true}];
+    }
+    if (command === "attach_workspace") {
+      if (args.accountId !== "oauth:demo" || args.fullName !== "demo/Notebook") throw Error("Wrong project");
+      state.mounts++;
+      return {ok:true,added_count:1,message:"ok"};
+    }
     if (command === "leave_guest") {
       if (!args.pushToCloud || args.cleanChatMode !== "keep" ||
           args.accountTokens["oauth:demo"] !== "fixture") throw Error("Unexpected logout arguments");
@@ -33,6 +50,7 @@ function fixture() {
       warnings:["追踪有 1 条记录无法解析"], total_calls:1, unknown_usage:1, total_tokens_est:0
     };
     if (command === "github_discover_repos") return {username:"demo",repos:[
+      ...(args?.includeOther ? [{name:"Notebook",private:true,full_name:"demo/Notebook",clone_url:"https://example.org/notes"}] : []),
       {name:"Orchestrator",private:true,full_name:"demo/Orchestrator",clone_url:"https://example.org/repo"}
     ]};
     if (command === "github_create_repo") {
@@ -56,6 +74,41 @@ async function exercise() {
   };
   try {
     await step(() => visible("btnResumeSync"), "resume banner");
+    window.fixture.signedIn = true;
+    await refreshStatus();
+    document.querySelector('[data-tab="repos"]').click();
+    const radio = name => el("pickerRepos").querySelector('input[value="'+name+'"]');
+    const switchTo = id => {
+      el("pickerAccount").value = "oauth:"+id;
+      el("pickerAccount").dispatchEvent(new Event("change"));
+    };
+    el("btnAttachWorkspace").click();
+    await step(()=>visible("workspacePicker") && radio("demo/Notebook"), "open picker");
+    if (!radio("demo/work").disabled || !el("btnMountProject").disabled) throw Error("preselection");
+    switchTo("other");
+    switchTo("demo");
+    await step(()=>radio("demo/Notebook"), "switch accounts");
+    window.fixture.finishOther();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    if (radio("other/notebook") || !radio("demo/Notebook")) throw Error("stale response");
+    radio("demo/Notebook").click();
+    el("btnRefreshPicker").click();
+    await step(()=>radio("demo/Notebook"), "refresh picker");
+    if (!el("btnMountProject").disabled) throw Error("refresh retained selection");
+    el("pickerQuery").value = "note";
+    el("pickerQuery").dispatchEvent(new Event("input"));
+    if (radio("demo/work")) throw Error("repository filter");
+    radio("demo/Notebook").click();
+    el("btnMountProject").click();
+    el("btnMountProject").click();
+    await step(()=>el("dashWorkspacesGrid").textContent.includes("demo/Notebook") && !visible("workspacePicker"), "attach");
+    if (window.fixture.mounts !== 1 || window.fixture.attempts || el("coreIdentitySelect").value !== "work" ||
+        !document.querySelector('[data-cap-in-all="notes"]')?.checked) throw Error("workspace state");
+    el("btnAttachWorkspace").click();
+    await step(()=>radio("demo/Notebook")?.disabled, "already attached");
+    el("btnDismissPicker").click();
+    window.fixture.signedIn = false;
+    await refreshStatus();
     document.querySelector('[data-tab="jobs"]').click();
     await step(() => el("tracesList").textContent.includes("workbuddy → antigravity"), "trace route");
     if (!el("activeCalls").textContent.includes("同步等待中") ||
@@ -102,6 +155,10 @@ async function exercise() {
     create("new"); el("btnCreateRepoFromTpl").click();
     await step(()=>repos().length===2,"custom name disappeared");
     if (repos()[1].checked || !repos()[0].checked || window.fixture.creates!==2) throw Error("duplicate or selections lost");
+    el("btnAllOAuthRepos").click();
+    await step(()=>repos().length===3,"expanded login list");
+    if (!repos()[0].checked || repos()[1].checked || repos()[2].checked ||
+        repos()[2].value !== "https://example.org/notes") throw Error("changed login selection");
     document.body.dataset.result = "passed";
   } catch (err) { document.body.dataset.failure = String(err); }
 }
@@ -120,7 +177,7 @@ try {
   const body = child.stdout?.match(/<body[^>]*>/)?.[0] || "";
   if (child.status || !body.includes('data-result="passed"') || body.includes("data-failure="))
     throw Error(String(child.error || body || child.stderr?.slice(-500)));
-  console.log("Browser recovery passed: board, login, duplicate, missing token, conflict, folder, retry, teardown");
+  console.log("Browser recovery passed: workspace, accounts, board, login, duplicate, missing token, conflict, folder, retry, teardown");
 } finally {
   fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
 }

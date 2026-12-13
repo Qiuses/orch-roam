@@ -10,6 +10,7 @@ pub const ORCHESTRATION_FILE: &str = "orchestration.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapsuleMeta {
     /// Suffix after `orch-`, e.g. `qiuses-orchestrator` or `writing`.
+    #[serde(default)]
     pub skill_alias: String,
     #[serde(default)]
     pub display_name: String,
@@ -283,7 +284,9 @@ pub fn read_capsule_meta(dir: &Path) -> Option<CapsuleMeta> {
     let p = dir.join(CAPSULE_META_FILE);
     let raw = fs::read_to_string(&p).ok()?;
     let mut meta = serde_json::from_str::<CapsuleMeta>(&raw).ok()?;
-    meta.skill_alias = sanitize_alias(&meta.skill_alias);
+    if !meta.skill_alias.trim().is_empty() {
+        meta.skill_alias = sanitize_alias(&meta.skill_alias);
+    }
     Some(meta)
 }
 

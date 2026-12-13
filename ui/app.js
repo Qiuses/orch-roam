@@ -264,6 +264,7 @@ document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => btn.addEventLi
 document.querySelectorAll("[data-close-modal]").forEach((btn) => {
   btn.addEventListener("click", () => {
     $(btn.dataset.closeModal).classList.add("hidden");
+    if (btn.dataset.closeModal === "workspacePicker") resetWorkspacePicker();
     if (btn.dataset.closeModal === "addAccountModal") stopOAuthFlow(addOAuth);
   });
 });
@@ -772,7 +773,7 @@ function renderAccountsAndCapsules(accounts, caps) {
   const gridItems = [...wsCaps, ...otherCoreCaps];
 
   if (!gridItems.length) {
-    $("dashWorkspacesGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>还没有挂载项目工作区</strong>点击右上角「+ 添加账号 / 新建仓库」创建工程开发、内容创作或研究学习项目库；或在任意仓库上切换角色。</div>`;
+    $("dashWorkspacesGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>还没有挂载项目工作区</strong>AI 已帮你在 GitHub 建好项目？点击「挂载已有项目」选择仓库。要从模板开始，请点「新建项目」。</div>`;
     return;
   }
 
@@ -1719,8 +1720,10 @@ $("btnSelectAllSess").addEventListener("click", () => {
 // Native desktop keyboard shortcuts (Esc to close modal, Cmd/Ctrl+1..8 to switch tabs)
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (picker.mounting) return;
     document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => {
       m.classList.add("hidden");
+      if (m.id === "workspacePicker") resetWorkspacePicker();
       if (m.id === "addAccountModal") stopOAuthFlow(addOAuth);
     });
     return;
@@ -2082,17 +2085,22 @@ function repoHint(message = "", existing = null) {
   action("修改名称", () => $("newRepoNameInput").select());
 }
 
-async function loadLoginOAuthRepos(created = null) {
+async function loadLoginOAuthRepos(created = null, includeOther = false) {
   const list = $("oauthReposList");
   const previous = new Map(Array.from(list.querySelectorAll("input"), i => [i.value, i.checked]));
   const owner = loginOAuth.username;
   const oldRepos = loginOAuth.repos || [];
   const refresh = $("btnRefreshOAuthRepos");
   const create = $("btnCreateRepoFromTpl");
-  refresh.disabled = create.disabled = true;
+  $("btnAllOAuthRepos").disabled = refresh.disabled = create.disabled = true;
   try {
-    const resp = await invoke("github_discover_repos");
+    const resp = await invoke("github_discover_repos", {includeOther});
     const repos = resp.repos || [];
+    // Expanding the list must not promote a newly revealed repo to core.
+    if (includeOther && owner === resp.username) {
+      const order = new Map(oldRepos.map((r, i) => [r.clone_url, i]));
+      repos.sort((a,b) => (order.get(a.clone_url) ?? Infinity) - (order.get(b.clone_url) ?? Infinity));
+    }
     // The server filters by name/topic. Keep newly created custom names visible in this session.
     const extras = owner === resp.username ? oldRepos.filter(r => r.justCreated) : [];
     if (created?.clone_url && owner === resp.username) extras.unshift({...created, justCreated:true});
@@ -2104,17 +2112,19 @@ async function loadLoginOAuthRepos(created = null) {
     $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${repos.length} 个仓库）`;
     list.innerHTML = repos.length
       ? repos.map(r => {
-          const checked = owner !== resp.username || previous.get(r.clone_url) !== false;
+          const checked = owner === resp.username && previous.has(r.clone_url)
+            ? previous.get(r.clone_url) : !includeOther;
           return `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" ${checked ? "checked" : ""} /><div class="item-main"><div class="item-title"><strong>${escapeHtml(r.full_name)}</strong>${r.private ? '<span class="badge">Private</span>' : ""}</div></div></div></label>`;
         }).join("")
-      : '<div class="muted">尚未发现匹配的仓库，可在下方新建。</div>';
+      : '<div class="muted">尚未发现匹配的仓库。可点「显示全部仓库」查找已有项目。</div>';
     repoHint();
   } catch (e) {
     repoHint((created ? "新库已创建，请勿重复提交。" : "") + "列表刷新失败，请重试。" + String(e));
-  } finally { refresh.disabled = create.disabled = false; }
+  } finally { $("btnAllOAuthRepos").disabled = refresh.disabled = create.disabled = false; }
 }
 
 $("newRepoNameInput").addEventListener("input", () => repoHint());
+$("btnAllOAuthRepos").addEventListener("click", () => loadLoginOAuthRepos(null, true));
 $("btnRefreshOAuthRepos").addEventListener("click", () => loadLoginOAuthRepos());
 $("btnCreateRepoFromTpl").addEventListener("click", async () => {
   const btn = $("btnCreateRepoFromTpl");
@@ -2123,14 +2133,14 @@ $("btnCreateRepoFromTpl").addEventListener("click", async () => {
   if (!repoName) { input.focus(); return repoHint("请输入新仓库名称。"); }
   const existing = (loginOAuth.repos || []).find(r => r.name.toLowerCase() === repoName.toLowerCase());
   if (existing) return repoHint("此账号已有同名仓库。", existing);
-  btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = true;
+  $("btnAllOAuthRepos").disabled = btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = true;
   try {
     const c = await invoke("github_create_repo", {repoName});
     input.value = "";
     showToast(`已创建私有库：${c.full_name}`);
     await loadLoginOAuthRepos(c);
   } catch (e) { repoHint(String(e)); }
-  finally { btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = false; }
+  finally { $("btnAllOAuthRepos").disabled = btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = false; }
 });
 $("btnMountSelectedRepos").addEventListener("click", async () => {
   const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked')).map((i) => i.value);
@@ -2153,19 +2163,130 @@ $("btnStartLogin").addEventListener("click", async () => {
   catch (e) { showToast(String(e), true); }
 });
 
+// A picker request belongs to one in-memory account. Never use pending OAuth
+// credentials or accept results from a previous account or a closed dialog.
+const picker = {seq:0, repos:[], mounting:false};
+
+function resetWorkspacePicker() {
+  picker.seq++;
+  picker.repos = [];
+  $("pickerRepos").replaceChildren();
+  $("pickerQuery").value = "";
+  $("btnMountProject").disabled = true;
+}
+
+function pickerMessage(text, error = false) {
+  $("pickerStatus").textContent = text;
+  $("pickerStatus").classList.toggle("error", error);
+}
+
+function renderPickerRepos() {
+  const mounted = new Set((statusData.capsules || []).map(c => c.repo_name.toLowerCase()));
+  const q = $("pickerQuery").value.trim().toLowerCase();
+  const rows = picker.repos.filter(r => r.full_name.toLowerCase().includes(q));
+  const added = r => mounted.has(r.full_name.toLowerCase());
+  rows.sort((a,b) => Number(added(a)) - Number(added(b)));
+  const count = rows.filter(r => !added(r)).length;
+  pickerMessage(!rows.length ? (q ? "没有匹配的仓库，试试其他名称。" : "没有可见的仓库，请检查授权范围或刷新列表。")
+    : count ? `可选择 ${count} 个仓库，请选择一个已有项目。` : "当前列表中的仓库均已挂载。");
+  $("pickerRepos").innerHTML = rows.map(r => `<label class="item-row">
+    <input type="radio" name="workspaceRepo" value="${escapeHtml(r.full_name)}" ${added(r) ? "disabled" : ""}>
+    <strong>${escapeHtml(r.full_name)}</strong>
+    <span class="badge">${added(r) ? "已挂载" : r.private ? "私有" : "公开"}</span>
+  </label>`).join("");
+  $("btnMountProject").disabled = true;
+}
+
+async function loadPickerRepos() {
+  const seq = ++picker.seq;
+  const accountId = $("pickerAccount").value;
+  picker.repos = [];
+  $("pickerRepos").replaceChildren();
+  $("btnRefreshPicker").disabled = $("btnMountProject").disabled = $("pickerQuery").disabled = true;
+  pickerMessage("正在读取该账号下的 GitHub 仓库…");
+  try {
+    const repos = await invoke("workspace_repos", {accountId});
+    if (seq !== picker.seq) return;
+    picker.repos = repos;
+    renderPickerRepos();
+    $("pickerQuery").disabled = false;
+  } catch (e) {
+    if (seq === picker.seq) pickerMessage(String(e), true);
+  } finally {
+    if (seq === picker.seq) $("btnRefreshPicker").disabled = false;
+  }
+}
+
+$("btnAttachWorkspace").addEventListener("click", () => {
+  const accounts = statusData?.accounts || [];
+  if (!accounts.length) {
+    showToast("当前授权已失效。请添加账号恢复授权，无需退出工作区。", true);
+    return openAddAccountModal();
+  }
+  resetWorkspacePicker();
+  const current = statusData.capsules.find(c => c.is_default)?.account_id;
+  $("pickerAccount").innerHTML = accounts.map(a =>
+    `<option value="${escapeHtml(a.id)}" ${a.id === current ? "selected" : ""}>@${escapeHtml(a.username)} · ${a.auth_type === "oauth" ? "GitHub OAuth" : "Token"}</option>`).join("");
+  $("workspacePicker").classList.remove("hidden");
+  loadPickerRepos();
+});
+$("btnRefreshPicker").addEventListener("click", loadPickerRepos);
+$("pickerAccount").addEventListener("change", () => {
+  $("pickerQuery").value = "";
+  loadPickerRepos();
+});
+$("pickerQuery").addEventListener("input", renderPickerRepos);
+$("pickerRepos").addEventListener("change", () => {
+  $("btnMountProject").disabled = !$("pickerRepos").querySelector("input:checked:enabled");
+});
+$("btnMountProject").addEventListener("click", () => {
+  const fullName = $("pickerRepos").querySelector("input:checked:enabled")?.value;
+  if (fullName) submitAppend({mode:"workspace", accountId:$("pickerAccount").value, fullName});
+});
+
 function openAddAccountModal() {
   stopOAuthFlow(addOAuth);
   $("addOAuthIdle").classList.remove("hidden"); $("addOAuthPending").classList.add("hidden"); $("addOAuthReposWrap").classList.add("hidden");
+  $("addOAuthReposList").replaceChildren();
+  addOAuth.username = "";
+  addOAuth.repos = [];
   $("addPatUrl").value = ""; $("addPatToken").value = "";
   $("addAccountModal").classList.remove("hidden");
 }
-$("btnQuickAddRepo").addEventListener("click", openAddAccountModal);
+$("btnQuickAddRepo").addEventListener("click", () => $("btnAttachWorkspace").click());
 $("btnOpenAddAccount").addEventListener("click", openAddAccountModal);
 document.querySelectorAll("[data-add-mode]").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("[data-add-mode]").forEach((x) => x.classList.toggle("active", x === b));
   $("addModeOAuth").classList.toggle("hidden", b.dataset.addMode !== "oauth");
   $("addModePat").classList.toggle("hidden", b.dataset.addMode !== "pat");
 }));
+
+async function loadAddAccountRepos(includeOther = false) {
+  const sid = addOAuth.sid;
+  const list = $("addOAuthReposList");
+  const previous = new Map(Array.from(list.querySelectorAll("input"), i => [i.value, i.checked]));
+  $("addOAuthPending").classList.add("hidden");
+  $("addOAuthReposWrap").classList.remove("hidden");
+  $("btnAllAddRepos").disabled = $("btnConfirmAppendOAuth").disabled = true;
+  $("addOAuthUserBadge").textContent = "正在读取仓库…";
+  try {
+    const resp = await invoke("github_discover_repos", {includeOther});
+    if (sid !== addOAuth.sid) return;
+    if (resp.username !== addOAuth.username) previous.clear();
+    addOAuth.username = resp.username;
+    addOAuth.repos = resp.repos || [];
+    $("addOAuthUserBadge").textContent = `已授权 @${resp.username}`;
+    list.innerHTML = addOAuth.repos.map(r => {
+      const checked = previous.get(r.clone_url) ?? !includeOther;
+      return `<label class="item-row"><input type="checkbox" name="addOAuthRepoChk" value="${escapeHtml(r.clone_url)}" ${checked ? "checked" : ""} /><strong>${escapeHtml(r.full_name)}</strong></label>`;
+    }).join("") || '<div class="muted">可点「显示全部仓库」查找已有项目。</div>';
+  } catch (e) {
+    if (sid === addOAuth.sid) $("addOAuthUserBadge").textContent = String(e);
+  } finally {
+    if (sid === addOAuth.sid) $("btnAllAddRepos").disabled = $("btnConfirmAppendOAuth").disabled = false;
+  }
+}
+$("btnAllAddRepos").addEventListener("click", () => loadAddAccountRepos(true));
 
 $("btnAddOAuthStart").addEventListener("click", async () => {
   try {
@@ -2176,13 +2297,7 @@ $("btnAddOAuthStart").addEventListener("click", async () => {
     $("addOAuthCode").textContent = start.user_code;
     $("addOAuthIdle").classList.add("hidden"); $("addOAuthPending").classList.remove("hidden");
     const sid = addOAuth.sid;
-    addOAuth.timer = setTimeout(() => runOAuthPollTick(addOAuth, sid, "addOAuthStatus", async () => {
-      $("addOAuthPending").classList.add("hidden"); $("addOAuthReposWrap").classList.remove("hidden");
-      const resp = await invoke("github_discover_repos");
-      addOAuth.username = resp.username; addOAuth.repos = resp.repos || [];
-      $("addOAuthUserBadge").textContent = `已授权 @${resp.username}`;
-      $("addOAuthReposList").innerHTML = addOAuth.repos.map((r) => `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="addOAuthRepoChk" value="${escapeHtml(r.clone_url)}" checked /><strong>${escapeHtml(r.full_name)}</strong></div></label>`).join("");
-    }, () => { $("addOAuthPending").classList.add("hidden"); $("addOAuthIdle").classList.remove("hidden"); }), addOAuth.intervalSec * 1000);
+    addOAuth.timer = setTimeout(() => runOAuthPollTick(addOAuth, sid, "addOAuthStatus", loadAddAccountRepos, () => { $("addOAuthPending").classList.add("hidden"); $("addOAuthIdle").classList.remove("hidden"); }), addOAuth.intervalSec * 1000);
   } catch (e) { showToast(String(e), true); }
 });
 $("btnAddCopyCode").addEventListener("click", (e) => copyText(addOAuth.userCode, e.currentTarget));
@@ -2191,18 +2306,25 @@ $("btnAddOpenUrl").addEventListener("click", () => openUrl(addOAuth.url || "http
 $("btnAddManualPoll").addEventListener("click", () => {
   if (!addOAuth.deviceCode || addOAuth.busy) return;
   if (addOAuth.timer) clearTimeout(addOAuth.timer);
-  runOAuthPollTick(addOAuth, addOAuth.sid, "addOAuthStatus", async () => {
-    $("addOAuthPending").classList.add("hidden"); $("addOAuthReposWrap").classList.remove("hidden");
-    const resp = await invoke("github_discover_repos");
-    addOAuth.username = resp.username; addOAuth.repos = resp.repos || [];
-    $("addOAuthUserBadge").textContent = `已授权 @${resp.username}`;
-    $("addOAuthReposList").innerHTML = addOAuth.repos.map((r) => `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="addOAuthRepoChk" value="${escapeHtml(r.clone_url)}" checked /><strong>${escapeHtml(r.full_name)}</strong></div></label>`).join("");
-  }, () => { $("addOAuthPending").classList.add("hidden"); $("addOAuthIdle").classList.remove("hidden"); });
+  runOAuthPollTick(addOAuth, addOAuth.sid, "addOAuthStatus", loadAddAccountRepos, () => { $("addOAuthPending").classList.add("hidden"); $("addOAuthIdle").classList.remove("hidden"); });
 });
 
 async function submitAppend(ctx, aliasOverrides = {}, existingRenames = {}) {
+  if (picker.mounting) return;
+  const workspace = ctx.mode === "workspace";
+  picker.mounting = true;
+  function pickerBusy(busy) {
+    for (const id of ["pickerAccount","btnRefreshPicker","btnDismissPicker","pickerQuery","btnMountProject","btnResolveConflicts"]) {
+      $(id).disabled = busy;
+    }
+    $("pickerRepos").inert = busy;
+    $("btnMountProject").textContent = busy ? "正在挂载…" : "挂载所选项目";
+  }
+  if (workspace) pickerBusy(true);
   try {
-    const res = ctx.mode === "oauth"
+    const res = workspace
+      ? await invoke("attach_workspace", {accountId:ctx.accountId, fullName:ctx.fullName, aliasOverrides, existingRenames})
+      : ctx.mode === "oauth"
       ? await invoke("append_capsules_oauth", { repoUrls: ctx.repoUrls, githubUser: ctx.username || null, aliasOverrides, existingRenames })
       : await invoke("append_capsules_manual", { repoUrl: ctx.patUrl, token: ctx.patToken, aliasOverrides, existingRenames });
     if (!res.ok && res.conflicts?.length) {
@@ -2211,9 +2333,20 @@ async function submitAppend(ctx, aliasOverrides = {}, existingRenames = {}) {
       $("conflictModal").classList.remove("hidden");
       return;
     }
+    if (!res.ok) throw Error(res.message);
+    if (workspace) $("workspacePicker").classList.add("hidden");
     $("addAccountModal").classList.add("hidden"); $("conflictModal").classList.add("hidden"); pendingAppendCtx = null;
     showToast(res.message); await refreshStatus();
-  } catch (e) { showToast(String(e), true); }
+  } catch (e) {
+    if (workspace && $("conflictModal").classList.contains("hidden")) pickerMessage(String(e), true);
+    else showToast(String(e), true);
+  } finally {
+    picker.mounting = false;
+    if (workspace) {
+      pickerBusy(false);
+      if ($("workspacePicker").classList.contains("hidden")) resetWorkspacePicker();
+    }
+  }
 }
 
 $("btnConfirmAppendOAuth").addEventListener("click", () => {
