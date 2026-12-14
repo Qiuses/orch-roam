@@ -1,0 +1,65 @@
+name: Publish verified Next Beta 2
+on:
+  push:
+    branches: ['release/next-6.0.0-beta.2']
+    paths: ['.github/workflows/publish-next-beta2.yml']
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'Qiuses/orch-roam' && github.event.before == 'a7df8dc8529819082d770eedcbbca8d27f623209'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Qiuses/orch-roam
+      SOURCE: a7df8dc8529819082d770eedcbbca8d27f623209
+      BUILD: 49262455402
+      ARCHIVE: 16738779677
+      TAG: next-6.0.0-beta.2
+    steps:
+      - name: Check exact source, build and package digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$BUILD" > build.json
+          jq -e --arg sha "$SOURCE" '.head_sha==$sha and .head_branch=="feat/orchroam-next" and .conclusion=="success" and .event=="push"' build.json
+          gh api "repos/$GH_REPO/actions/artifacts/$ARCHIVE" > artifact.json
+          jq -e --arg sha "$SOURCE" --arg run "$BUILD" '.name==("Next-verified-"+$sha) and (.workflow_run.id|tostring)==$run and .expired==false' artifact.json
+          gh api "repos/$GH_REPO/actions/artifacts/$ARCHIVE/zip" > package.zip
+          echo "2733fd96e88008d13578117c165e2be4d35658b1575f47de7fa6f75143409b90  package.zip" | sha256sum -c -
+          unzip -q package.zip 'OrchRoam-Next_6.0.0-beta.2_aarch64.dmg' 'OrchRoam-Next_6.0.0-beta.2_x64.dmg' 'OrchRoam-Next_6.0.0-beta.2_x64-setup.exe' SHA256SUMS.txt
+          sha256sum *.dmg *.exe > checked.txt
+          diff -u SHA256SUMS.txt checked.txt
+          cat checked.txt
+      - name: Publish a prerelease and verify GitHub asset hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          只起一个名字，就能让 AI 接着你的对话慢慢完善这个库。
+          
+          ## 第一次使用
+          
+          1. 使用 GitHub 登录。直接用「我的身份」建库，或切换到「项目工作区」起一个名字。支持中文和空格，两种库选一个就够了。已有仓库可以直接导入。
+          2. 选择常用 AI 应用，点击「连接并复制开场白」。首次接入请重启对应应用，按提示确认信任。
+          3. 在新对话里粘贴发送，可以接着说「我希望你先讲结论」或「帮我写第一本书」。AI 会收到对应的通用引导。已有内容优先接续，不用填问卷。
+          4. 回到工作空间查看本机文件。需要上传时点击「立即同步」，核对云端提交号。
+          
+          ## 安装与升级
+          
+          - Apple 芯片 Mac 选择 aarch64.dmg，Intel Mac 选择 x64.dmg，Windows 选择 x64-setup.exe。Mac 请先拖入应用程序再连接 AI。
+          - Beta 1 用户可直接升级，保留已有挂载和自定义用途。与 5.x 独立安装。
+          - 新建库的显示名与初始类型会写入 GitHub 私有仓库简介。中文名称使用自动生成的仓库地址。连接的应用可读写全部已挂载本机库。逐轮原文记录仍默认关闭。
+          - 这是未签名和未公证的测试版。真实 GitHub 登录、模型执行效果和跨设备实测仍需验证。请先使用测试库。
+          
+          [使用说明](https://github.com/Qiuses/orch-roam/blob/next-6.0.0-beta.2/README.md) · [构建记录](https://github.com/Qiuses/orch-roam/actions/runs/49262455402)
+          NOTES
+          gh release create "$TAG" *.dmg *.exe SHA256SUMS.txt --target "$SOURCE" --prerelease --latest=false --title 'OrchRoam Next 6.0 Beta 2' --notes-file notes.md
+          gh api "repos/$GH_REPO/releases/tags/$TAG" > published.json
+          jq -e --arg sha "$SOURCE" '.draft==false and .prerelease and .target_commitish==$sha and (.assets|length)==4' published.json
+          jq -r '.assets[] | (.digest|sub("^sha256:"; "")) + "  " + .name' published.json > remote.txt
+          sha256sum -c remote.txt
+          jq -r '.html_url, .assets[].browser_download_url' published.json
