@@ -64,7 +64,7 @@ jobs:
         run: |
           DIR="src-tauri/target/$TARGET/release"
           mkdir -p staging
-          OUT="staging/OrchRoam-Next_6.0.0-beta.1_$SUFFIX"
+          OUT="staging/OrchRoam-Next_6.0.0-beta.2_$SUFFIX"
           if [[ "$BUNDLE" == dmg ]]; then
             cp "$DIR"/bundle/dmg/*.dmg "$OUT"
             hdiutil verify "$OUT"

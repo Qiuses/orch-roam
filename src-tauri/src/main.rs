@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agent;
 mod github;
+mod guide;
 mod key;
 mod links;
 mod store;
@@ -60,6 +61,8 @@ fn status(home: &Path) -> R<Value> {
     for repo in &cfg.repos {
         let dir = repo_dir(home, &user, repo.id);
         let mut row = serde_json::to_value(repo).map_err(err)?;
+        row["preset"] = json!(guide::is_preset(&repo.purpose));
+        row["opened"] = json!(dir.join("opened.json").is_file());
         row["info"] = detail(&dir).unwrap_or_else(|e| json!({"error":e,"conflicts":[]}));
         repos.push(row)
     }
@@ -152,12 +155,13 @@ fn login(home: &Path, action: &str) -> R<Value> {
     let cfg = settings(home, &user)?;
     Ok(refresh(&cfg))
 }
-fn purpose(v: &Value) -> R<String> {
-    let p = agent::field(v, "purpose")?.trim();
-    if p.is_empty() || p.chars().count() > 500 {
-        return Err("请用 1 至 500 个字描述库的用途".into());
+fn new_role(cfg: &Settings, v: &Value) -> R<bool> {
+    let has_core = cfg.repos.iter().any(|r| r.core);
+    let core = v["core"].as_bool().unwrap_or(!has_core);
+    if core && has_core {
+        return Err("已有核心身份。可以先作为项目加入，再到库设置中切换。".into());
     }
-    Ok(p.into())
+    Ok(core)
 }
 fn dispatch(home: &Path, a: &str, v: Value) -> R<Value> {
     let f = |k: &str| agent::field(&v, k);
@@ -216,35 +220,46 @@ fn dispatch(home: &Path, a: &str, v: Value) -> R<Value> {
         }
         "list" => return serde_json::to_value(github::list(&token(&user)?)?).map_err(err),
         "mount" | "create" => {
-            let p = purpose(&v)?;
+            let core = new_role(&cfg, &v)?;
+            if a == "create" {
+                guide::name(f("name")?, core)?;
+            }
             let t = token(&user)?;
             let mut repo = if a == "create" {
-                github::create(&t, f("name")?.trim())?
+                github::create(&t, f("name")?, core)?
             } else {
                 github::repo(&t, id)?
             };
             if cfg.repo(repo.id).is_ok() {
                 return Err("该库已挂载".into());
             }
-            repo.purpose = p;
-            repo.core = v["core"] == true;
+            repo.core = core;
+            repo.purpose = guide::preset(core).to_owned();
             let dir = repo_dir(home, &user, repo.id);
-            sync::run(
-                &dir,
-                &Github {
-                    token: &t,
-                    repo: &repo,
-                },
-                "pull",
-            )
-            .map_err(|e| format!("{} 已存在，挂载未完成。请从已有库重试。{e}", repo.name))?;
+            let server = Github {
+                token: &t,
+                repo: &repo,
+            };
+            let mut mounted = sync::run(&dir, &server, "pull");
+            // GitHub may still be initializing the default branch. Never POST the creation twice.
+            if a == "create" {
+                for seconds in [1, 2, 4] {
+                    if !matches!(&mounted,Err(e) if e.contains("409")||e.contains("未找到 GitHub"))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(seconds));
+                    mounted = sync::run(&dir, &server, "pull");
+                }
+            }
+            mounted
+                .map_err(|e| format!("{} 已存在，挂载未完成。请从已有库重试。{e}", repo.name))?;
             let new_id = repo.id;
             update(home, &user, |s| {
-                if repo.core {
-                    for r in &mut s.repos {
-                        r.core = false
-                    }
+                if s.repo(new_id).is_ok() {
+                    return Err("该库已挂载".into());
                 }
+                new_role(s, &json!({"core":core}))?;
                 s.repos.push(repo);
                 Ok(())
             })?;
@@ -298,17 +313,9 @@ fn dispatch(home: &Path, a: &str, v: Value) -> R<Value> {
     let repo = cfg.repo(id)?;
     match a {
         "edit" => {
-            let p = purpose(&v)?;
+            let core = v["core"].as_bool().unwrap_or(repo.core);
             update(home, &user, |s| {
-                for r in &mut s.repos {
-                    if r.id == id {
-                        r.purpose = p.clone();
-                        r.core = v["core"] == true
-                    } else if v["core"] == true {
-                        r.core = false
-                    }
-                }
-                Ok(())
+                guide::setup(s, id, core, v["purpose"].as_str().unwrap_or(""))
             })?;
             warn()
         }

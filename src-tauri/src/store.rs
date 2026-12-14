@@ -89,6 +89,8 @@ pub struct User {
 pub struct Repo {
     pub id: u64,
     pub name: String,
+    #[serde(default)]
+    pub display: String,
     pub branch: String,
     pub purpose: String,
     pub core: bool,
@@ -124,7 +126,13 @@ pub fn active(home: &Path) -> R<User> {
         .ok_or_else(|| "请在 OrchRoam Next 登录".into())
 }
 pub fn settings(home: &Path, user: &User) -> R<Settings> {
-    load_or(&account(home, user).join("settings.json"))
+    let mut s: Settings = load_or(&account(home, user).join("settings.json"))?;
+    for r in &mut s.repos {
+        if crate::guide::is_preset(&r.purpose) {
+            r.purpose = crate::guide::preset(r.core).to_owned()
+        }
+    }
+    Ok(s)
 }
 pub fn update(home: &Path, user: &User, fnc: impl FnOnce(&mut Settings) -> R<()>) -> R<()> {
     let _guard = lock(home)?;

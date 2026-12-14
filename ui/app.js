@@ -42,7 +42,7 @@ function modal(name,body,buttons='',wide=false){
 }
 function showLogin(){
  app.innerHTML=`<div class="login"><section class="art">${brand}<h1>带上你的记忆，<br><span>从任何地方继续。</span></h1></section>
- <section class="stack loginBox"><div class="caps">ORCHROAM NEXT　 /　 6.0 BETA 1</div>
+ <section class="stack loginBox"><div class="caps">ORCHROAM NEXT　 /　 6.0 BETA 2</div>
  ${device?`<h1>在 GitHub 完成授权</h1><p>复制下方代码，在 GitHub 设备登录页输入。完成授权后，这里会自动打开。</p><div class="device">${e(device.code)}</div>${button('authorize','复制代码并打开 GitHub','arrow','primary')}<p id="wait" class="tiny">正在等待授权…</p>${button('cancel','取消登录','','ghost')}`:
  `<h1>${state.user?'重新授权 GitHub':'打开你的工作空间'}</h1><p>用私有仓库保存身份和项目。Agent 在本机读写，何时同步由你决定。</p>${button('login','使用 GitHub 登录','arrow','primary')}
  <p class="tiny">GitHub 将请求 repo 权限。授权保存在系统凭据中，重启后可继续使用。只会同步你选择挂载的库。</p>${state.user?button('cancel','返回工作空间','','ghost'):''}`}
@@ -57,25 +57,62 @@ function nav(){
  const c=state.repos.reduce((n,r)=>n+r.info.conflicts.length+(r.info.dirty||0),0)
  return `<aside>${brand}<nav>${Object.entries(pages).map(([k,v])=>`<button class="nav ${page===k?'selected':''}" data-act="nav" data-id="${k}">${icon(k)}${v}${k==='sync'&&c?'<span class="pill amber">'+c+'</span>':''}</button>`).join('')}</nav>
  <div class="caps spread">已挂载 · ${state.repos.length}${button('mount','添加','plus','ghost small')}</div>
- <div class="sidelist">${state.repos.map(r=>`<button class="nav ${page==='folder'&&r.id===selected?'selected':''}" data-act="files" data-id="${r.id}">${icon(r.core?'core':'folder')}<span class="ellipsis" title="${e(r.name)}">${e(r.name.split('/').pop())}</span></button>`).join('')}</div>
+ <div class="sidelist">${state.repos.map(r=>`<button class="nav ${page==='folder'&&r.id===selected?'selected':''}" data-act="files" data-id="${r.id}">${icon(r.core?'core':'folder')}<span class="ellipsis" title="${e(r.name)}">${e(display(r))}</span></button>`).join('')}</div>
  <div class="account row"><span class="badge">${e(state.user.login[0].toUpperCase())}</span><div class="grow"><div class="ellipsis">@${e(state.user.login)}</div><div class="muted tiny">${state.auth?'已保存登录':'本地模式'}</div></div>${button('leave','退出','','small ghost')}</div></aside>`
 }
 const empty=()=>`<div class="blank center">${icon('folder')}<h3>还没有挂载库</h3><p>选择一个已有的 GitHub 私有仓库，或从空白开始。</p>${button('mount','添加库','plus')}</div>`
+const display=r=>r.display||r.name.split('/').pop()
+const libraryName=r=>r.display?r.display+' · '+r.name:r.name
+const typeName=core=>core?'核心身份':'项目工作区'
+const summary=core=>core?'让 AI 记住你在意的事和习惯的合作方式。':'让 AI 接着上次的进度，帮你把一件事做下去。'
+const hasCore=()=>state.repos.some(r=>r.core)
+let firstCore=true,skipWelcome=false,chosen='',firstNames=['','我的身份']
+function steps(n){
+ return '<div class="steps">'+['建一个库','连接 AI','开始对话'].map((t,i)=>`<span class="${n===i?'current':n>i?'done':''}"><i>${n>i?icon('check'):i+1}</i>${t}</span>`).join('')+'</div>'
+}
+function newName(core,value,id="name"){
+ return `<label for="${id}">${core?'身份库名称':'项目名称'}</label>
+ <input id="${id}" type="text" autocomplete="off" maxlength="80" placeholder="${core?'比如，我的身份':'比如，第一本小说'}" value="${e(value)}">
+ <p class="tiny hint">支持中文。会在 @${e(state.user.login)} 下新建私有仓库，名称和类型写入仓库简介。</p>`
+}
+function welcome(){
+ app.innerHTML=`<main class="welcome"><div class="welcomeTop spread">${brand}<div class="row muted tiny">@${e(state.user.login)}${button('leave','退出','','small ghost')}</div></div>
+ <section class="welcomeSheet">
+ <div class="scene"><div class="caps">ORCHROAM NEXT　/　BETA 2</div><h1>给你的第一个库<br>起个名字。</h1><p>先选一个就好。<br>剩下的，边聊边完善。</p></div>
+ <div class="setup">${steps(0)}
+ <div class="pick">${[true,false].map(core=>`<button data-act="kind" data-id="${core?'core':'project'}" aria-pressed="${firstCore===core}" class="${firstCore===core?'chosen':''}">${icon(core?'core':'folder')}${typeName(core)}</button>`).join('')}</div>
+ <div class="example"><b>${firstCore?'从你自己开始':'从一件事开始'}</b><p>${summary(firstCore)}</p><span>你可以直接说「${firstCore?'我喜欢先听结论，再看细节。':'我想写一本书，今天先定个方向。'}」</span></div>
+ ${newName(firstCore,firstNames[Number(firstCore)])}
+ ${button('firstCreate','创建'+(firstCore?'身份库':'项目'),'arrow','primary')}
+ ${button('mountTab','已有 GitHub 仓库？从这里导入','','ghost')}
+ </div></section><div class="welcomeBottom">${button('skip','稍后设置，进入工作空间','','small ghost')}</div></main>`
+}
 function guide(){
- const hasCore=state.repos.find(x=>x.core),project=state.repos.find(x=>!x.core)
- return `<div class="guide"><div class="spread"><h2>从这里开始</h2>${button('hide','收起指引','','small ghost')}</div><div class="tiles">
- ${[[hasCore,'创建核心身份','让 AI 了解你的背景、偏好和协作方式。','core'],[project,'建立项目工作区','用独立的库记录项目进度和相关资料。','project'],[null,'同步到其他设备','一键合并本机与云端。分歧会保留双方原件。','nav']].map(([r,h,p,a],i)=>`<div class="tile"><span class="num">0${i+1}</span><h3>${h}</h3><p>${p}</p>${r?mini('prompt','复制引导词','copy',r.id):i===2?mini(a,'打开同步中心','arrow','sync'):mini(a,'开始创建','plus')}</div>`).join('')}</div></div>`
+ const r=repo(selected)||state.repos[0]
+ if(!r)return ''
+ let label='连接你常用的 AI',tip='只需配置一次，就能让 AI 在本机整理「'+display(r)+'」。',action=button('begin','选择应用','agent','primary',r.id)
+ if(state.settings.hosts.length){
+   label='在 AI 对话里打开「'+display(r)+'」'
+   tip='复制开场白，在已接入的应用中发送。直接说你想做什么，AI 会接着整理。'
+   action=button('prompt','复制开场白','copy','primary',r.id)
+   if(r.opened){
+     label='AI 已打开过「'+display(r)+'」'
+     tip=r.info.dirty?'本机有新内容。同步后，其他设备才能看到这些变化。':'可以继续聊天。想看看 AI 写了什么，打开文件就能核对。'
+     action=r.info.dirty?button('both','立即同步','sync','primary',r.id):button('files','查看文件','folder','primary',r.id)
+   }
+ }
+ return `<div class="guide"><div class="spread"><div class="caps">下一步</div>${button('hide','收起指引','','small ghost')}</div><div class="spread"><div class="grow"><h2 class="ellipsis">${e(label)}</h2><p>${e(tip)}</p></div>${action}</div></div>`
 }
 function home(){
- return title('工作空间','选择一个库，让 Agent 从上次停下的地方继续。',button('refresh','刷新','sync')+button('mount','添加库','plus','primary'))+
+ return title('工作空间','在对话里积累，在这里查看和同步。',button('refresh','刷新','sync')+button('mount',hasCore()?'新建项目':'新建库','plus','primary'))+
  (!state.settings.onboarded?guide():'')+
- `<div class="spread section"><h2>我的库 <span class="tiny muted">${state.repos.length}</span></h2><div class="row">${state.settings.onboarded?mini('guide','使用指引',''):''}${state.repos.length?mini('all','全部同步','sync'):''}</div></div>`+
- (state.repos.length?`<div class="grid">${state.repos.map(r=>`<article class="card"><div class="row"><div class="icon ${r.core?'core':''}">${icon(r.core?'core':'folder')}</div><div class="grow"><h2 class="ellipsis" title="${e(r.name)}">${e(r.name)}</h2><div class="muted tiny">${r.core?'核心身份':'项目工作区'} · ${r.info.count??'—'} 个文件</div></div>${button('edit','设置','settings','ghost small',r.id)}</div>
- <p>${e(r.purpose)}</p>
+ `<div class="spread section"><h2>我的库 <span class="tiny muted">${state.repos.length}</span></h2><div class="row">${state.settings.onboarded?mini('guide','使用指引',''):''}${mini('mountTab','使用已有库','folder')}${state.repos.length?mini('all','全部同步','sync'):''}</div></div>`+
+ (state.repos.length?`<div class="grid">${state.repos.map(r=>`<article class="card"><div class="row"><div class="icon ${r.core?'core':''}">${icon(r.core?'core':'folder')}</div><div class="grow"><h2 class="ellipsis" title="${e(r.name)}">${e(display(r))}</h2><div class="muted tiny">${typeName(r.core)} · ${r.info.count??'—'} 个文件</div></div>${button('edit','设置','settings','ghost small',r.id)}</div>
+ <p>${e(r.preset?summary(r.core):r.purpose)}</p>
  <div class="spread wrap">${statusPill(r)}<span class="muted tiny">上次校验　${time(r.info.checked)}</span></div>
  ${r.info.error?'<p class="danger">'+e(r.info.error)+'</p>':''}${receipt(r)}
- <div class="bottom spread wrap"><div class="row">${mini('files','文件','folder',r.id)}${mini('prompt','启用词','copy',r.id)}</div>${button('both','立即同步','sync','primary small',r.id)}</div></article>`).join('')}</div>`:empty())+
- (!state.settings.hosts.length?`<div class="panel spread section"><div><h3>让 Agent 访问本地库</h3><p>按需连接 Codex、WorkBuddy、Antigravity 或 Claude Desktop。</p></div>${button('nav','去接入','agent','','agent')}</div>`:'')
+ <div class="bottom spread wrap"><div class="row">${mini('files','文件','folder',r.id)}${state.settings.hosts.length?mini('prompt','复制开场白','copy',r.id):mini('begin','连接 AI','agent',r.id)}</div>${button('both','立即同步','sync','primary small',r.id)}</div></article>`).join('')}</div>`:empty())+
+ (state.repos.length&&!hasCore()?`<div class="panel spread section"><div><h3>让 AI 了解你</h3><p>需要单独保留个人偏好时，再添加核心身份。</p></div>${button('core','添加身份','plus')}</div>`:'')
 }
 function receipt(r){const x=results[r.id];return x?`<div class="result ${x.fail?'fail':''}">${e(x.text)}</div>`:''}
 function switchBtn(key,on){return button('toggle',on?'已开启 · 关闭':'开启',on?'check':'',on?'small primary':'small',key)}
@@ -83,7 +120,7 @@ function syncPage(){
  return title('同步中心','双向同步按文件合并。双方修改同一文件时，会保留共同原件和两个版本。',button('refresh','刷新','sync')+(state.repos.length?button('all','全部同步','sync','primary'):''))+
  `<div class="panel spread"><div><h3>定时双向同步</h3><p>应用打开时每 5 分钟检查所有库。检测到本机删除会暂停，等你手动确认。</p></div>${switchBtn('auto',state.settings.auto)}</div>
  <div class="section spread"><h2>各库状态</h2><span class="muted tiny">版本采用 GitHub 提交号</span></div>`+
- (state.repos.length?state.repos.map(r=>`<div class="panel stack"><div class="spread wrap"><div class="grow"><h3 class="ellipsis">${e(r.name)}</h3><p>上次校验 ${time(r.info.checked)}　·　<code>${short(r.info.head)}</code>　${e(r.branch)}</p></div>${statusPill(r)}</div>
+ (state.repos.length?state.repos.map(r=>`<div class="panel stack"><div class="spread wrap"><div class="grow"><h3 class="ellipsis">${e(libraryName(r))}</h3><p>上次校验 ${time(r.info.checked)}　·　<code>${short(r.info.head)}</code>　${e(r.branch)}</p></div>${statusPill(r)}</div>
  ${r.info.error?'<p class="danger">'+e(r.info.error)+'</p>':''}
  <div class="spread wrap"><div class="row">${mini('files','核对文件','folder',r.id)}${mini('folder','本机目录','',r.id)}</div><div class="row">${mini('pull','仅下载','down',r.id)}${mini('push','仅上传','up',r.id)}${button('both','立即同步','sync','small primary',r.id)}</div></div>
  ${receipt(r)}
@@ -100,7 +137,7 @@ function agentPage(){
  <div class="panel spread"><div><h3>账户与授权</h3><p>重新授权不会清空工作副本。</p></div><div class="row">${mini('login','重新授权','')}${mini('leave','退出登录','logout')}</div></div>`
 }
 
-function options(list,id){return list.map(r=>`<option value="${r.id}" ${r.id===id?'selected':''}>${e(r.name)}</option>`).join('')}
+function options(list,id){return list.map(r=>`<option value="${r.id}" ${r.id===id?'selected':''}>${e(libraryName(r))}</option>`).join('')}
 function filesPage(){
  if(!state.repos.length)return title('文件浏览','本机与 GitHub 私有仓库')+empty()
  return title('文件浏览','并排核对本机和云端的文件内容。',`<select id="repoSel" aria-label="切换库">${options(state.repos,selected)}</select>`+button('folder','本机目录','folder','',selected)+button('both','同步','sync','primary',selected))+
@@ -156,6 +193,7 @@ async function loadTree(refresh){
 }
 async function render(refreshCloud=false){
  if(!state.user||device){showLogin();return}
+ if(!state.repos.length&&page==='home'&&state.auth&&!skipWelcome){welcome();return}
  if(!repo(selected)){selected=state.repos[0]?.id;file=''}
  const scroll=$('main')?.scrollTop||0
  app.innerHTML=`<div class="shell">${nav()}<main><div>${state.auth?'':'<div class="alert spread">仅能使用本机副本，系统凭据不可用。'+mini('login','重新授权','')+'</div>'}${({home,agent:agentPage,sync:syncPage,folder:filesPage})[page]()}</div></main></div>`
@@ -165,42 +203,97 @@ async function render(refreshCloud=false){
 async function refresh(remote=false){
  const old=state.user?.id
  state=await api('status')
- if(old!==state.user?.id){page='home';selected=null;file='';results={};items=[];tree={};autoAt=Date.now()}
+ if(old!==state.user?.id){page='home';selected=null;file='';results={};items=[];tree={};autoAt=Date.now();firstNames=['','我的身份'];firstCore=true;skipWelcome=false;chosen='';mountDraft={}}
  await render(remote)
 }
-function editor(r,kind,core){
- const editing=Boolean(r)
- const purpose=r?.purpose??(core?'了解我，持续维护我的背景、偏好和协作方式。':'记录项目目标、资料、关键决定和下一步。')
- mountDraft={kind,core,id:r?.id}
- modal(editing?'库设置':core?'添加核心身份':'添加库',`
- ${editing?'<p class="intro">'+e(r.name)+'</p>':'<div class="tabs">'+button('createTab','新建私有库','',kind==='create'?'selected':'')+button('mountTab','挂载已有库','',kind==='mount'?'selected':'')+'</div>'}
- ${editing?'':kind==='create'?'<label for="name">GitHub 仓库名</label><input id="name" maxlength="90" placeholder="例如 my-workspace" autocomplete="off">':'<label for="existing">可写的 GitHub 私有库</label><select id="existing"><option value="">正在读取…</option></select>'}
- <label for="role">用途类型</label><select id="role"><option value="core" ${core?'selected':''}>核心身份</option><option value="project" ${!core?'selected':''}>项目工作区</option></select>
- <label for="purpose">告诉 AI，这个库用来做什么</label><textarea id="purpose" maxlength="500">${e(purpose)}</textarea>
- <p class="tiny">用途说明保存在本机。仅一个核心身份，切换后原身份库保留为项目。建议使用专用资料库。</p>`,
- (editing?button('detach','卸载','','danger',r.id)+button('folder','本机目录','folder','',r.id):'')+button('save',editing?'保存':kind==='create'?'创建并挂载':'挂载','','primary'))
+function newLibrary(core){
+ const kind=hasCore()?false:core
+ mountDraft={kind:'create',core:kind}
+ const tabs=hasCore()?'':`<div class="tabs">${button('core','核心身份','core',kind?'selected':'')}${button('project','项目工作区','folder',kind?'':'selected')}</div>`
+ modal('新建'+typeName(kind),tabs+'<p class="intro">'+summary(kind)+'用途已预设，内容交给 AI 在对话中完善。</p>'+newName(kind,kind?'我的身份':'','libraryName'),
+ button('mountTab','使用已有库')+button('save','创建并使用','plus','primary'))
+ $('#libraryName').focus();$('#libraryName').select()
+}
+function roleSelect(core){
+ return `<label for="role">用途</label><select id="role"><option value="core" ${core?'selected':''}>核心身份</option><option value="project" ${!core?'selected':''}>项目工作区</option></select><p class="tiny hint" id="roleNote"></p>`
+}
+function roleNote(){
+ const core=$('#role').value==='core'
+ const previous=state.repos.find(r=>r.core&&r.id!==mountDraft.id)
+ $('#roleNote').textContent=core&&previous?'保存后「'+display(previous)+'」将成为项目工作区。':summary(core)
+}
+function editLibrary(r){
+ mountDraft={kind:'edit',id:r.id}
+ modal('库设置',`<p class="intro">${e(libraryName(r))}</p>${roleSelect(r.core)}
+ <details class="custom"><summary>高级 · 补充给 AI 的说明</summary>
+ <textarea id="purpose" aria-label="给 AI 的补充说明" maxlength="500" placeholder="留空就使用内置引导">${e(r.preset?'':r.purpose)}</textarea>
+ <p class="tiny">仅应用于本机。留空即可恢复通用引导。</p></details>`,
+ button('detach','卸载','','danger',r.id)+button('folder','本机目录','folder','',r.id)+button('save','保存','','primary'))
+ roleNote()
+}
+function suggestRole(){
+ const r=items.find(i=>i.id===Number($('#existing').value))
+ $('#role').value=!hasCore()&&(r?.display?r.core:mountDraft.core)?'core':'project'
+ roleNote()
+
 }
 async function existing(){
- editor(null,'mount',mountDraft.core)
+ const core=dialog.open&&mountDraft.kind==='create'?mountDraft.core:!!$('.welcome')&&firstCore
+ mountDraft={kind:'mount',core:!!core}
+ modal('使用已有库',`<p class="intro">选择一个可以写入的 GitHub 私有仓库，下载到本机继续使用。</p>
+ <label for="existing">私有仓库</label><select id="existing"><option value="">正在读取…</option></select>
+ ${hasCore()?'<p class="tiny hint" id="roleNote"></p>':roleSelect(core)}`,
+ button('mount','新建库')+button('save','加入工作空间','','primary'))
  const el=$('#existing')
  items=(await api('list')).filter(r=>!repo(r.id))
- el.innerHTML=items.length?options(items):'<option value="">没有可挂载的库</option>'
+ el.innerHTML=items.length?options(items):'<option value="">没有可加入的私有库</option>'
+ if(hasCore())$('#roleNote').textContent='当前核心身份会保留。新加入的库作为项目使用，可在设置里切换。'
+ else suggestRole()
 }
 async function change(action,data,msg){
- const r=await api(action,data)
- if(r.id)selected=r.id
+ const result=await api(action,data)
+ if(result.id)selected=result.id
  dialog.close()
  await refresh()
- if(r.warning)notice(r.warning,true)
+ if(result.warning)notice(result.warning,true)
  else if(msg)notice(msg)
- return r
+ return result
 }
+// The name and optional notes never become instructions in the clipboard.
 function promptText(r){
- return '$roam-'+r.id+' 请启用我的「'+r.name+'」。'+(r.core?'与我聊聊，逐步了解我的背景、偏好和协作方式，帮我建立并持续维护核心身份。':'帮我梳理项目目标、已有资料和下一步，随着工作推进持续整理这个项目。')
+ return '请用 OrchRoam 打开我的'+typeName(r.core)+'（库号 '+r.id+'），从这次对话开始。'
 }
-function explain(r){
- modal('已挂载 · '+r.name,'<p class="intro">先在「Agent 接入」连接你的应用并重启，在新会话中发送以下内容。支持 Skill 的应用也可以直接选择对应技能。</p><textarea readonly>'+e(promptText(r))+'</textarea>',button('goAgent','接入 Agent')+button('prompt','复制启用词','copy','primary',r.id))
+function explain(r,warning='',copied=false){
+ const connected=state.settings.hosts
+ const banner=warning?'<p class="alert">'+e(warning)+'</p>':''
+ const heading='「'+display(r)+'」已就绪'
+ if(!connected.length){
+   chosen=hosts[chosen]?chosen:'codex'
+   modal(heading,banner+steps(1)+`<h3>你平时在哪个应用里聊天？</h3><div class="apps">${Object.entries(hosts).map(([k,name])=>button('choose',name,k===chosen?'check':'agent',k===chosen?'chosen':'',k)).join('')}</div>
+   <p>连接会写入所选应用的配置，允许它读写所有已挂载的本机库。不会提供 GitHub 密钥，也不会开启逐轮记录。</p>`,
+   button('close','稍后再说')+button('quickLink','连接并复制开场白','copy','primary',r.id))
+   return
+ }
+ const labels=connected.map(h=>hosts[h]).join('、')
+ modal(heading,banner+steps(2)+`<h3>${copied?'已复制，去 AI 对话里粘贴':'发送这句开场白'}</h3>
+ <p class="intro">首次连接请重启 ${e(labels)}，按提示信任服务。在新对话里发送这句话，也可以直接加上自己的需求。</p>
+ <div class="phrase">${e(promptText(r))}</div>
+ <p class="intro">${r.core?'例如「我希望你回答时先给结论。」':'例如「帮我梳理这个项目，先从今天能做的事开始。」'}</p>
+ <p class="tiny">回到工作空间可以查看文件。需要上传时，点击「立即同步」。</p>`,
+ button('goAgent','管理接入')+button('prompt',copied?'再次复制':'复制开场白','copy',copied?'':'primary',r.id)+(copied?button('close','完成','check','primary'):''))
 }
+async function createOrMount(kind,data){
+ if(kind==='create'&&!data.name.trim())throw Error('请先给库起个名字。')
+ try{
+   const x=await change(kind,data)
+   if(x.id)explain(repo(x.id),x.warning)
+ }catch(error){
+   if(kind!=='create'||!String(error).includes('名字可能已被使用'))throw error
+   modal('这个名字可能已被使用','<p class="intro">如已在其他设备创建「'+e(data.name)+'」，直接从 GitHub 加入即可。已有内容会保留。</p>',button('rename','换个名字')+button('mountTab','使用已有库','folder','primary'))
+   mountDraft={kind:'create',core:data.core}
+ }
+}
+
 let follow
 function confirmAction(h,p,label,fn){
  follow=fn
@@ -263,19 +356,31 @@ async function act(a,k){
  case 'folder':return api('folder',{id})
  case 'close':dialog.close();return
  case 'accept':dialog.close();return follow()
- case 'mount':case 'project':case 'core':return editor(null,'create',a==='core')
- case 'createTab':return editor(null,'create',mountDraft.core)
+ case 'skip':skipWelcome=true;return render()
+ case 'kind':firstCore=k==='core';return welcome()
+ case 'firstCreate':return createOrMount('create',{name:$('#name').value.trim(),core:firstCore})
+ case 'mount':case 'project':case 'core':return newLibrary(a==='core'||(a==='mount'&&!hasCore()&&!state.repos.length))
  case 'mountTab':return existing()
- case 'edit':return editor(r,'edit',r.core)
+ case 'rename':if($('.welcome')){dialog.close();$('#name').select();return}return newLibrary(mountDraft.core)
+ case 'edit':return editLibrary(r)
+ case 'begin':selected=id;return explain(r)
+ case 'choose':chosen=k;return explain(repo(selected))
+ case 'quickLink':{
+   await change('host',{host:chosen,on:true})
+   let warning=''
+   try{await api('copy',{text:promptText(r)})}catch{warning='已连接，自动复制失败。可手动选择下方文字。'}
+   return explain(r,warning,!warning)
+ }
  case 'save':{
-   const data={core:$('#role').value==='core',purpose:$('#purpose').value,id:mountDraft.id}
-   if(mountDraft.kind==='create')data.name=$('#name').value
-   if(mountDraft.kind==='mount'){data.id=Number($('#existing').value);if(!data.id)throw Error('请先选择已有仓库')}
-   const resp=await change(mountDraft.kind,data,'已保存')
-   if(resp.id)explain(repo(resp.id));return
+   const kind=mountDraft.kind
+   if(kind==='edit')return change('edit',{id:mountDraft.id,core:$('#role').value==='core',purpose:$('#purpose').value},'已保存')
+   if(kind==='create')return createOrMount('create',{name:$('#libraryName').value.trim(),core:mountDraft.core})
+   const target=Number($('#existing').value)
+   if(!target)throw Error('请先选择已有仓库')
+   return createOrMount('mount',{id:target,core:$('#role')?.value==='core'})
  }
  case 'detach':return confirmAction('卸载 '+r.name,'Agent 将不再访问此库，云端和本机副本都会保留。','卸载',()=>change('unmount',{id},'已卸载'))
- case 'prompt':await api('copy',{text:promptText(r)});dialog.close();notice('已复制。请在接入的应用中发送启用词。');return
+ case 'prompt':await api('copy',{text:promptText(r)});dialog.close();notice('已复制。请在接入的 AI 应用里粘贴发送。');return
  case 'hide':case 'guide':return change('config',{key:'onboarded',on:a==='hide'})
  case 'connect':return confirmAction('连接 '+hosts[k],'将写入此应用的 MCP 配置'+(k==='claude'?'':'和独立技能')+'。它可通过工具读写你已挂载的全部本机库，不会获得 GitHub 密钥。','允许连接',()=>change('host',{host:k,on:true},'已配置，请重启应用并确认信任。'))
  case 'disconnect':return change('host',{host:k,on:false},'已断开，请重启对应应用。')
@@ -322,11 +427,19 @@ document.addEventListener('click',ev=>{
  const el=ev.target.closest('button[data-act]')
  if(el)task(()=>act(el.dataset.act,el.dataset.id),el)
 })
-document.addEventListener('input',ev=>{if(ev.target.id==='search')drawTree(ev.target.value)})
+document.addEventListener('input',ev=>{if(ev.target.id==='search')drawTree(ev.target.value);if(ev.target.id==='name'&&!dialog.open)firstNames[Number(firstCore)]=ev.target.value})
 document.addEventListener('change',ev=>{
  if(ev.target.id==='repoSel')task(()=>act('files',ev.target.value))
  if(ev.target.id==='choice'&&$('#merged'))$('#merged').hidden=ev.target.value!=='merge'
- if(ev.target.id==='role')mountDraft.core=ev.target.value==='core'
+ if(ev.target.id==='role')roleNote()
+ if(ev.target.id==='existing'&&$('#role'))suggestRole()
+})
+document.addEventListener('keydown',ev=>{
+ if(ev.key==='Enter'&&!ev.isComposing&&['name','libraryName'].includes(ev.target.id)){
+   ev.preventDefault()
+   const el=dialog.open?dialog.querySelector('[data-act="save"]'):document.querySelector('[data-act="firstCreate"]')
+   if(el)el.click()
+ }
 })
 dialog.addEventListener('cancel',ev=>{if(busy)ev.preventDefault()})
 setInterval(()=>{
@@ -348,5 +461,5 @@ setInterval(()=>{
     task(async()=>{await refresh();if(state.settings?.auto)await syncAll(state.repos.map(r=>r.id),'both',false,true)})
  }
 },1000)
-window.addEventListener('focus',()=>{if(!busy&&state.user&&!device&&!dialog.open&&page!=='folder')task(()=>refresh())})
+window.addEventListener('focus',()=>{if(!busy&&state.user&&!device&&!dialog.open&&page!=='folder'&&!$('.welcome'))task(()=>refresh())})
 task(()=>refresh())

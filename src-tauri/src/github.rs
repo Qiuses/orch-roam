@@ -91,12 +91,14 @@ fn parse(v: &Value) -> R<Repo> {
     if v["private"] != true || v["archived"] == true || v["permissions"]["push"] == false {
         return Err("请选择有写权限、未归档的私有仓库".into());
     }
+    let (core, display) = crate::guide::metadata(v["description"].as_str().unwrap_or(""));
     Ok(Repo {
         id: v["id"].as_u64().ok_or("未知仓库")?,
         name: name.into(),
         branch: string(v, "default_branch")?.into(),
         purpose: String::new(),
-        core: false,
+        core,
+        display,
     })
 }
 pub fn list(t: &str) -> R<Vec<Repo>> {
@@ -114,30 +116,24 @@ pub fn list(t: &str) -> R<Vec<Repo>> {
 pub fn repo(t: &str, id: u64) -> R<Repo> {
     parse(&get(t, &format!("repositories/{id}"))?)
 }
-pub fn create(t: &str, name: &str) -> R<Repo> {
-    if name.len() > 90
-        || name.is_empty()
-        || name.starts_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
-        return Err("库名请用 1 至 90 个英文字母、数字、短横线、下划线或点，首字符不能是点".into());
-    }
+pub fn create(t: &str, label: &str, core: bool) -> R<Repo> {
+    let (name, description) = crate::guide::name(label, core)?;
     let v = api(
         t,
         "POST",
         "user/repos",
-        json!({"name":name,"private":true,"auto_init":true}),
+        json!({"name":name,"private":true,"auto_init":true,"description":description}),
     )
     .map_err(|e| {
         if e.contains("422") {
-            "库名不可用或已存在，请换名或挂载已有库".into()
+            "这个名字可能已被使用。请换个名字，或选择「使用已有库」。".into()
         } else {
             e
         }
     })?;
-    parse(&v)
+    let mut repo = parse(&v)?;
+    repo.display = label.trim().into();
+    Ok(repo)
 }
 fn enc(s: &str) -> String {
     s.bytes()

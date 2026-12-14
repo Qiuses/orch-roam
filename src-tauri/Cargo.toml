@@ -1,6 +1,6 @@
 [package]
 name = "orchroam-next"
-version = "6.0.0-beta.1"
+version = "6.0.0-beta.2"
 description = "OrchRoam Next"
 authors = ["Qiuses"]
 edition = "2021"
