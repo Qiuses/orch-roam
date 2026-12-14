@@ -61,7 +61,7 @@ let memPitfallsCache = "";
 let memEvolutionsCache = [];
 
 // Create Repo Modal state
-let createRepoChoice = { role: "workspace", template: "engineering" };
+let createRepoRole = "workspace";
 
 // ==================== I18N (中 / EN) ====================
 const I18N = {
@@ -303,6 +303,7 @@ function renderAll() {
     $("receiveModal").classList.add("hidden");
     recovery.dismissed = false;
     recovery.failures.clear();
+    $("firstSteps").classList.add("hidden");
     $("view-login").classList.remove("hidden");
     $("view-app").classList.add("hidden");
     if (durationTimer) clearInterval(durationTimer);
@@ -765,7 +766,7 @@ function renderAccountsAndCapsules(accounts, caps) {
     ? `口令：/orch-core（纯身份）· /orch-all（身份 + 已勾选项目）· ${activeCore.size_human}${activeCore.dirty_count > 0 ? ` · ${activeCore.dirty_count} 待同步` : ""}`
     : "";
   $("coreIdentitySummary").textContent = activeCore
-    ? (activeCore.summary_line || "点击右上角「编辑身份画像」补充你的个人背景与沟通偏好。")
+    ? (activeCore.summary_line || "用 /orch-core 告诉 AI 你希望它记住什么。")
     : "请先挂载一个核心身份库。";
   $("btnEditCoreProfile").onclick = () => {
     if (activeCore) openCapsuleDocEditor(activeCore.slug, activeCore.repo_name);
@@ -783,7 +784,7 @@ function renderAccountsAndCapsules(accounts, caps) {
   const gridItems = [...wsCaps, ...otherCoreCaps];
 
   if (!gridItems.length) {
-    $("dashWorkspacesGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>还没有挂载项目工作区</strong>AI 已帮你在 GitHub 建好项目？点击「挂载已有项目」选择仓库。要从模板开始，请点「新建项目」。</div>`;
+    $("dashWorkspacesGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>还没有挂载项目工作区</strong>点击「新建项目」，只需取个英文名。已有仓库可直接点「挂载已有项目」。</div>`;
     return;
   }
 
@@ -805,7 +806,8 @@ function renderAccountsAndCapsules(accounts, caps) {
         </div>
         <button class="btn btn-secondary btn-sm" data-edit-doc="${escapeHtml(c.slug)}" data-edit-name="${escapeHtml(c.repo_name)}">编辑档案</button>
       </div>
-      <div class="ws-card-summary">${escapeHtml(c.summary_line || "点击「编辑档案」填写项目目标与当前进度")}</div>
+      ${isWs && c.enabled_in_all ? `<button class="btn btn-secondary btn-sm" data-copy-project="${escapeHtml(c.slug)}">复制项目开场白</button>` : ""}
+      <div class="ws-card-summary">${escapeHtml(c.summary_line || "用项目口令开始对话，告诉 AI 你想做什么。")}</div>
       <div class="alias-editor" style="margin-top:0;">
         <span class="alias-prefix">/orch-</span>
         <input type="text" class="alias-input" data-alias-input="${escapeHtml(c.slug)}" value="${escapeHtml(c.skill_alias)}" />
@@ -821,6 +823,8 @@ function renderAccountsAndCapsules(accounts, caps) {
     </div>`;
   }).join("");
 
+  $("dashWorkspacesGrid").querySelectorAll("[data-copy-project]").forEach(btn => btn.onclick = () =>
+    copyText(`请用 my-orchestrator 的 orch_bootstrap_context(mode="workspace", capsule=${JSON.stringify(btn.dataset.copyProject)}) 了解这个项目。按现有进度接着做，目标还不清楚时先问我一个问题。`, null, "已复制，发到已连接的 AI 软件即可开始。"));
   $("dashWorkspacesGrid").querySelectorAll("[data-edit-doc]").forEach((b) => b.addEventListener("click", () => openCapsuleDocEditor(b.dataset.editDoc, b.dataset.editName)));
   $("dashWorkspacesGrid").querySelectorAll("[data-alias-save]").forEach((btn) => btn.addEventListener("click", async () => {
     const slug = btn.dataset.aliasSave;
@@ -2115,66 +2119,85 @@ document.addEventListener("keydown", (e) => {
 // Click backdrop to dismiss non-destructive modals
 ["guideModal", "sessionPreviewModal", "providerMarketModal", "addExtModal", "capsuleDocModal", "createRepoModal", "doctorModal"].forEach((id) => {
   $(id)?.addEventListener("click", (e) => {
+    if (id === "createRepoModal" && $("btnConfirmCreateRepo").disabled) return;
     if (e.target === $(id)) $(id).classList.add("hidden");
   });
 });
 
-// ==================== IN-APP 5-TEMPLATE REPO CREATOR ====================
-const REPO_TEMPLATES = [
-  { role: "core", template: "core", title: "核心身份库（人）", desc: "PROFILE.md + 跨项目长期习惯 + 进化日志，决定 AI 认识你是谁" },
-  { role: "workspace", template: "engineering", title: "工程开发项目", desc: "PROJECT.md + ROADMAP.md + 踩坑录 + 过程记忆，默认工程双脑预设" },
-  { role: "workspace", template: "content", title: "内容创作 / 自媒体", desc: "账号定位 + STYLE_GUIDE 文风规范 + TOPICS 选题库，默认写作预设" },
-  { role: "workspace", template: "research", title: "深度研究 / 学习", desc: "研究课题 + SOURCES 信源笔记 + SYNTHESIS 阶段结论，默认研究预设" },
-  { role: "workspace", template: "blank", title: "通用空白项目", desc: "极简 PROJECT.md + ROADMAP.md + 过程记忆与决策记录" },
-];
+// Creating a personal identity or project never requires writing a prompt.
+function newRepoError(name) {
+  if (!name) return "请输入新仓库名称。";
+  if (!/^[a-z0-9._-]{1,100}$/i.test(name) || !/[a-z0-9]/i.test(name))
+    return "请用英文字母、数字、点、短横线或下划线命名，至少含一个字母或数字。";
+  if (/\.git$|^(orch-roam|orchestrator-template)$/i.test(name)) return "这个名称已保留，请换个名字。";
+  return "";
+}
 
-function openCreateRepoModal(defaultRole, defaultTemplate) {
+function openCreateRepoModal(role) {
   const accs = statusData?.accounts || [];
   if (!accs.length) {
     showToast("请先通过「+ 添加账号」登录至少一个 GitHub 账号", true);
     $("btnOpenAddAccount")?.click();
     return;
   }
-  createRepoChoice = { role: defaultRole, template: defaultTemplate };
-  $("createRepoModalTitle").textContent = defaultRole === "core" ? "新建核心身份库（私有 GitHub 仓库）" : "新建项目工作区（私有 GitHub 仓库）";
-  $("crAccountSelect").innerHTML = accs.map((a) => `<option value="${escapeHtml(a.id)}">@${escapeHtml(a.username)} (${a.auth_type})</option>`).join("");
-  $("crRepoName").value = "";
-  $("crSkillAlias").value = "";
-  renderCreateRepoTemplates();
+  createRepoRole = role;
+  const core = role === "core";
+  $("createRepoModalTitle").textContent = core ? "新建核心身份" : "新建项目工作区";
+  $("crAccountSelect").replaceChildren(...accs.map(a => new Option("@"+a.username, a.id)));
+  const current = statusData.capsules?.find(c => c.is_default)?.account_id;
+  if (accs.some(a => a.id === current)) $("crAccountSelect").value = current;
+  $("crAccountRow").classList.toggle("hidden", accs.length === 1);
+  $("crNameLabel").textContent = (accs.length === 1 ? "@"+accs[0].username+" 的 " : "")+"GitHub 私有库名称";
+  $("crPurpose").textContent = core
+    ? "让 AI 在对话中逐步了解你的偏好。创建后可切换，当前身份保持不变。"
+    : "告诉 AI 你想做什么，它会按项目整理资料和进展。无需先写提示词。";
+  $("crRepoName").value = $("crSkillAlias").value = $("crError").textContent = "";
+  $("crRepoName").placeholder = core ? "例如 Myself" : "例如 Travel-Plan";
+  $("crAdvanced").open = false;
+  $("crTemplateRow").classList.toggle("hidden", core);
+  $("crTemplate").value = "blank";
   $("createRepoModal").classList.remove("hidden");
   $("crRepoName").focus();
 }
 
-function renderCreateRepoTemplates() {
-  $("crTemplateCards").innerHTML = REPO_TEMPLATES.map((t) => `<div class="tpl-card ${createRepoChoice.template === t.template ? "selected" : ""}" data-pick-tpl="${t.template}" data-pick-role="${t.role}">
-    <div class="tpl-card-title">${escapeHtml(t.title)}</div>
-    <div class="tpl-card-desc">${escapeHtml(t.desc)}</div>
-  </div>`).join("");
-  $("crTemplateCards").querySelectorAll("[data-pick-tpl]").forEach((el) => el.addEventListener("click", () => {
-    createRepoChoice = { role: el.dataset.pickRole, template: el.dataset.pickTpl };
-    renderCreateRepoTemplates();
-  }));
-}
-
-$("btnNewCoreRepo")?.addEventListener("click", () => openCreateRepoModal("core", "core"));
-$("btnNewWorkspaceRepo")?.addEventListener("click", () => openCreateRepoModal("workspace", "engineering"));
-$("btnConfirmCreateRepo")?.addEventListener("click", async () => {
+$("btnNewCoreRepo").addEventListener("click", () => openCreateRepoModal("core"));
+$("btnNewWorkspaceRepo").addEventListener("click", () => openCreateRepoModal("workspace"));
+$("dismissFirstSteps").addEventListener("click", () => $("firstSteps").classList.add("hidden"));
+$("copyFirstSteps").addEventListener("click", () => copyText(
+  '请用 my-orchestrator 的 orch_bootstrap_context(mode="core") 了解我的核心身份。通过日常交流逐步完善它，先问我一个最有用的问题。',
+  null, "已复制，发到已连接的 AI 软件即可开始。"));
+$("createFirstProject").addEventListener("click", () => openCreateRepoModal("workspace"));
+$("crRepoName").addEventListener("input", () => $("crError").textContent = "");
+$("crRepoName").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.isComposing) $("btnConfirmCreateRepo").click();
+});
+$("btnConfirmCreateRepo").addEventListener("click", async () => {
   const btn = $("btnConfirmCreateRepo");
   const repoName = $("crRepoName").value.trim();
-  if (!repoName) return showToast("请输入新仓库名称", true);
-  btn.disabled = true; btn.textContent = "创建并初始化模板中...";
+  const error = newRepoError(repoName);
+  if (error) { $("crError").textContent = error; $("crRepoName").focus(); return; }
+  const payload = {
+    accountId: $("crAccountSelect").value, repoName, role: createRepoRole,
+    template: createRepoRole === "core" ? "core" : $("crTemplate").value,
+    skillAlias: $("crSkillAlias").value.trim() || null,
+  };
+  const controls = $("createRepoModal").querySelectorAll("input, select, button");
+  controls.forEach(el => el.disabled = true);
+  btn.textContent = "正在创建并挂载…";
+  $("crError").textContent = "";
   try {
-    const res = await invoke("create_capsule_in_app", {
-      accountId: $("crAccountSelect").value || null,
-      repoName,
-      role: createRepoChoice.role,
-      template: createRepoChoice.template,
-      skillAlias: $("crSkillAlias").value.trim() || null,
-    });
-    showToast(res.message);
+    const res = await invoke("create_capsule_in_app", payload);
     $("createRepoModal").classList.add("hidden");
     await refreshStatus();
-  } catch (e) { showToast(String(e), true); } finally { btn.disabled = false; btn.textContent = "立即创建并挂载"; }
+    switchTab("repos");
+    showToast(res.message);
+  } catch (e) {
+    $("crError").textContent = String(e);
+    await refreshStatus();
+  } finally {
+    controls.forEach(el => el.disabled = false);
+    btn.textContent = "创建并挂载";
+  }
 });
 
 // ==================== ENVIRONMENT DOCTOR ====================
@@ -2466,7 +2489,7 @@ async function loadLoginOAuthRepos(created = null, includeOther = false) {
   const oldRepos = loginOAuth.repos || [];
   const refresh = $("btnRefreshOAuthRepos");
   const create = $("btnCreateRepoFromTpl");
-  $("btnAllOAuthRepos").disabled = refresh.disabled = create.disabled = true;
+  $("btnMountSelectedRepos").disabled = $("btnAllOAuthRepos").disabled = refresh.disabled = create.disabled = true;
   try {
     const resp = await invoke("github_discover_repos", {includeOther});
     const repos = resp.repos || [];
@@ -2483,6 +2506,8 @@ async function loadLoginOAuthRepos(created = null, includeOther = false) {
     }
     loginOAuth.username = resp.username;
     loginOAuth.repos = repos;
+    create.textContent = repos.length ? "新建身份库" : "创建并进入工作台";
+    $("btnMountSelectedRepos").classList.toggle("hidden", !repos.length);
     $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${repos.length} 个仓库）`;
     list.innerHTML = repos.length
       ? repos.map(r => {
@@ -2493,41 +2518,74 @@ async function loadLoginOAuthRepos(created = null, includeOther = false) {
       : '<div class="muted">尚未发现匹配的仓库。可点「显示全部仓库」查找已有项目。</div>';
     repoHint();
   } catch (e) {
+    if (created && owner && !oldRepos.some(r => r.clone_url === created.clone_url))
+      loginOAuth.repos = [...oldRepos, {...created, justCreated:true}];
     repoHint((created ? "新库已创建，请勿重复提交。" : "") + "列表刷新失败，请重试。" + String(e));
-  } finally { $("btnAllOAuthRepos").disabled = refresh.disabled = create.disabled = false; }
+  } finally { $("btnMountSelectedRepos").disabled = $("btnAllOAuthRepos").disabled = refresh.disabled = create.disabled = false; }
 }
 
 $("newRepoNameInput").addEventListener("input", () => repoHint());
 $("btnAllOAuthRepos").addEventListener("click", () => loadLoginOAuthRepos(null, true));
 $("btnRefreshOAuthRepos").addEventListener("click", () => loadLoginOAuthRepos());
+function lockLogin(locked) {
+  $("oauthReposWrap").querySelectorAll("button,input").forEach(el => el.disabled = locked);
+}
+
+async function mountLogin(repoUrls, first = false) {
+  const selectedHosts = Array.from(document.querySelectorAll('input[name="oauthHostSelect"]:checked'), i => i.value);
+  const result = await invoke("mount_capsules", {repoUrls, selectedHosts, githubUser:loginOAuth.username});
+  showToast(result.message);
+  await rememberIfRequested("rememberLogin", loginOAuth.username);
+  await refreshStatus();
+  switchTab("workbench");
+  $("firstSteps").classList.toggle("hidden", !first);
+}
+
+$("newRepoNameInput").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.isComposing) $("btnCreateRepoFromTpl").click();
+});
 $("btnCreateRepoFromTpl").addEventListener("click", async () => {
   const btn = $("btnCreateRepoFromTpl");
   const input = $("newRepoNameInput");
   const repoName = input.value.trim();
-  if (!repoName) { input.focus(); return repoHint("请输入新仓库名称。"); }
-  const existing = (loginOAuth.repos || []).find(r => r.name.toLowerCase() === repoName.toLowerCase());
+  const error = newRepoError(repoName);
+  if (error) { input.focus(); return repoHint(error); }
+  if (!loginOAuth.username) return repoHint("请先刷新列表，确认当前 GitHub 账号。");
+  const existing = loginOAuth.repos.find(r => r.name.toLowerCase() === repoName.toLowerCase());
   if (existing) return repoHint("此账号已有同名仓库。", existing);
-  $("btnAllOAuthRepos").disabled = btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = true;
+  const first = !loginOAuth.repos.length;
+  lockLogin(true);
+  btn.textContent = "正在创建…";
+  repoHint();
   try {
-    const c = await invoke("github_create_repo", {repoName});
+    const c = await invoke("github_create_repo", {repoName, githubUser:loginOAuth.username});
     input.value = "";
-    showToast(`已创建私有库：${c.full_name}`);
-    await loadLoginOAuthRepos(c);
+    if (first) {
+      btn.textContent = "正在挂载…";
+      try { await mountLogin([c.clone_url], true); }
+      catch (e) {
+        await loadLoginOAuthRepos(c);
+        repoHint(`${c.full_name} 已创建。请刷新并挂载已有库，勿重复创建。${e}`);
+      }
+    } else {
+      showToast(`已创建私有库 ${c.full_name}`);
+      await loadLoginOAuthRepos(c);
+    }
   } catch (e) { repoHint(String(e)); }
-  finally { $("btnAllOAuthRepos").disabled = btn.disabled = input.disabled = $("btnRefreshOAuthRepos").disabled = false; }
+  finally {
+    btn.textContent = loginOAuth.repos.length ? "新建身份库" : "创建并进入工作台";
+    lockLogin(false);
+  }
 });
 $("btnMountSelectedRepos").addEventListener("click", async () => {
-  const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked')).map((i) => i.value);
-  const selectedHosts = Array.from(document.querySelectorAll('input[name="oauthHostSelect"]:checked')).map((i) => i.value);
+  const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked'), i => i.value);
   if (!repoUrls.length) return showToast("请至少勾选一个仓库", true);
-  const btn = $("btnMountSelectedRepos"); btn.disabled = true; btn.textContent = "正在挂载...";
-  try {
-    showToast((await invoke("mount_capsules", { repoUrls, selectedHosts, githubUser: loginOAuth.username || null })).message);
-    await rememberIfRequested("rememberLogin", loginOAuth.username);
-    await refreshStatus();
-    switchTab("workbench");
-  }
-  catch (e) { showToast(String(e), true); } finally { btn.disabled = false; btn.textContent = "挂载所选仓库并进入工作台"; }
+  const btn = $("btnMountSelectedRepos");
+  lockLogin(true);
+  btn.textContent = "正在挂载…";
+  try { await mountLogin(repoUrls); }
+  catch (e) { showToast(String(e), true); }
+  finally { lockLogin(false); btn.textContent = "挂载所选仓库并进入工作台"; }
 });
 
 $("btnToggleToken").addEventListener("click", () => { const i = $("tokenInput"); i.type = i.type === "password" ? "text" : "password"; $("btnToggleToken").textContent = i.type === "password" ? "明文" : "隐藏"; });

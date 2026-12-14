@@ -1,6 +1,7 @@
 mod habits;
 use crate::sync_guard::{digest, snapshot, Snapshot};
 use crate::roam_ops::parse_repo_name;
+use crate::orchestration::{self, CapsuleMeta};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -612,7 +613,8 @@ fn parse_repo_page(arr: &[Value], include_other: bool) -> Vec<DiscoveredRepo> {
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect())
             .unwrap_or_default();
 
-        let is_orch = lower == "orchestrator"
+        let is_orch = (item["private"] == true && item["description"] == CAPSULE_DESCRIPTION)
+            || lower == "orchestrator"
             || lower.contains("orchestrator")
             || lower.starts_with("orch-")
             || lower.starts_with("orch_")
@@ -664,39 +666,71 @@ fn create_error(body: &str) -> String {
     }
 }
 
-/// One-click create a brand-new private Orchestrator repo directly from Qiuses/orchestrator-template!
-pub fn create_capsule_from_template(token: &str, repo_name: &str) -> Result<DiscoveredRepo, String> {
-    let clean_name = repo_name.trim();
-    if clean_name.is_empty() {
-        return Err("仓库名称不能为空".to_string());
+const CAPSULE_DESCRIPTION: &str = "Private Personal Agent Orchestrator capsule created via OrchRoam";
+
+pub fn validate_new_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("仓库名称不能为空".into());
     }
-    let body = json!({
-        "name": clean_name,
-        "description": "Private Personal Agent Orchestrator capsule created via OrchRoam",
-        "private": true,
-        "include_all_branches": false
-    });
-    let resp = ureq::post("https://api.github.com/repos/Qiuses/orchestrator-template/generate")
-        .set("User-Agent", "OrchRoam/3.0")
+    let lower = name.to_ascii_lowercase();
+    if name.len() > 100 || !name.bytes().any(|b| b.is_ascii_alphanumeric())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || lower.ends_with(".git") || matches!(lower.as_str(), "orch-roam" | "orchestrator-template")
+    {
+        return Err("请用 1–100 位英文字母、数字、点、短横线或下划线命名，至少含一个字母或数字。请避开应用、模板名称和 .git 后缀。".into());
+    }
+    Ok(())
+}
+
+// Store the role on GitHub before mounting. A shared template used to give
+// every project a core identity and the same "my-core" command.
+pub fn create_private_capsule(token: &str, owner: &str, meta: &CapsuleMeta) -> Result<DiscoveredRepo, String> {
+    validate_new_name(&meta.display_name)?;
+    let response = ureq::post("https://api.github.com/user/repos")
+        .set("User-Agent", "OrchRoam")
         .set("Accept", "application/vnd.github+json")
         .set("Authorization", &format!("Bearer {}", token.trim()))
-        .send_json(body)
+        .send_json(json!({
+            "name": meta.display_name,
+            "description": CAPSULE_DESCRIPTION,
+            "private": true,
+            "auto_init": true
+        }))
         .map_err(|e| match e {
             ureq::Error::Status(422, resp) => create_error(&resp.into_string().unwrap_or_default()),
             other => friendly_http_err(other),
-        })?
-        .into_json::<Value>()
-        .map_err(|e| format!("解析新建仓库响应失败: {}", e))?;
+        })?;
+    let resp = response.into_json::<Value>()
+        .map_err(|_| "GitHub 已接受创建请求，无法读取结果。请先刷新列表，勿重复创建。")?;
+    finish_creation(owner, meta, &resp, |target, bytes| {
+        put_file_via_api(target, orchestration::CAPSULE_META_FILE, bytes, None, token)
+    })
+}
 
-    let name = resp.get("name").and_then(|v| v.as_str()).unwrap_or(clean_name).to_string();
+fn finish_creation(
+    owner: &str, meta: &CapsuleMeta, resp: &Value,
+    put: impl FnOnce(&ApiSyncMeta, &[u8]) -> Result<(), String>,
+) -> Result<DiscoveredRepo, String> {
+    let full_name = format!("{owner}/{}", meta.display_name);
+    let branch = resp["default_branch"].as_str().unwrap_or("");
+    if resp["private"] != true || branch.is_empty()
+        || !resp["full_name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&full_name))
+    {
+        return Err("无法确认新仓库的账号、私有状态或分支，已停止写入。请在 GitHub 核对。".into());
+    }
+    let clone_url = owned_repo_url(owner, &full_name)?;
+    let target = ApiSyncMeta {
+        owner: owner.to_string(), repo: meta.display_name.clone(), branch: branch.to_string(),
+        baseline: Snapshot::new(), rows: Default::default(),
+    };
+    let body = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())? + "\n";
+    put(&target, body.as_bytes()).map_err(|e| format!(
+        "私有库 {full_name} 已创建，但未能确认角色配置。请刷新并挂载已有库，在「仓库与账号」核对角色，勿重复创建。{e}"
+    ))?;
     Ok(DiscoveredRepo {
-        full_name: resp.get("full_name").and_then(|v| v.as_str()).unwrap_or(&name).to_string(),
-        slug: derive_capsule_slug(&name),
-        name,
-        clone_url: resp.get("clone_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        private: resp.get("private").and_then(|v| v.as_bool()).unwrap_or(true),
-        default_branch: resp.get("default_branch").and_then(|v| v.as_str()).unwrap_or("main").to_string(),
-        updated_at: resp.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        full_name, clone_url, private: true, name: meta.display_name.clone(),
+        slug: derive_capsule_slug(&meta.display_name), default_branch: branch.to_string(),
+        updated_at: resp["updated_at"].as_str().unwrap_or("").to_string(),
     })
 }
 
@@ -729,8 +763,37 @@ mod sync_tests {
     }
 
     #[test]
+    fn private_capsule_has_a_role_before_first_mount_and_can_be_rediscovered() {
+        let meta = CapsuleMeta {
+            skill_alias:"alice-notes".into(), display_name:"Notes".into(), enabled_in_all:None,
+            role:"workspace".into(), template:"blank".into(),
+        };
+        let mut repo = json!({"name":"Notes","full_name":"Alice/Notes","private":true,
+            "description":CAPSULE_DESCRIPTION,"default_branch":"trunk"});
+        let created = finish_creation("Alice", &meta, &repo, |target, bytes| {
+            assert_eq!(target.branch, "trunk");
+            let stored: CapsuleMeta = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(stored.role, "workspace");
+            assert_eq!(stored.skill_alias, "alice-notes");
+            assert_eq!(stored.enabled_in_all, None);
+            Ok(())
+        }).unwrap();
+        assert_eq!(created.clone_url, "https://github.com/Alice/Notes.git");
+        assert_eq!(parse_repo_page(&[repo.clone()], false).len(), 1);
+        let error = finish_creation("Alice", &meta, &repo, |_,_| Err("offline".into())).unwrap_err();
+        assert!(error.contains("勿重复创建") && error.contains("Alice/Notes"));
+        assert!(finish_creation("Bob", &meta, &repo, |_,_| panic!()).is_err());
+        repo["private"] = json!(false);
+        assert!(finish_creation("Alice", &meta, &repo, |_,_| panic!()).is_err());
+        assert!(parse_repo_page(&[repo], false).is_empty());
+    }
+
+    #[test]
     fn create_rejects_blank_and_distinguishes_name_conflicts() {
-        assert!(create_capsule_from_template("", "   ").is_err());
+        for invalid in ["", "  ", "../a", "bad/name", "a b", "a.git", "工程", "orch-roam", &"x".repeat(101)] {
+            assert!(validate_new_name(invalid).is_err(), "{invalid}");
+        }
+        assert!(validate_new_name("My_Work.2026-v1").is_ok());
         for body in [
             r#"{"message":"Could not clone: Name already exists on this account"}"#,
             r#"{"errors":[{"field":"name","code":"already_exists"}]}"#,

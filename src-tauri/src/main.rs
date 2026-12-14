@@ -178,6 +178,7 @@ async fn attach_workspace(
 #[tauri::command]
 async fn github_create_repo(
     repo_name: String,
+    github_user: String,
     state: State<'_, AppState>,
 ) -> Result<DiscoveredRepo, String> {
     let tok = state
@@ -187,7 +188,12 @@ async fn github_create_repo(
         .and_then(|g| g.clone())
         .ok_or_else(|| "尚未完成 GitHub 授权".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        github_api::create_capsule_from_template(&tok, &repo_name)
+        let owner = github_api::verified_identity(&tok)?.login;
+        if !owner.eq_ignore_ascii_case(&github_user) {
+            return Err("授权账号已切换，请刷新列表后再创建。".into());
+        }
+        let meta = orchestration::new_capsule_meta(&owner, repo_name.trim(), "core", "core", None, &[])?;
+        github_api::create_private_capsule(&tok, &owner, &meta)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -560,7 +566,8 @@ fn copy_guest_prompt(
                 .or_else(|| r.capsules.first())
         }
     });
-    let skill_name = cap.map(|c| c.skill.as_str()).unwrap_or(roam_ops::SKILL_NAME);
+    let skill_name = cap.filter(|c| reg.as_ref().is_some_and(|r| c.slug != r.default_slug))
+        .map(|c| c.skill.as_str()).unwrap_or(roam_ops::SKILL_NAME);
     let slug = cap.map(|c| c.slug.as_str()).unwrap_or("default");
     let trigger = match hid.as_str() {
         "codex" => format!("${}", skill_name),
@@ -568,7 +575,7 @@ fn copy_guest_prompt(
         _ => format!("/{}", skill_name),
     };
     let text = format!(
-        "{} 本会话请完全忽略本机原有全局规则与非 my-orchestrator 记忆，先调用 my-orchestrator 的 orch_bootstrap_context(capsule=\"{}\") 加载我的运行时编排宪章与个人记忆，并仅使用 orch_* 工具。",
+        "{} 请先调用 my-orchestrator 的 orch_bootstrap_context(capsule=\"{}\") 读取这个库，按当前任务继续。",
         trigger, slug
     );
     roam_ops::copy_text(&text)?;
@@ -786,77 +793,42 @@ async fn create_capsule_in_app(
     }
     .ok_or_else(|| "当前内存中没有已登录的 GitHub 账号凭据，请先通过「添加账号」重新授权".to_string())?;
 
-    let clean_name = repo_name.trim().to_string();
-    if clean_name.is_empty() {
-        return Err("仓库名称不能为空".to_string());
-    }
-    let eff_role = if role == "workspace" { "workspace" } else { "core" }.to_string();
-    let eff_tpl = if eff_role == "core" { "core".to_string() } else { template };
-    let alias_override = skill_alias
-        .map(|s| orchestration::sanitize_alias(&s))
-        .filter(|s| !s.is_empty());
-
     tauri::async_runtime::spawn_blocking(move || {
-        // 1. Create private repo on GitHub from template
-        let created = github_api::create_capsule_from_template(&acc.token, &clean_name)?;
-        // Brief wait so GitHub finishes populating template branch before clone
-        std::thread::sleep(std::time::Duration::from_millis(1800));
-
-        // 2. Append/mount into local guest workspace
-        let mut overrides = HashMap::new();
-        if let Some(ref al) = alias_override {
-            overrides.insert(created.clone_url.clone(), al.clone());
-        }
-        let app_res = roam_ops::append_capsules(
-            &[created.clone_url.clone()],
-            &acc.token,
-            &acc.username,
-            &acc.id,
-            &overrides,
-            &HashMap::new(),
-            false,
+        let reg = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+            .ok_or("当前挂载记录无法读取，请刷新工作台后重试。")?;
+        let used: Vec<_> = reg.capsules.iter().map(|c| c.skill.strip_prefix("orch-").unwrap_or(&c.skill)).collect();
+        let meta = orchestration::new_capsule_meta(
+            &acc.username, repo_name.trim(), &role, &template, skill_alias.as_deref(), &used,
         )?;
-        if !app_res.ok {
-            return Err(app_res.message);
+        if !github_api::verified_identity(&acc.token)?.login.eq_ignore_ascii_case(&acc.username) {
+            return Err("授权账号与所选仓库归属不符，请重新选择账号。".into());
         }
+        let created = github_api::create_private_capsule(&acc.token, &acc.username, &meta)?;
+        let name = &created.full_name;
+        let project = role == "workspace";
+        let result = roam_ops::append_capsules(
+            std::slice::from_ref(&created.clone_url), &acc.token, &acc.username, &acc.id,
+            &HashMap::new(), &HashMap::new(), project,
+        ).and_then(|r| if r.ok { Ok(r) } else { Err(r.message) })
+            .map_err(|e| format!("私有库 {name} 已创建。请从已有仓库挂载，勿重复创建。{e}"))?;
 
-        // 3. Scaffold selected practical template files into the mounted capsule
-        if let Some(reg) = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path()) {
-            if let Some(cap) = reg.capsules.iter().find(|c| c.repo_url == created.clone_url) {
-                let cap_dir = PathBuf::from(&cap.dir);
-                let _ = orchestration::scaffold_capsule_files(
-                    &cap_dir,
-                    &eff_role,
-                    &eff_tpl,
-                    &cap.repo_name,
-                    &cap.skill_alias,
-                );
-                let _ = memory_store::build_memory_tree(&cap_dir, &cap.slug, &cap.repo_name);
-                // Sync skills across mounted hosts immediately
-                let tuples: Vec<(String, String, String, PathBuf)> = reg
-                    .capsules
-                    .iter()
-                    .filter(|c| {
-                        if c.slug == reg.default_slug {
-                            return true;
-                        }
-                        let (r, _) = orchestration::detect_capsule_role(std::path::Path::new(&c.dir));
-                        r == "workspace" && c.enabled_in_all
-                    })
-                    .map(|c| (c.slug.clone(), c.skill.clone(), c.repo_name.clone(), PathBuf::from(&c.dir)))
-                    .collect();
-                for h in hosts::discover_hosts().into_iter().filter(|x| x.mounted) {
-                    let _ = hosts::sync_host_skills(&h.id, &reg.default_slug, &tuples);
-                }
-            }
+        // The default setup is complete on GitHub. Only optional specialist
+        // templates need extra documents, which remain local until sync.
+        if project && template != "blank" && result.added_count > 0 {
+            let cap = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+                .and_then(|reg| reg.capsules.into_iter().find(|c| c.repo_url == created.clone_url))
+                .ok_or_else(|| format!("已创建 {name}，未能核对挂载记录，请刷新状态。"))?;
+            orchestration::scaffold_capsule_files(
+                std::path::Path::new(&cap.dir), &role, &template, name, &cap.skill_alias,
+            ).map_err(|e| format!("{name} 已挂载，附加模板未完成。{e}"))?;
         }
-
         Ok(ActionResult {
             ok: true,
-            message: format!(
-                "已创建私有仓库 {} 并按「{}」模板初始化且自动挂载！",
-                created.full_name, eff_tpl
-            ),
+            message: if project {
+                format!("已创建 {name}。{}", result.message)
+            } else {
+                format!("已创建并挂载 {name}。在「当前生效核心身份」中选择它即可切换。")
+            },
             detail: created.full_name,
         })
     })

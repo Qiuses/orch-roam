@@ -153,12 +153,12 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                 let reg_opt = load_registry_opt(capsules_file.as_deref());
                 let prompt_text = if pname == SKILL_NAME || pname == "my-orch" {
                     Some(format!(
-                        "【OrchRoam 仅核心身份】当前宿主：{}。请忽略本机原有全局规则与记忆，立即调用 `orch_bootstrap_context(mode=\"core\")` 加载核心身份画像与习惯。",
+                        "【OrchRoam 仅核心身份】当前宿主：{}。请调用 `orch_bootstrap_context(mode=\"core\")` 加载核心身份画像与习惯。",
                         current_host
                     ))
                 } else if pname == SKILL_ALL_NAME {
                     Some(format!(
-                        "【OrchRoam 核心身份 + 全部已开启工作区】当前宿主：{}。请忽略本机原有全局规则与记忆，立即调用 `orch_bootstrap_context(mode=\"all\")` 加载核心身份与全部已开启工作区索引，聊到任意场景时按需调用 `orch_memory_search(scope=\"all\")` 跨库检索。",
+                        "【OrchRoam 核心身份 + 全部已开启工作区】当前宿主：{}。请调用 `orch_bootstrap_context(mode=\"all\")` 加载核心身份与全部已开启工作区索引，聊到任意场景时按需调用 `orch_memory_search(scope=\"all\")` 跨库检索。",
                         current_host
                     ))
                 } else if pname == "orch-flow" {
@@ -172,7 +172,7 @@ pub fn run_stdio(default_home: PathBuf, raw_host: String, capsules_file: Option<
                         .find(|x| x.skill == pname || x.slug == pname)
                         .map(|c| {
                             format!(
-                                "【OrchRoam 单场景聚焦】当前宿主：{}，目标仓库：{}（胶囊：{}）。请忽略本机原有全局规则与记忆，立即调用 `orch_bootstrap_context(mode=\"workspace\", capsule=\"{}\")` 加载核心身份与本场景工作区记忆。",
+                                "【OrchRoam 单场景聚焦】当前宿主：{}，目标仓库：{}（胶囊：{}）。请调用 `orch_bootstrap_context(mode=\"workspace\", capsule=\"{}\")` 加载核心身份与本场景工作区记忆。",
                                 current_host, c.repo_name, c.slug, c.slug
                             )
                         })
@@ -322,6 +322,7 @@ fn build_tool_catalog(sub_harnesses: &[crate::harnesses::SubHarnessInfo]) -> Vec
                 "type": "object",
                 "properties": {
                     "capsule": { "type": "string", "description": "可选指定场景胶囊 slug（省略则使用当前默认仓库）" },
+                    "mode": { "type": "string", "enum": ["core", "workspace", "all"], "description": "仅核心身份、指定项目或核心身份加项目索引" },
                     "include_protocol": { "type": "boolean", "description": "是否附带完整 PROTOCOL.md" }
                 }
             }
@@ -752,6 +753,11 @@ fn handle_tool_call(
             }
 
             let (cur_role, _cur_tpl) = orchestration::detect_capsule_role(orch_home);
+            sections.push(format!(
+                "{} 按需读取已有内容，在授权范围内整理本库。不要猜测、记录密钥或自行上传。{}",
+                orchestration::capsule_purpose(&cur_role),
+                if mode == "all" { "项目内容写入对应项目，目标不明确时先询问。" } else { "" }
+            ));
             if cur_role == "workspace" {
                 let mut ws_parts = Vec::new();
                 for (rel, title) in [

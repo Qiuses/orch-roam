@@ -41,6 +41,15 @@ try {
   assert.ok(tools.tools.some(t => t.name === "orch_memory_add_habit"));
   assert.ok(bad.isError);
   assert.ok(!added.isError && !repeated.isError);
+  fs.writeFileSync(path.join(capsules[1].dir, "capsule.json"), JSON.stringify({role:"workspace",template:"blank"}));
+  const bootstrap = (mode,capsule) => call("orch_bootstrap_context",{mode,capsule});
+  const [identity, workspace, combined] = invoke([bootstrap("core"), bootstrap("workspace","work"), bootstrap("all")]);
+  assert.match(identity.content[0].text,/长期偏好/);
+  assert.doesNotMatch(identity.content[0].text,/跨机 smoke 521/);
+  assert.match(workspace.content[0].text,/项目的目标/);
+  assert.match(workspace.content[0].text,/跨机 smoke 521/);
+  assert.match(combined.content[0].text,/fixture\/work/);
+  assert.deepEqual(tools.tools.find(t=>t.name==="orch_bootstrap_context").inputSchema.properties.mode.enum,["core","workspace","all"]);
   const events = path.join(capsules[1].dir, "memory", "events.jsonl");
   assert.equal(fs.readFileSync(events, "utf8").trim().split("\n").length, 1);
   const [found] = invoke([call("orch_memory_search", {capsule:"work", keyword:"smoke 521"})]);

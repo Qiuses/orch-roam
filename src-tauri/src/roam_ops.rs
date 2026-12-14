@@ -741,11 +741,8 @@ pub fn mount_capsules(
     if token.is_empty() {
         return Err("缺少 GitHub 授权 Token".to_string());
     }
-    let targets: Vec<String> = if selected_hosts.is_empty() {
-        vec!["workbuddy".to_string()]
-    } else {
-        selected_hosts.to_vec()
-    };
+    // A user may want to connect a host later. Respect an empty selection.
+    let targets = selected_hosts.to_vec();
 
     let root_guest = default_guest_dir();
     if root_guest.exists() {

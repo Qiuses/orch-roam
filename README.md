@@ -24,19 +24,22 @@
 ## 小白 3 分钟完整上手教程
 
 ### 第 1 步：下载并打开 OrchRoam
-前往 [**GitHub Releases 最新版**](https://github.com/Qiuses/orch-roam/releases/latest) 下载对应安装包：
+前往 [**GitHub Releases**](https://github.com/Qiuses/orch-roam/releases) 下载对应安装包：
 - **macOS (Apple Silicon M 系列)**：`OrchRoam_*_aarch64.dmg`
 - **macOS (Intel)**：`OrchRoam_*_x64.dmg`
 - **Windows (64-bit)**：`OrchRoam_*_x64-setup.exe`（或 `.msi`）
 
 > 本项目未提供开发者证书签名或 Apple 公证。请从本仓库下载，使用 macOS 的 `shasum -a 256 文件名` 或 Windows PowerShell 的 `Get-FileHash 文件名 -Algorithm SHA256` 核对发布页中的 `SHA256SUMS.txt`。校验不符请停止安装。
 
-### 第 2 步：一键登录 GitHub 并自动挂载灵魂库（推荐，30 秒搞定）
-1. 打开 OrchRoam，在主界面直接点击 **「使用 GitHub 一键登录」**。
-2. 界面会弹出一个 8 位授权码并自动打开 GitHub 授权页；粘贴授权码并点 **Authorize**，App 会自动识别登录成功并优先显示匹配 Orchestrator 命名或主题的仓库。其他名称的项目可点「显示全部仓库」后手动勾选。
-3. **如果你还没有任何灵魂库**：直接在 App 内输入名称（如 `Orchestrator` 或 `orch-writing`），点击 **「从模板一键新建私有库」** 即可自动基于公开模板 [Qiuses/orchestrator-template](https://github.com/Qiuses/orchestrator-template) 创建。
-4. 勾选要挂载的一个或多个灵魂库（可同时挂载多个场景），勾选要挂载的桌面软件，点击 **「一键挂载所选仓库」**。
-   > 如需极简单库权限，也可展开下方的 **「高级：手动填写单个仓库与 Fine-Grained Token」**（Token 仅需单库 `Contents: Read and write` 权限）。
+### 第 2 步　连接身份和项目
+
+1. 选择「使用 GitHub 账号一键登录」，按提示在浏览器授权。自己的电脑可以勾选「记住我」。检查希望连接的 AI 软件，也可以稍后再连接。
+2. 首次使用没有匹配的库时，输入一个 GitHub 仓库名，例如 `Myself`，点「创建并进入工作台」。有现成的库就直接选中并挂载。没找到时可点「显示全部仓库」。
+3. 在已连接的 AI 中粘贴「复制开场白」的内容，告诉它你希望它记住什么。可以直接开始聊天，无需填写一份个人档案。
+4. 需要开展一件具体的事时，到「仓库与账号」点「新建项目」，填写名字并创建。默认是通用项目，工程、写作和研究模板在「更多选项」中。已有账号时默认使用当前核心身份所属的已授权账号，提交前请核对。
+5. 在项目卡片复制开场白，发给已连接的 AI。换设备前在工作台选中对应仓库，执行「双向同步」并核对结果。同步只处理本地工作副本中的文件，聊天原文需要先接收或归档。
+
+新建操作会在所选账号下创建私有仓库，并写入 `capsule.json` 标记角色和口令。专用模板的额外文档会在本机生成，下次同步时上传。如果提示仓库已创建但配置或挂载失败，请刷新后挂载已有仓库并核对角色，避免重复创建。
 
 **已登录时添加已有项目**
 

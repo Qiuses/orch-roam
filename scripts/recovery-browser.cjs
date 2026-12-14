@@ -14,7 +14,7 @@ function fixture() {
   window.__TAURI__ = {core:{invoke:async (command, args) => {
     if (command === "get_status") return {
       remembered_accounts: state.remembered ? ["oauth:demo"] : [],
-      mounted:state.attempts < 2, accounts:state.signedIn ? [
+      mounted:state.attempts < 2 || !!state.firstMount, accounts:state.signedIn ? [
         {id:"oauth:other",username:"other",auth_type:"oauth",repo_count:0},
         {id:"oauth:demo",username:"demo",auth_type:"oauth",repo_count:1+state.mounts}
       ] : [], hosts:[], sub_harnesses:[],
@@ -46,6 +46,16 @@ function fixture() {
       if (args.accountId !== "oauth:demo") throw Error("incorrect account to forget");
       state.remembered = args.enabled;
       return;
+    }
+    if (command === "create_capsule_in_app") {
+      (state.createdInApp ||= []).push(args);
+      if (args.repoName === "taken") throw Error("已有同名仓库 <b>taken</b>");
+      return {ok:true,message:"created"};
+    }
+    if (command === "mount_capsules" && state.fresh) {
+      state.firstMount = args;
+      state.signedIn = true;
+      return {ok:true,message:"ready"};
     }
     if (command === "mount_capsules" || command === "append_capsules_oauth") {
       document.body.dataset.failure = "recovery attempted a new mount";
@@ -107,11 +117,13 @@ function fixture() {
         duration_ms:6210,est_tokens:null,summary:"<b>oops</b>"}],
       warnings:["追踪有 1 条记录无法解析"], total_calls:1, unknown_usage:1, total_tokens_est:0
     };
+    if (command === "github_discover_repos" && state.fresh) return {username:"demo", repos:[]};
     if (command === "github_discover_repos") return {username:"demo",repos:[
       ...(args?.includeOther ? [{name:"Notebook",private:true,full_name:"demo/Notebook",clone_url:"https://example.org/notes"}] : []),
       {name:"Orchestrator",private:true,full_name:"demo/Orchestrator",clone_url:"https://example.org/repo"}
     ]};
     if (command === "github_create_repo") {
+      if (args.githubUser !== "demo") throw Error("missing creation account");
       state.creates++;
       if (args.repoName==="taken") throw Error("此账号已有同名仓库");
       return {name:args.repoName,full_name:"demo/"+args.repoName,private:true,clone_url:"https://example.org/new"};
@@ -164,6 +176,44 @@ async function exercise() {
     await step(()=>!visible("resumeNotice") && f.signedIn, "retry saved login");
     if (f.pairs !== 2 || f.attempts || f.restores !== 2) throw Error("unexpected login or logout");
     document.querySelector('[data-tab="repos"]').click();
+    el("btnNewWorkspaceRepo").click();
+    if (!visible("crRepoName") || !el("crSkillAlias").closest("details:not([open])") ||
+        el("crAccountSelect").value !== "oauth:demo" || el("crTemplate").value !== "blank") throw Error("project defaults");
+    const submit = name => {
+      el("crRepoName").value = name;
+      el("btnConfirmCreateRepo").click();
+    };
+    submit("bad/name");
+    if (f.createdInApp || !el("crError").textContent) throw Error("invalid name sent");
+    submit("taken");
+    await step(()=>!el("btnConfirmCreateRepo").disabled, "duplicate error");
+    if (!visible("createRepoModal") || el("crError").querySelector("b") || !el("crError").textContent.includes("同名"))
+      throw Error("duplicate not recoverable");
+    submit(" Travel-Plan ");
+    el("btnConfirmCreateRepo").click();
+    await step(()=>!visible("createRepoModal") && !el("btnConfirmCreateRepo").disabled,"one field creation");
+    const created = f.createdInApp[1];
+    if (f.createdInApp.length !== 2 || created.role !== "workspace" || created.template !== "blank" ||
+        created.repoName !== "Travel-Plan" || created.accountId !== "oauth:demo" || created.skillAlias !== null)
+      throw Error("unexpected new project");
+    el("btnNewWorkspaceRepo").click();
+    el("crAdvanced").open = true;
+    el("crTemplate").value = "content";
+    el("crSkillAlias").value = "writing";
+    el("crAccountSelect").value = "oauth:other";
+    submit("Book");
+    await step(()=>!el("btnConfirmCreateRepo").disabled, "optional template");
+    const advanced = f.createdInApp[2];
+    if (advanced.accountId !== "oauth:other" || advanced.template !== "content" || advanced.skillAlias !== "writing")
+      throw Error("advanced choice lost");
+    el("btnNewCoreRepo").click();
+    el("crAdvanced").open = true;
+    if (visible("crTemplateRow") || el("crSkillAlias").value) throw Error("core leaks project choices");
+    submit("Personal");
+    await step(()=>!el("btnConfirmCreateRepo").disabled, "core");
+    const identity = f.createdInApp[3];
+    if (identity.role !== "core" || identity.template !== "core" || identity.accountId !== "oauth:demo" ||
+        identity.skillAlias !== null || el("coreIdentitySelect").value !== "work") throw Error("identity changed");
     const radio = name => el("pickerRepos").querySelector('input[value="'+name+'"]');
     const switchTo = id => {
       el("pickerAccount").value = "oauth:"+id;
@@ -191,6 +241,8 @@ async function exercise() {
     await step(()=>el("dashWorkspacesGrid").textContent.includes("demo/Notebook") && !visible("workspacePicker"), "attach");
     if (window.fixture.mounts !== 1 || window.fixture.attempts || el("coreIdentitySelect").value !== "work" ||
         !document.querySelector('[data-cap-in-all="notes"]')?.checked) throw Error("workspace state");
+    document.querySelector('[data-copy-project="notes"]').click();
+    await step(()=>f.copied?.includes('capsule="notes"'), "project opener");
     el("btnAttachWorkspace").click();
     await step(()=>radio("demo/Notebook")?.disabled, "already attached");
     el("btnDismissPicker").click();
@@ -313,6 +365,23 @@ async function exercise() {
     await step(()=>repos().length===3,"expanded login list");
     if (!repos()[0].checked || repos()[1].checked || repos()[2].checked ||
         repos()[2].value !== "https://example.org/notes") throw Error("changed login selection");
+    f.fresh = true;
+    loginOAuth.repos = [];
+    el("oauthReposWrap").classList.remove("hidden");
+    await loadLoginOAuthRepos();
+    if (visible("btnMountSelectedRepos") || !el("btnCreateRepoFromTpl").textContent.includes("进入工作台"))
+      throw Error("first use label");
+    create("Myself");
+    el("btnCreateRepoFromTpl").click();
+    await step(()=>visible("firstSteps"), "first identity mount");
+    if (f.creates !== 3 || f.firstMount.githubUser !== "demo" ||
+        f.firstMount.repoUrls.join() !== "https://example.org/new" || f.firstMount.selectedHosts.length || f.remembered)
+      throw Error("unexpected default mount or credential storage");
+    el("copyFirstSteps").click();
+    await step(()=>f.copied?.includes('mode="core"'), "first conversation");
+    el("createFirstProject").click();
+    if (!visible("crRepoName") || el("crAdvanced").open || el("crTemplate").value !== "blank")
+      throw Error("first project");
     document.body.dataset.result = "passed";
   } catch (err) { document.body.dataset.failure = String(err); }
 }
@@ -331,7 +400,7 @@ try {
   const body = child.stdout?.match(/<body[^>]*>/)?.[0] || "";
   if (child.status || !body.includes('data-result="passed"') || body.includes("data-failure="))
     throw Error(String(child.error || body || child.stderr?.slice(-500)));
-  console.log("Browser recovery passed: local continuation, opt-in, retry, forget, workspace, accounts, board, login, duplicate, missing token, conflict, folder, retry, teardown");
+  console.log("Browser recovery passed: onboarding, projects, local continuation, opt-in, retry, forget, workspace, accounts, board, login, duplicate, missing token, conflict, folder, retry, teardown");
 } finally {
   fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
 }

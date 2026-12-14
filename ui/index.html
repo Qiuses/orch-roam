@@ -14,7 +14,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.6</span></div>
+          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.7</span></div>
           <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 跨机漫游</div>
         </div>
       </div>
@@ -74,15 +74,16 @@
           </div>
           <div id="oauthReposList" class="list-rows" style="margin-bottom:12px;"></div>
           <div class="field">
-            <label>没有合适的仓库？一键从空白模板新建私有仓库</label>
+            <label for="newRepoNameInput">新建核心身份 · GitHub 私有库</label>
+            <p class="item-meta" id="identityGuide">取个英文名就能开始。以后在对话中告诉 AI 你的偏好，项目可以稍后再建。</p>
             <div class="input-row">
-              <input id="newRepoNameInput" aria-label="新仓库名称" aria-describedby="newRepoHint" type="text" placeholder="例如：Orchestrator 或 orch-writing" />
+              <input id="newRepoNameInput" aria-label="新仓库名称" aria-describedby="identityGuide newRepoHint" type="text" maxlength="100" placeholder="例如 Myself" />
               <button id="btnCreateRepoFromTpl" class="btn btn-secondary btn-sm">新建私有库</button>
             </div>
             <div id="newRepoHint" role="status" class="muted hidden" style="margin-top:8px"></div>
           </div>
           <div class="field">
-            <label>默认启用的桌面主控（挂载后绝不强杀软件，可在工作台按需操作）</label>
+            <label>连接到哪些 AI 软件（可稍后在工作台添加）</label>
             <div id="oauthHostsList" class="host-select-grid"></div>
           </div>
           <label class="radio-row device-option"><input type="checkbox" id="rememberLogin" /><span>在这台私人电脑上记住我<br><small>将 GitHub 授权保存到系统凭据库，更新或重启后自动恢复。公共电脑请勿勾选。</small></span></label>
@@ -125,7 +126,7 @@
         <div class="brand">
           <div class="logo">OR</div>
           <div>
-            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.6</span></div>
+            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.7</span></div>
             <div class="brand-sub" data-i18n="app_sub">跨宿主异步工作台</div>
           </div>
         </div>
@@ -220,6 +221,17 @@
             <button id="btnResumeSync" class="btn btn-secondary btn-sm">恢复 GitHub 授权</button>
             <button id="btnRetrySaved" class="btn btn-secondary btn-sm hidden">重试连接</button>
             <button data-recovery class="btn btn-ghost btn-sm">打开工作目录</button>
+          </div>
+        </div>
+        <div id="firstSteps" class="card hidden">
+          <div class="card-title-row">
+            <h2>从一次对话开始</h2>
+            <button id="dismissFirstSteps" class="btn btn-ghost btn-sm">知道了</button>
+          </div>
+          <p class="item-meta">到已连接的 AI 软件里说说你希望它记住什么。具体的事可以单独建项目。想换设备时，在下方选库并点「双向同步」。</p>
+          <div class="page-actions" style="margin-top:10px">
+            <button id="copyFirstSteps" class="btn btn-primary btn-sm">复制开场白</button>
+            <button id="createFirstProject" class="btn btn-secondary btn-sm">新建项目</button>
           </div>
         </div>
         <div class="card repo-sync-card">
@@ -706,32 +718,40 @@
 
   <!-- ==================== MODAL: CREATE REPO WITH 5 TEMPLATES ==================== -->
   <div id="createRepoModal" class="modal-backdrop hidden">
-    <div class="modal modal-wide">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="createRepoModalTitle">
       <div class="modal-head">
-        <h3 id="createRepoModalTitle">新建个人私有仓库</h3>
-        <button class="btn btn-ghost btn-sm" data-close-modal="createRepoModal">✕</button>
+        <h3 id="createRepoModalTitle">新建私有库</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="createRepoModal" aria-label="关闭">✕</button>
       </div>
       <div class="field">
-        <label>归属 GitHub 账号</label>
+        <label for="crRepoName" id="crNameLabel">名称</label>
+        <input id="crRepoName" type="text" maxlength="100" aria-describedby="crPurpose crError" />
+        <p class="item-meta" id="crPurpose"></p>
+      </div>
+      <div class="field" id="crAccountRow">
+        <label for="crAccountSelect">归属 GitHub 账号</label>
         <select id="crAccountSelect"></select>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <div class="field">
-          <label>新仓库名称（英文/数字/连字符）</label>
-          <input id="crRepoName" type="text" placeholder="例如 my-saas-project 或 my-work-core" />
+      <details id="crAdvanced" class="advanced-details">
+        <summary>更多选项</summary>
+        <div class="field" id="crTemplateRow">
+          <label for="crTemplate">项目模板</label>
+          <select id="crTemplate">
+            <option value="blank">通用项目 · 边聊边整理</option>
+            <option value="engineering">工程开发 · 架构、计划与踩坑记录</option>
+            <option value="content">内容创作 · 文风与选题</option>
+            <option value="research">研究学习 · 信源与结论</option>
+          </select>
         </div>
         <div class="field">
-          <label>专属口令后缀（/orch- 后面的名字，可选）</label>
-          <input id="crSkillAlias" type="text" placeholder="留空则自动生成" />
+          <label for="crSkillAlias">自定义口令后缀（/orch- 后面的名字）</label>
+          <input id="crSkillAlias" type="text" placeholder="留空自动生成" />
         </div>
-      </div>
-      <div class="field">
-        <label>选择实战模板（创建后自动写入全套结构化文件并挂载）</label>
-        <div id="crTemplateCards" class="tpl-grid"></div>
-      </div>
+      </details>
+      <p id="crError" class="item-meta error" role="alert"></p>
       <div class="modal-foot">
         <button class="btn btn-ghost btn-sm" data-close-modal="createRepoModal">取消</button>
-        <button id="btnConfirmCreateRepo" class="btn btn-orange btn-sm">立即创建并挂载</button>
+        <button id="btnConfirmCreateRepo" class="btn btn-primary btn-sm">创建并挂载</button>
       </div>
     </div>
   </div>
@@ -992,11 +1012,12 @@
   <!-- ==================== MODAL: HELP & CLOSE GUARD ==================== -->
   <div id="guideModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head"><h3>OrchRoam v5.2.6 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
+      <div class="modal-head"><h3>OrchRoam v5.2.7 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
-        <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
-        <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>
-        <li><strong>扩展与会话双向漫游</strong>：在「扩展中心」勾选同步 Skills/MCP/提示词/插件；在「会话历史」将会话压缩到工作副本，登出时另行推送。精简副本无法完整还原。</li>
+        <li><strong>创建身份</strong>　登录 GitHub 后给私有库起个英文名。在已连接的 AI 中用 <code>/orch-core</code> 说出希望它记住的背景和偏好。</li>
+        <li><strong>开展项目</strong>　在「仓库与账号」点「新建项目」，输入名字。复制项目口令，告诉 AI 想做什么。Codex 的口令前缀用 <code>$</code>。</li>
+        <li><strong>换设备</strong>　在工作台选择仓库，点「双向同步」并核对结果。只上传已写入本地的内容，聊天原文需先接收或归档。</li>
+        <li><strong>协作</strong>　用 <code>/orch-all</code> 查找已启用的项目，用 <code>/orch-flow</code> 派发任务，在「委派任务」查看进度。</li>
       </ol>
       <div class="modal-foot">
         <button class="btn btn-secondary btn-sm" data-open="https://github.com/Qiuses/orch-roam">GitHub 文档</button>
