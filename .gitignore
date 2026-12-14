@@ -1,6 +1,8 @@
+src-tauri/target
+src-tauri/gen
 .DS_Store
-__pycache__/
-*.pyc
 node_modules/
-src-tauri/target/
 dist/
+
+src-tauri/icons/ios/
+src-tauri/icons/android/
