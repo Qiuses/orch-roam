@@ -1,6 +1,7 @@
 mod habits;
 use crate::sync_guard::{digest, snapshot, Snapshot};
 use crate::roam_ops::parse_repo_name;
+use crate::orchestration::{self, CapsuleMeta};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ pub struct DeviceFlowStart {
 pub struct DeviceFlowPoll {
     /// "pending" | "slow_down" | "authorized" | "expired" | "denied"
     pub status: String,
+    #[serde(skip_serializing)]
     pub access_token: Option<String>,
     pub message: String,
     pub retry_after: Option<u64>,
@@ -102,9 +104,13 @@ pub fn check_repo_via_api(repo_url: &str, token: Option<&str>) -> Result<(String
 pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Result<ApiSyncMeta, String> {
     let (owner, repo) = split_owner_repo(repo_url)?;
     let (_, branch) = check_repo_via_api(repo_url, Some(token))?;
+    download_at(owner, repo, branch.clone(), &branch, token, dest_dir)
+}
+
+fn download_at(owner: String, repo: String, branch: String, rev: &str, token: &str, dest_dir: &Path) -> Result<ApiSyncMeta, String> {
     let tree_url = format!(
         "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
-        owner, repo, encode_path(&branch)
+        owner, repo, encode_path(rev)
     );
     let tree_val = api_get_json(&tree_url, Some(token))?;
     if tree_val["truncated"].as_bool() == Some(true) {
@@ -122,9 +128,9 @@ pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Re
         let Some(rel_path) = item.get("path").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(blob_url) = item.get("url").and_then(|v| v.as_str()) else {
-            continue;
-        };
+        let sha = item["sha"].as_str().filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("远端文件缺少摘要")?;
+        let blob_url = format!("https://api.github.com/repos/{owner}/{repo}/git/blobs/{sha}");
         if rel_path.split('/').any(|part| matches!(part, "" | "." | ".." | ".git") || part.contains(['\\', ':'])) {
             return Err("仓库路径无效".into());
         }
@@ -132,7 +138,8 @@ pub fn download_repo_via_api(repo_url: &str, token: &str, dest_dir: &Path) -> Re
         if item.get("size").and_then(|v| v.as_u64()).unwrap_or(0) > 1_000_000 {
             return Err(format!("文件 {rel_path} 超出免 Git 同步上限，请使用 Git 挂载"));
         }
-        let blob = api_get_json(blob_url, Some(token))?;
+        let blob = api_get_json(&blob_url, Some(token))?;
+        if blob["encoding"] != "base64" || !blob["content"].is_string() { return Err("文件内容不完整".into()); }
         let raw_b64 = blob
             .get("content")
             .and_then(|v| v.as_str())
@@ -171,6 +178,13 @@ fn encode_path(path: &str) -> String {
         }
     }
     out
+}
+
+pub(crate) fn dialogue_at(root: &Path, rel: &str, rev: &str, token: &str) -> Result<Vec<u8>, String> {
+    let mut pinned = load_meta(root)?;
+    pinned.branch = rev.into();
+    fetch_file_content_and_sha(&pinned, rel, token)?
+        .map(|(bytes,_)| bytes).ok_or_else(||"远端提交中未找到这份对话。".into())
 }
 
 fn fetch_file_content_and_sha(
@@ -350,6 +364,78 @@ fn save_meta(root: &Path, meta: &ApiSyncMeta) -> Result<(), String> {
     Ok(())
 }
 
+fn install_remote(root: &Path, scratch: &Path, mut local: ApiSyncMeta, remote: ApiSyncMeta) -> Result<(), String> {
+    let now = snapshot(root)?;
+    let mut plan = Vec::new();
+    for rel in changed(&local.baseline, &remote.baseline) {
+        if now.get(&rel) == remote.baseline.get(&rel) { continue; }
+        if now.get(&rel) != local.baseline.get(&rel) {
+            return Err(format!("{rel} 两端有不同改动，已保留两端版本。请使用双向同步或手动处理。"));
+        }
+        let hash = remote.baseline.get(&rel)
+            .ok_or_else(|| format!("云端已删除 {rel}，免 Git 模式保留本地文件，请手动核对。"))?;
+        let bytes = fs::read(scratch.join(&rel)).map_err(|e| e.to_string())?;
+        if &digest(&bytes) != hash { return Err("下载校验失败".into()); }
+        plan.push((rel, bytes));
+    }
+    let _guard = crate::memory_store::acquire_lock(root)?;
+    if snapshot(root)? != now { return Err("拉取时本机有新改动，请重试。".into()); }
+    for (rel, bytes) in plan {
+        let path = root.join(&rel);
+        fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        let tmp = root.join(".orchroam-download.tmp");
+        fs::OpenOptions::new().create_new(true).write(true).open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes)).map_err(|e| e.to_string())?;
+        let current = match fs::read(&path) {
+            Ok(data) => Some(digest(&data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        if current.as_ref() != now.get(&rel) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{rel} 刚刚有新改动，请重试。"));
+        }
+        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    }
+    local.baseline = remote.baseline;
+    local.rows = remote.rows;
+    save_meta(root, &local)
+}
+
+pub fn synchronize_api(root: &Path, repo: &str, token: &str, direction: crate::sync_guard::Direction)
+    -> Result<crate::sync_guard::Receipt, String> {
+    use crate::sync_guard::{Direction, Receipt};
+    let mut local = load_meta(root)?;
+    if !format!("{}/{}",local.owner,local.repo).eq_ignore_ascii_case(repo) {
+        return Err("工作副本与登记的仓库不一致。".into());
+    }
+    if direction != Direction::Download {
+        push_memory_via_api(root,token)?;
+        local = load_meta(root)?;
+    }
+    let url = format!("https://api.github.com/repos/{repo}/commits/{}", encode_path(&local.branch));
+    let rev = api_get_json(&url, Some(token))?["sha"].as_str().ok_or("无法确认云端提交")?.to_owned();
+    if direction != Direction::Upload {
+        let scratch = std::env::temp_dir().join(crate::jobs::gen_id("orch-pull"));
+        let mut make = fs::DirBuilder::new();
+        #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; make.mode(0o700); }
+        make.create(&scratch).map_err(|e| e.to_string())?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(scratch.clone());
+        let remote = download_at(local.owner.clone(), local.repo.clone(), local.branch.clone(), &rev, token, &scratch)?;
+        install_remote(root, &scratch, local, remote)?;
+    }
+    let pending = api_changes(root)?.len();
+    if direction != Direction::Download && pending != 0 { return Err("仍有本机改动未确认，请重试。".into()); }
+    let message = match direction {
+        Direction::Upload => "已上传并核对改动文件。",
+        Direction::Download => "已合入云端文件，未上传本地改动。",
+        Direction::Both => "双向同步完成，已核对两端版本。",
+    };
+    Ok(Receipt { revision:rev, pending, message:message.into() })
+}
+
 pub fn start_device_flow() -> Result<DeviceFlowStart, String> {
     let resp = ureq::post("https://github.com/login/device/code")
         .set("Accept", "application/json")
@@ -433,6 +519,29 @@ pub fn poll_device_flow(device_code: &str) -> Result<DeviceFlowPoll, String> {
     }
 }
 
+#[derive(Deserialize)]
+pub struct UserIdentity {
+    pub id: u64,
+    pub login: String,
+}
+
+/// Only revalidate identity. Recovery never fetches, clones or pushes a project.
+pub fn verified_identity(token: &str) -> Result<UserIdentity, String> {
+    if token.trim().is_empty() { return Err("请重新授权 GitHub。".into()); }
+    let req = ureq::AgentBuilder::new().redirects(0)
+        .timeout(std::time::Duration::from_secs(8)).build()
+        .get("https://api.github.com/user")
+        .set("User-Agent", "OrchRoam")
+        .set("Accept", "application/vnd.github+json")
+        .set("Authorization", &format!("Bearer {}", token.trim()));
+    match req.call() {
+        Ok(resp) if resp.status() == 200 => resp.into_json::<UserIdentity>()
+            .map_err(|_| "无法确认 GitHub 账号，请稍后重试。".into()),
+        Err(ureq::Error::Status(401, _)) => Err("GitHub 授权已失效，请重新授权。".into()),
+        _ => Err("暂时无法连接或验证 GitHub，请稍后重试。".into()),
+    }
+}
+
 pub fn fetch_github_username(token: &str) -> Result<String, String> {
     let val = api_get_json("https://api.github.com/user", Some(token))?;
     Ok(val
@@ -462,13 +571,34 @@ pub fn derive_capsule_slug(repo_name: &str) -> String {
     }
 }
 
-pub fn list_user_orchestrator_repos(token: &str) -> Result<(String, Vec<DiscoveredRepo>), String> {
+pub fn list_user_repos(token: &str, include_other: bool) -> Result<(String, Vec<DiscoveredRepo>), String> {
     let username = fetch_github_username(token)?;
-    let val = api_get_json(
-        "https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner",
-        Some(token),
-    )?;
-    let arr = val.as_array().ok_or_else(|| "无法读取仓库列表".to_string())?;
+    let repos = discover_pages(include_other, |page| {
+        let endpoint = format!("https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner&page={page}");
+        api_get_json(&endpoint, Some(token))
+    })?;
+    Ok((username, repos))
+}
+
+fn discover_pages(include_other: bool, mut fetch: impl FnMut(u32) -> Result<Value, String>)
+    -> Result<Vec<DiscoveredRepo>, String>
+{
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for page in 1.. {
+        let val = fetch(page)?;
+        let arr = val.as_array().ok_or_else(|| "无法读取仓库列表".to_string())?;
+        let before = seen.len();
+        for repo in parse_repo_page(arr, include_other) {
+            if seen.insert(repo.full_name.to_lowercase()) { out.push(repo); }
+        }
+        // Only the explicit picker scans beyond the first page.
+        if !include_other || arr.len() < 100 || seen.len() == before { break; }
+    }
+    Ok(out)
+}
+
+fn parse_repo_page(arr: &[Value], include_other: bool) -> Vec<DiscoveredRepo> {
     let mut out = Vec::new();
     for item in arr {
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -483,13 +613,14 @@ pub fn list_user_orchestrator_repos(token: &str) -> Result<(String, Vec<Discover
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect())
             .unwrap_or_default();
 
-        let is_orch = lower == "orchestrator"
+        let is_orch = (item["private"] == true && item["description"] == CAPSULE_DESCRIPTION)
+            || lower == "orchestrator"
             || lower.contains("orchestrator")
             || lower.starts_with("orch-")
             || lower.starts_with("orch_")
             || topics.iter().any(|t| t == "orch-capsule" || t == "personal-orchestrator");
 
-        if !is_orch {
+        if !is_orch && !include_other {
             continue;
         }
         out.push(DiscoveredRepo {
@@ -502,45 +633,176 @@ pub fn list_user_orchestrator_repos(token: &str) -> Result<(String, Vec<Discover
             updated_at: item.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         });
     }
-    Ok((username, out))
+    out
 }
 
-/// One-click create a brand-new private Orchestrator repo directly from Qiuses/orchestrator-template!
-pub fn create_capsule_from_template(token: &str, repo_name: &str) -> Result<DiscoveredRepo, String> {
-    let clean_name = repo_name.trim();
-    if clean_name.is_empty() {
-        return Err("仓库名称不能为空".to_string());
+/// Only construct a GitHub HTTPS URL from a repository owned by the selected
+/// account. Never pass a caller-controlled URL to git with a stored credential.
+pub fn owned_repo_url(owner: &str, full_name: &str) -> Result<String, String> {
+    let (login, repo) = full_name.split_once('/').ok_or("请选择账号下的项目仓库")?;
+    if login.is_empty() || !login.eq_ignore_ascii_case(owner)
+        || !login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || matches!(repo, "" | "." | "..")
+        || !repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("仓库与所选账号不匹配，请刷新列表后重试".into());
     }
-    let body = json!({
-        "name": clean_name,
-        "description": "Private Personal Agent Orchestrator capsule created via OrchRoam",
-        "private": true,
-        "include_all_branches": false
-    });
-    let resp = ureq::post("https://api.github.com/repos/Qiuses/orchestrator-template/generate")
-        .set("User-Agent", "OrchRoam/3.0")
+    Ok(format!("https://github.com/{login}/{repo}.git"))
+}
+
+
+fn create_error(body: &str) -> String {
+    let json = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let duplicate = |text: &str| text.to_ascii_lowercase().contains("name already exists");
+    let taken = duplicate(json["message"].as_str().unwrap_or_default())
+        || json["errors"].as_array().into_iter().flatten().any(|e| {
+            duplicate(e.as_str().or_else(|| e["message"].as_str()).unwrap_or_default())
+                || (e["field"] == "name" && e["code"] == "already_exists")
+        });
+    if taken {
+        "此账号已有同名仓库，请选用已有库或修改名称（HTTP 422）".into()
+    } else {
+        "GitHub 未通过创建校验或暂时限制了请求。请检查仓库名称，稍后再试（HTTP 422）".into()
+    }
+}
+
+const CAPSULE_DESCRIPTION: &str = "Private Personal Agent Orchestrator capsule created via OrchRoam";
+
+pub fn validate_new_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("仓库名称不能为空".into());
+    }
+    let lower = name.to_ascii_lowercase();
+    if name.len() > 100 || !name.bytes().any(|b| b.is_ascii_alphanumeric())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || lower.ends_with(".git") || matches!(lower.as_str(), "orch-roam" | "orchestrator-template")
+    {
+        return Err("请用 1–100 位英文字母、数字、点、短横线或下划线命名，至少含一个字母或数字。请避开应用、模板名称和 .git 后缀。".into());
+    }
+    Ok(())
+}
+
+// Store the role on GitHub before mounting. A shared template used to give
+// every project a core identity and the same "my-core" command.
+pub fn create_private_capsule(token: &str, owner: &str, meta: &CapsuleMeta) -> Result<DiscoveredRepo, String> {
+    validate_new_name(&meta.display_name)?;
+    let response = ureq::post("https://api.github.com/user/repos")
+        .set("User-Agent", "OrchRoam")
         .set("Accept", "application/vnd.github+json")
         .set("Authorization", &format!("Bearer {}", token.trim()))
-        .send_json(body)
-        .map_err(friendly_http_err)?
-        .into_json::<Value>()
-        .map_err(|e| format!("解析新建仓库响应失败: {}", e))?;
+        .send_json(json!({
+            "name": meta.display_name,
+            "description": CAPSULE_DESCRIPTION,
+            "private": true,
+            "auto_init": true
+        }))
+        .map_err(|e| match e {
+            ureq::Error::Status(422, resp) => create_error(&resp.into_string().unwrap_or_default()),
+            other => friendly_http_err(other),
+        })?;
+    let resp = response.into_json::<Value>()
+        .map_err(|_| "GitHub 已接受创建请求，无法读取结果。请先刷新列表，勿重复创建。")?;
+    finish_creation(owner, meta, &resp, |target, bytes| {
+        put_file_via_api(target, orchestration::CAPSULE_META_FILE, bytes, None, token)
+    })
+}
 
-    let name = resp.get("name").and_then(|v| v.as_str()).unwrap_or(clean_name).to_string();
+fn finish_creation(
+    owner: &str, meta: &CapsuleMeta, resp: &Value,
+    put: impl FnOnce(&ApiSyncMeta, &[u8]) -> Result<(), String>,
+) -> Result<DiscoveredRepo, String> {
+    let full_name = format!("{owner}/{}", meta.display_name);
+    let branch = resp["default_branch"].as_str().unwrap_or("");
+    if resp["private"] != true || branch.is_empty()
+        || !resp["full_name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&full_name))
+    {
+        return Err("无法确认新仓库的账号、私有状态或分支，已停止写入。请在 GitHub 核对。".into());
+    }
+    let clone_url = owned_repo_url(owner, &full_name)?;
+    let target = ApiSyncMeta {
+        owner: owner.to_string(), repo: meta.display_name.clone(), branch: branch.to_string(),
+        baseline: Snapshot::new(), rows: Default::default(),
+    };
+    let body = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())? + "\n";
+    put(&target, body.as_bytes()).map_err(|e| format!(
+        "私有库 {full_name} 已创建，但未能确认角色配置。请刷新并挂载已有库，在「仓库与账号」核对角色，勿重复创建。{e}"
+    ))?;
     Ok(DiscoveredRepo {
-        full_name: resp.get("full_name").and_then(|v| v.as_str()).unwrap_or(&name).to_string(),
-        slug: derive_capsule_slug(&name),
-        name,
-        clone_url: resp.get("clone_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        private: resp.get("private").and_then(|v| v.as_bool()).unwrap_or(true),
-        default_branch: resp.get("default_branch").and_then(|v| v.as_str()).unwrap_or("main").to_string(),
-        updated_at: resp.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        full_name, clone_url, private: true, name: meta.display_name.clone(),
+        slug: derive_capsule_slug(&meta.display_name), default_branch: branch.to_string(),
+        updated_at: resp["updated_at"].as_str().unwrap_or("").to_string(),
     })
 }
 
 #[cfg(test)]
 mod sync_tests {
     use super::*;
+
+    #[test]
+    fn project_discovery_is_opt_in_paginated_and_account_scoped() {
+        let repo = |name: &str| json!({
+            "name":name, "full_name":format!("alice/{name}"),
+            "clone_url":format!("https://github.com/alice/{name}.git")
+        });
+        let mut page: Vec<_> = (0..99).map(|i| repo(&format!("project{i}"))).collect();
+        page.push(repo("Orchestrator"));
+        let default = discover_pages(false, |_| Ok(json!(page))).unwrap();
+        assert_eq!(default.len(), 1);
+        assert_eq!(default[0].name, "Orchestrator");
+        let all = discover_pages(true, |p| match p {
+            1 => Ok(json!(page)),
+            2 => Ok(json!([repo("Notebook"), repo("project1")])),
+            _ => panic!("should have stopped"),
+        }).unwrap();
+        assert_eq!(all.len(), 101);
+        let last = all.last().unwrap();
+        assert_eq!(owned_repo_url("Alice", &last.full_name).unwrap(), last.clone_url);
+        for name in ["bob/Notebook", "alice/../x", "alice/foo?bar", "https://outside.invalid/repo", "alice/"] {
+            assert!(owned_repo_url("alice", name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn private_capsule_has_a_role_before_first_mount_and_can_be_rediscovered() {
+        let meta = CapsuleMeta {
+            skill_alias:"alice-notes".into(), display_name:"Notes".into(), enabled_in_all:None,
+            role:"workspace".into(), template:"blank".into(),
+        };
+        let mut repo = json!({"name":"Notes","full_name":"Alice/Notes","private":true,
+            "description":CAPSULE_DESCRIPTION,"default_branch":"trunk"});
+        let created = finish_creation("Alice", &meta, &repo, |target, bytes| {
+            assert_eq!(target.branch, "trunk");
+            let stored: CapsuleMeta = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(stored.role, "workspace");
+            assert_eq!(stored.skill_alias, "alice-notes");
+            assert_eq!(stored.enabled_in_all, None);
+            Ok(())
+        }).unwrap();
+        assert_eq!(created.clone_url, "https://github.com/Alice/Notes.git");
+        assert_eq!(parse_repo_page(&[repo.clone()], false).len(), 1);
+        let error = finish_creation("Alice", &meta, &repo, |_,_| Err("offline".into())).unwrap_err();
+        assert!(error.contains("勿重复创建") && error.contains("Alice/Notes"));
+        assert!(finish_creation("Bob", &meta, &repo, |_,_| panic!()).is_err());
+        repo["private"] = json!(false);
+        assert!(finish_creation("Alice", &meta, &repo, |_,_| panic!()).is_err());
+        assert!(parse_repo_page(&[repo], false).is_empty());
+    }
+
+    #[test]
+    fn create_rejects_blank_and_distinguishes_name_conflicts() {
+        for invalid in ["", "  ", "../a", "bad/name", "a b", "a.git", "工程", "orch-roam", &"x".repeat(101)] {
+            assert!(validate_new_name(invalid).is_err(), "{invalid}");
+        }
+        assert!(validate_new_name("My_Work.2026-v1").is_ok());
+        for body in [
+            r#"{"message":"Could not clone: Name already exists on this account"}"#,
+            r#"{"errors":[{"field":"name","code":"already_exists"}]}"#,
+            r#"{"errors":["Name already exists"]}"#,
+        ] {
+            assert!(create_error(body).contains("已有同名"));
+        }
+        assert!(!create_error(r#"{"errors":[{"field":"name","code":"invalid"}]}"#).contains("同名"));
+    }
 
     #[test]
     fn api_rechecks_remote_and_retries_without_overwriting() {
@@ -607,6 +869,27 @@ mod sync_tests {
 mod api_merge_tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn api_download_retains_local_edits_and_stops_on_conflict() {
+        let root = std::env::temp_dir().join(crate::jobs::gen_id("download"));
+        let remote = root.join("other");
+        fs::create_dir_all(&remote).unwrap();
+        let meta = |p: &Path| ApiSyncMeta {owner:"test".into(),repo:"demo".into(),
+            branch:"main".into(),baseline:snapshot(p).unwrap(),rows:Default::default()};
+        let initial = meta(&root);
+        fs::write(root.join("PROJECT.md"), "ours").unwrap();
+        fs::write(remote.join("PROJECT.md"), "theirs").unwrap();
+        fs::write(remote.join("PROFILE.md"), "new").unwrap();
+        assert!(install_remote(&root,&remote,initial.clone(),meta(&remote)).is_err());
+        assert!(!root.join("PROFILE.md").exists());
+        fs::remove_file(remote.join("PROJECT.md")).unwrap();
+        install_remote(&root,&remote,initial,meta(&remote)).unwrap();
+        assert_eq!(fs::read_to_string(root.join("PROFILE.md")).unwrap(),"new");
+        assert_eq!(fs::read_to_string(root.join("PROJECT.md")).unwrap(),"ours");
+        assert_eq!(api_changes(&root).unwrap(),["PROJECT.md"]);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn api_merges_by_id_rechecks_then_refreshes_local_baseline() {

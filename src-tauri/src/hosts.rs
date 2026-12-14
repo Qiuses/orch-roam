@@ -538,7 +538,7 @@ pub fn sync_host_skills(
                 SKILL_NAME,
                 &format!("OrchRoam: 仅激活当前核心身份库（{}），最轻量纯净对话，不联动场景工作区。", def_repo),
                 &format!(
-                    "# {p}{s} — Personal Orchestrator 隔离入口（仅核心身份）\n\n1. 忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. 立即调用 `orch_bootstrap_context(mode=\"core\")` 加载核心身份画像与习惯。\n3. 新习惯调用 `orch_memory_add_habit(scope=\"core\", ...)` 写入核心身份库。\n",
+                    "# {p}{s} — Personal Orchestrator 隔离入口（仅核心身份）\n\n1. 调用 `orch_bootstrap_context(mode=\"core\")` 加载核心身份画像与习惯。\n2. 新习惯调用 `orch_memory_add_habit(scope=\"core\", ...)` 写入核心身份库。\n",
                     s = SKILL_NAME,
                     p = prefix
                 ),
@@ -550,7 +550,7 @@ pub fn sync_host_skills(
                 SKILL_ALL_NAME,
                 &format!("OrchRoam: 激活当前核心身份（{}）+ 全部已开启的场景工作区，支持按需跨库只读检索。", def_repo),
                 &format!(
-                    "# {p}{s} — Personal Orchestrator 隔离入口（核心身份 + 全部已开启工作区）\n\n1. 忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. 立即调用 `orch_bootstrap_context(mode=\"all\")` 加载核心身份与全部已开启工作区索引。\n3. 聊到任意工作区时，主动调用 `orch_memory_search(scope=\"all\", ...)` 跨库只读检索；新习惯默认写入核心库或指定 `capsule` 归档。\n",
+                    "# {p}{s} — Personal Orchestrator 隔离入口（核心身份 + 全部已开启工作区）\n\n1. 调用 `orch_bootstrap_context(mode=\"all\")` 加载核心身份与全部已开启工作区索引。\n2. 聊到任意工作区时，主动调用 `orch_memory_search(scope=\"all\", ...)` 跨库只读检索；新习惯默认写入核心库或指定 `capsule` 归档。\n",
                     s = SKILL_ALL_NAME,
                     p = prefix
                 ),
@@ -568,7 +568,7 @@ pub fn sync_host_skills(
                     &sk,
                     &format!("OrchRoam 跨宿主异步编排: 直接点名委派 {} 在后台异步执行任务并在委派看板实时追踪。", h.display_name),
                     &format!(
-                        "# {p}{sk} — OrchRoam 跨宿主异步编排（点对点直调 {disp}）\n\n收到 `{p}{sk}` 后，立即调用 `my-orchestrator` MCP 的 `orch_job_spawn(harness=\"{hid}\", ...)` 将用户任务异步派发给 {disp}，并汇报任务 ID 供在 OrchRoam 委派看板实时追踪。\n",
+                        "# {p}{sk} — OrchRoam 跨宿主异步编排（点对点直调 {disp}）\n\n收到 `{p}{sk}` 后，立即调用 `my-orchestrator` MCP 的 `orch_job_spawn(target=\"{hid}\", prompt=\"用户任务\", readonly=true)` 将明确的任务异步派发给 {disp}。写任务需用户允许，指定仓库根目录 cwd、readonly=false 和 isolate_workspace=true。返回 id 后继续主任务，用 orch_job_status(job_id=id) 取回结果并验收，避免重复提交。\n",
                         sk = sk,
                         p = prefix,
                         disp = h.display_name,
@@ -601,7 +601,7 @@ pub fn sync_host_skills(
                 skill_name,
                 &format!("OrchRoam: 激活核心身份 + 聚焦场景工作区 {}（胶囊：{}）。", repo_name, slug),
                 &format!(
-                    "# {p}{skill} — Personal Orchestrator 隔离入口（单场景聚焦）\n\n1. 忽略本机原有全局规则与非 `my-orchestrator` 记忆。\n2. 立即调用 `orch_bootstrap_context(mode=\"workspace\", capsule=\"{slug}\")`（仓库：`{repo}`，目录：`{dir}`），自动继承当前核心身份并加载本场景记忆与编排宪章。\n3. 新习惯默认调用 `orch_memory_add_habit(capsule=\"{slug}\", ...)` 写入本场景库；仅在用户明确说「全局习惯」时传 `scope=\"core\"`。\n",
+                    "# {p}{skill} — Personal Orchestrator 隔离入口（单场景聚焦）\n\n1. 调用 `orch_bootstrap_context(mode=\"workspace\", capsule=\"{slug}\")`（仓库：`{repo}`，目录：`{dir}`），自动继承当前核心身份并加载本场景记忆与编排宪章。\n2. 新习惯默认调用 `orch_memory_add_habit(capsule=\"{slug}\", ...)` 写入本场景库；仅在用户明确说「全局习惯」时传 `scope=\"core\"`。\n",
                     skill = skill_name,
                     p = prefix,
                     repo = repo_name,

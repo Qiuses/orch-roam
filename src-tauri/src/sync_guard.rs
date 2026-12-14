@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fs, path::Path, process::Command};
 const ROOTS: &[&str] = &[
     "capsule.json", "orchestration.json", ".orch-index.json", "PROFILE.md",
     "PROJECT.md", "ROADMAP.md", "STYLE_GUIDE.md", "TOPICS.md", "SOURCES.md",
-    "SYNTHESIS.md", "memory", "evolution", "extensions", "sessions",
+    "SYNTHESIS.md", "memory", "evolution", "extensions", "sessions", "conversations",
 ];
 
 pub type Snapshot = BTreeMap<String, String>;
@@ -64,6 +64,7 @@ pub fn pending(root: &Path) -> Result<Vec<String>, String> {
     if !root.join(".git").is_dir() {
         return crate::github_api::api_changes(root);
     }
+    check_archives(root)?;
     let mut files = git_changes(root)?;
     // A rejected push leaves a clean worktree with an unpushed commit.
     if git(root, &["rev-parse", "HEAD"])? != git(root, &["rev-parse", "@{upstream}"])? {
@@ -72,7 +73,17 @@ pub fn pending(root: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-pub fn push(root: &Path, token: &str) -> Result<(), String> {
+fn check_archives(root: &Path) -> Result<(), String> {
+    // Ignored chat files must never be reported as successfully archived.
+    let ignored = git(root, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "sessions", "conversations"])?;
+    if ignored.split_terminator('\0').any(|p| p.ends_with(".jsonl.gz") || p.ends_with(".md") || p == "sessions/index.json") {
+        return Err("有会话归档被 Git 忽略。请检查仓库忽略规则，未推送或清理。".into());
+    }
+    Ok(())
+}
+
+fn checkpoint(root: &Path) -> Result<(), String> {
+    check_archives(root)?;
     let changes = git_changes(root)?;
     if !changes.is_empty() {
         let paths: Vec<_> = changes.iter().map(|s| s.get(3..).ok_or("Git 文件状态异常"))
@@ -86,11 +97,20 @@ pub fn push(root: &Path, token: &str) -> Result<(), String> {
         commit.extend_from_slice(&paths);
         git(root, &commit)?;
     }
+    Ok(())
+}
+
+pub fn push(root: &Path, token: &str) -> Result<(), String> {
+    checkpoint(root)?;
+    send_commit(root, token, true)
+}
+
+fn send_commit(root: &Path, token: &str, merge_rejection: bool) -> Result<(), String> {
     let send = || crate::roam_ops::run_git_with_token(
         &["push", "--porcelain", "origin", "HEAD"], token, Some(root));
     let mut result = send()?;
     // Do not retry authentication errors, policy failures or transport failures.
-    if !result.status.success() && String::from_utf8_lossy(&result.stdout)
+    if merge_rejection && !result.status.success() && String::from_utf8_lossy(&result.stdout)
         .lines().any(|line| line.starts_with("!\t") && line.contains("[rejected]")) {
         crate::git_merge::reconcile(root, token)
             .map_err(|e| format!("自动合并已停止，保留本地提交：{e}"))?;
@@ -100,12 +120,112 @@ pub fn push(root: &Path, token: &str) -> Result<(), String> {
         return Err(format!("推送失败，已保留本地提交，请检查网络或远端分歧：{}",
             String::from_utf8_lossy(&result.stderr)));
     }
+    verify_head(root, token)?;
     Ok(())
+}
+
+fn verify_head(root: &Path, token: &str) -> Result<String, String> {
+    let branch = git(root, &["symbolic-ref", "HEAD"])?;
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    let result = crate::roam_ops::run_git_with_token(
+        &["ls-remote", "--exit-code", "--refs", "origin", branch.trim()], token, Some(root))?;
+    if !result.status.success() || String::from_utf8_lossy(&result.stdout)
+        .split_whitespace().next() != Some(head.trim()) {
+        return Err("无法确认远端分支已指向本地提交。请重试双向同步，已保留工作副本。".into());
+    }
+    Ok(head.trim().to_string())
+}
+
+#[derive(Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction { Upload, Download, Both }
+
+#[derive(serde::Serialize)]
+pub struct Receipt {
+    pub revision: String,
+    pub pending: usize,
+    pub message: String,
+}
+
+pub fn synchronize_git(root: &Path, token: &str, direction: Direction) -> Result<Receipt, String> {
+    let before = git(root, &["rev-parse", "HEAD"])?;
+    checkpoint(root)?;
+    let mut remote = String::new();
+    if direction != Direction::Upload {
+        remote = crate::git_merge::integrate(root, token)?;
+    }
+    let local = git(root, &["rev-parse", "HEAD"])?;
+    if direction != Direction::Download {
+        if local.trim() != remote {
+            send_commit(root, token, false)
+                .map_err(|e| format!("未能确认上传。云端有更新时请选双向同步。{e}"))?;
+            remote = local.trim().to_string();
+        } else {
+            remote = verify_head(root, token)?;
+        }
+    }
+    let remaining = pending(root)?.len();
+    if direction != Direction::Download && remaining != 0 {
+        return Err("同步期间本地又有改动，请重新同步。".into());
+    }
+    let message = match direction {
+        Direction::Download if remaining > 0 => "已合入云端版本。本地改动仍待上传，未向云端写入。",
+        Direction::Download => "已拉取并核对云端版本，未向云端写入。",
+        Direction::Upload => "已核对上传结果，本地与远端提交一致。",
+        Direction::Both if local == before && local.trim() == remote => "已完成双向核对，当前版本一致。",
+        _ => "已完成双向同步，本地与远端提交一致。",
+    };
+    Ok(Receipt { revision: remote, pending: remaining, message: message.into() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_sync_handles_clean_pull_two_writers_and_conflicts() {
+        let dir = std::env::temp_dir().join(crate::jobs::gen_id("live-sync"));
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "--bare", "remote.git"]).unwrap();
+        git(&dir, &["clone", "remote.git", "a"]).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::write(a.join("PROJECT.md"), "initial").unwrap();
+        git(&a, &["add", "PROJECT.md"]).unwrap();
+        git(&a, &["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-m", "seed"]).unwrap();
+        git(&a, &["push", "-u", "origin", "HEAD"]).unwrap();
+        git(&dir, &["clone", "--depth", "1", "--no-local", "remote.git", "b"]).unwrap();
+        let run = |root: &Path, op| synchronize_git(root, "fixture", op);
+        let text = "# Example\n\nNew conversation";
+        let rel = crate::sessions::import_dialogue(&a, text).unwrap();
+        let seed = git(&a, &["rev-parse","HEAD"]).unwrap();
+        assert!(crate::chat_capture::verify_archive(&a,&rel,seed.trim(),"fixture").is_err());
+        let upload = run(&a,Direction::Upload).unwrap();
+        crate::chat_capture::verify_archive(&a,&rel,&upload.revision,"fixture").unwrap();
+        fs::write(a.join(&rel),"changed").unwrap();
+        assert!(crate::chat_capture::verify_archive(&a,&rel,&upload.revision,"fixture").is_err());
+        fs::write(a.join(&rel),text).unwrap();
+        assert_eq!(upload.pending,0);
+        assert_eq!(run(&b,Direction::Download).unwrap().revision,upload.revision);
+        assert_eq!(fs::read_to_string(b.join(&rel)).unwrap().replace("\r\n","\n"),text);
+        fs::write(a.join("PROFILE.md"), "profile").unwrap();
+        let published = run(&a,Direction::Both).unwrap();
+        fs::write(b.join("ROADMAP.md"), "local").unwrap();
+        assert!(run(&b,Direction::Download).unwrap().pending > 0);
+        assert_eq!(git(&dir,&["--git-dir=remote.git","rev-parse","HEAD"]).unwrap().trim(),published.revision);
+        assert_eq!(fs::read_to_string(b.join("PROFILE.md")).unwrap(),"profile");
+        let both = run(&b,Direction::Both).unwrap();
+        assert_eq!(run(&a,Direction::Both).unwrap().revision,both.revision);
+        assert_eq!(fs::read_to_string(a.join("ROADMAP.md")).unwrap(),"local");
+        fs::write(a.join("PROJECT.md"),"first").unwrap();
+        fs::write(b.join("PROJECT.md"),"second").unwrap();
+        run(&a,Direction::Upload).unwrap();
+        assert!(run(&b,Direction::Upload).is_err());
+        assert!(run(&b,Direction::Both).err().unwrap().contains("PROJECT.md"));
+        assert_eq!(fs::read_to_string(b.join("PROJECT.md")).unwrap(),"second");
+        assert_eq!(git(&dir,&["--git-dir=remote.git","show","HEAD:PROJECT.md"]).unwrap(),"first");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rejected_push_survives_retry_and_divergence() {

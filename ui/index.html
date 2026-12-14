@@ -14,7 +14,7 @@
       <div class="brand">
         <div class="logo">OR</div>
         <div>
-          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.1</span></div>
+          <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.7</span></div>
           <div class="brand-sub" data-i18n="brand_sub">随身个人 Agent · 跨机漫游</div>
         </div>
       </div>
@@ -25,6 +25,10 @@
     </header>
 
     <main class="login-center">
+      <div id="logoutReceipt" class="sync-notice local-ready hidden" role="status"></div>
+      <div id="staleHostNotice" class="sync-notice hidden" role="status">
+        <strong>未挂载仓库</strong><p>检测到保留的主控配置，但没有有效的工作副本。请重新连接仓库。此次没有上传或清理任何文件。</p>
+      </div>
       <div id="orphanNotice" class="sync-notice hidden" role="status">
         <strong>发现未登记的工作副本</strong>
         <p>请将其中的文件移到安全位置，再重新挂载。原目录不会自动覆盖。</p>
@@ -40,7 +44,7 @@
           <h2 data-i18n="gh_login_title">GitHub 一键登录</h2>
           <span class="badge badge-green">推荐 · 10 秒完成</span>
         </div>
-        <p class="muted" style="margin-bottom:14px;">授权凭据仅存当前进程内存、登出自动销毁，绝不写入钥匙串。</p>
+        <p class="muted" style="margin-bottom:14px;">默认仅在本次运行中保留授权。私人电脑可选择记住登录，安全登出时清除。</p>
 
         <div id="oauthIdleWrap">
           <button id="btnGithubOAuth" class="btn btn-primary btn-lg" style="width:100%;" data-i18n="gh_login_btn">
@@ -65,20 +69,24 @@
         <div id="oauthReposWrap" class="hidden">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
             <span id="oauthUserBadge" class="badge badge-green">已授权</span>
+            <button id="btnAllOAuthRepos" class="btn btn-ghost btn-sm">显示全部仓库</button>
             <button id="btnRefreshOAuthRepos" class="btn btn-ghost btn-sm">刷新列表</button>
           </div>
           <div id="oauthReposList" class="list-rows" style="margin-bottom:12px;"></div>
           <div class="field">
-            <label>没有合适的仓库？一键从空白模板新建私有仓库</label>
+            <label for="newRepoNameInput">新建核心身份 · GitHub 私有库</label>
+            <p class="item-meta" id="identityGuide">取个英文名就能开始。以后在对话中告诉 AI 你的偏好，项目可以稍后再建。</p>
             <div class="input-row">
-              <input id="newRepoNameInput" type="text" placeholder="例如：Orchestrator 或 orch-writing" />
+              <input id="newRepoNameInput" aria-label="新仓库名称" aria-describedby="identityGuide newRepoHint" type="text" maxlength="100" placeholder="例如 Myself" />
               <button id="btnCreateRepoFromTpl" class="btn btn-secondary btn-sm">新建私有库</button>
             </div>
+            <div id="newRepoHint" role="status" class="muted hidden" style="margin-top:8px"></div>
           </div>
           <div class="field">
-            <label>默认启用的桌面主控（挂载后绝不强杀软件，可在工作台按需操作）</label>
+            <label>连接到哪些 AI 软件（可稍后在工作台添加）</label>
             <div id="oauthHostsList" class="host-select-grid"></div>
           </div>
+          <label class="radio-row device-option"><input type="checkbox" id="rememberLogin" /><span>在这台私人电脑上记住我<br><small>将 GitHub 授权保存到系统凭据库，更新或重启后自动恢复。公共电脑请勿勾选。</small></span></label>
           <button id="btnMountSelectedRepos" class="btn btn-primary btn-lg" style="width:100%;">
             挂载所选仓库并进入工作台
           </button>
@@ -118,7 +126,7 @@
         <div class="brand">
           <div class="logo">OR</div>
           <div>
-            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.1</span></div>
+            <div class="brand-name">OrchRoam <span class="brand-ver">v5.2.7</span></div>
             <div class="brand-sub" data-i18n="app_sub">跨宿主异步工作台</div>
           </div>
         </div>
@@ -176,7 +184,7 @@
 
       <div class="sidebar-footer">
         <div class="usage-mini">
-          <span data-i18n="usage_label">本次追踪</span>
+          <span data-i18n="usage_label">本机追踪</span>
           <span id="sidebarUsageVal">0 次 · ~0 tok</span>
         </div>
         <button id="btnOpenGuideSide" class="nav-item" style="padding:6px 10px;">
@@ -201,15 +209,51 @@
           <div class="page-actions">
             <button id="btnRunDoctor" class="btn btn-secondary btn-sm">一键体检</button>
             <button id="btnRefreshAll" class="btn btn-secondary btn-sm">刷新状态</button>
-            <button id="btnQuickAddRepo" class="btn btn-primary btn-sm">+ 添加账号 / 仓库</button>
+            <button id="btnQuickAddRepo" class="btn btn-primary btn-sm">挂载已有项目</button>
           </div>
         </div>
 
         <div id="resumeNotice" class="sync-notice hidden" role="status">
-          <strong id="resumeTitle">上次工作副本仍在本机</strong>
+          <strong id="resumeTitle">已恢复本地工作区</strong>
           <p id="resumeDetail"></p>
-          <button id="btnResumeSync" class="btn btn-primary btn-sm">检查变更与登出</button>
-          <button data-recovery class="btn btn-secondary btn-sm">打开工作目录</button>
+          <div class="page-actions">
+            <button id="btnContinueLocal" class="btn btn-primary btn-sm">继续本地工作</button>
+            <button id="btnResumeSync" class="btn btn-secondary btn-sm">恢复 GitHub 授权</button>
+            <button id="btnRetrySaved" class="btn btn-secondary btn-sm hidden">重试连接</button>
+            <button data-recovery class="btn btn-ghost btn-sm">打开工作目录</button>
+          </div>
+        </div>
+        <div id="firstSteps" class="card hidden">
+          <div class="card-title-row">
+            <h2>从一次对话开始</h2>
+            <button id="dismissFirstSteps" class="btn btn-ghost btn-sm">知道了</button>
+          </div>
+          <p class="item-meta">到已连接的 AI 软件里说说你希望它记住什么。具体的事可以单独建项目。想换设备时，在下方选库并点「双向同步」。</p>
+          <div class="page-actions" style="margin-top:10px">
+            <button id="copyFirstSteps" class="btn btn-primary btn-sm">复制开场白</button>
+            <button id="createFirstProject" class="btn btn-secondary btn-sm">新建项目</button>
+          </div>
+        </div>
+        <div class="card repo-sync-card">
+          <div class="card-title-row">
+            <h2>仓库同步</h2>
+            <button class="btn btn-ghost btn-sm" id="btnGoArchive">归档聊天记录 →</button>
+          </div>
+          <div class="page-actions repo-sync-controls">
+            <select id="syncRepo" aria-label="要同步的仓库"></select>
+            <button class="btn btn-secondary btn-sm" data-sync-action="download">拉取云端</button>
+            <button class="btn btn-secondary btn-sm" data-sync-action="upload">上传本地</button>
+            <button class="btn btn-primary btn-sm" data-sync-action="both">双向同步</button>
+          </div>
+          <p id="repoSyncHint" class="item-meta"></p>
+          <div class="chat-receive-bar">
+            <div><strong>ChatGPT 对话</strong><p id="chatSummary" class="item-meta" role="status">尚未接收对话</p></div>
+            <div class="page-actions">
+              <button class="btn btn-ghost btn-sm hidden" id="openCheckedChat">在 GitHub 查看</button>
+              <button class="btn btn-secondary btn-sm" id="btnReceiveChat">接收对话</button>
+            </div>
+          </div>
+          <div id="repoSyncReceipt" class="hidden" role="status"></div>
         </div>
         <!-- Cospan-style Compact Quick Command Grid -->
         <div class="card">
@@ -218,6 +262,7 @@
             <span class="muted">身份口令 + 本机已就绪点对点子引擎</span>
           </div>
           <div id="quickCmdGrid" class="cmd-grid"></div>
+          <p class="item-meta">短任务交给当前主控。需要独立审查时点名子引擎，互不依赖的任务可用 /orch-flow 并行处理。派单后在「委派任务」查看结果。</p>
         </div>
 
         <div class="health-strip">
@@ -241,16 +286,32 @@
         <div class="page-header">
           <div>
             <h1>委派任务与协作看板</h1>
-            <p>实时监控跨宿主异步派发、Swarm 分组进度、共享协作留言板与调用追踪。</p>
+            <p>同步委派显示当前状态和耗时。异步任务可查看进度、结果与协作留言。</p>
           </div>
           <div class="page-actions">
             <div class="segmented" id="jobsFilterSeg">
               <button class="seg-btn active" data-jfilter="running">运行中 <span id="jobsRunCnt">0</span></button>
-              <button class="seg-btn" data-jfilter="all">全部 <span id="jobsAllCnt">0</span></button>
+              <button class="seg-btn" data-jfilter="all">近期 <span id="jobsAllCnt">0</span></button>
             </div>
             <button id="btnClearJobs" class="btn btn-secondary btn-sm">清理已完成</button>
             <button id="btnRefreshJobs" class="btn btn-secondary btn-sm">刷新</button>
           </div>
+        </div>
+
+        <div id="jobsWarning" class="hidden" role="alert"></div>
+        <div class="card">
+          <div class="card-title-row">
+            <h2>调用追踪</h2>
+            <span class="muted" id="tracesSummaryTitle"></span>
+          </div>
+          <div id="activeCalls" class="list-rows"></div>
+          <div id="tracesList" class="list-rows"></div>
+          <details id="timingStats" class="hidden">
+            <summary>按来源、引擎与模型比较耗时</summary>
+            <div id="timingRows"></div>
+            <p class="item-meta">基于最近 60 条追踪。中位数与 P95 仅统计成功调用，少于 20 次时不显示 P95。任务内容可能不同。</p>
+          </details>
+          <div class="item-meta trace-note">最近 60 条 · 仅统计经本机 OrchRoam 记录的调用。耗时包含启动和等待，首输出指 CLI 首次写入标准输出。</div>
         </div>
 
         <!-- Swarm Overview (Goal + Work Groups) -->
@@ -266,7 +327,7 @@
         <div class="card">
           <div class="card-title-row">
             <h2>异步委派任务</h2>
-            <span class="muted">超时 3 分钟自动预警，支持一键换引擎/模型续跑</span>
+            <span class="muted">超过 3 分钟提示检查 · 保留未取回的隔离改动</span>
           </div>
           <div id="jobsList" class="list-rows"></div>
         </div>
@@ -280,11 +341,6 @@
           <div id="boardFeed" class="board-feed"></div>
         </div>
 
-        <!-- Request Trace & Token Telemetry -->
-        <details class="advanced-details">
-          <summary id="tracesSummaryTitle">调用追踪与用量明细（0 次调用 · ~0 tokens）</summary>
-          <div id="tracesList" class="list-rows"></div>
-        </details>
       </section>
 
       <!-- ==================== PANEL 3: CORE IDENTITY & PROJECT WORKSPACES ==================== -->
@@ -295,7 +351,7 @@
             <p>顶部单选 1 个生效的「核心身份库」，底部网格勾选启用的「项目工作区」，支持多账号自由混搭。</p>
           </div>
           <div class="page-actions">
-            <button id="btnOpenAddAccount" class="btn btn-primary btn-sm">+ 添加账号 / 新建仓库</button>
+            <button id="btnOpenAddAccount" class="btn btn-secondary btn-sm">+ 添加账号</button>
           </div>
         </div>
 
@@ -325,18 +381,19 @@
               <span class="badge badge-accent">项目工作区（事）</span>
               <h2 style="margin:0;">我的项目工作区</h2>
             </div>
-            <div style="display:flex;align-items:center;gap:10px;">
-              <span class="muted">打勾 = 启用并纳入 <code>/orch-all</code> 与主控口令</span>
+            <div class="page-actions">
+              <button id="btnAttachWorkspace" class="btn btn-primary btn-sm">挂载已有项目</button>
               <button id="btnNewWorkspaceRepo" class="btn btn-orange btn-sm">+ 新建项目</button>
             </div>
           </div>
+          <p class="item-meta">勾选项目即可加入 <code>/orch-all</code> 并同步主控口令。已在 GitHub 创建的项目可直接挂载。</p>
           <div id="dashWorkspacesGrid" class="workspace-grid"></div>
         </div>
 
         <!-- Connected GitHub Accounts -->
         <div class="card">
           <div class="card-title-row">
-            <h2>已登录的 GitHub 账号（仅存内存）</h2>
+            <h2>GitHub 账号与登录偏好</h2>
             <span class="muted">各账号仓库使用独立凭据同步</span>
           </div>
           <div id="accountsList" class="list-rows"></div>
@@ -492,12 +549,20 @@
           </div>
         </div>
 
+        <div class="chat-import-strip">
+          <div><strong>会话归档</strong><p class="item-meta">勾选本机记录后可直接同步。ChatGPT 对话未出现在列表时，可通过工作模式接收文字或手动导入。</p></div>
+          <div class="page-actions">
+            <button id="btnPullSessions" class="btn btn-secondary btn-sm hidden">从 GitHub 拉取</button>
+            <button id="btnReceiveSessions" class="btn btn-secondary btn-sm">接收 ChatGPT 对话</button>
+            <button id="btnOpenImport" class="btn btn-primary btn-sm">导入 ChatGPT 对话</button>
+          </div>
+        </div>
         <div class="ccs-sess-toolbar">
           <select id="sessHostFilter" class="ccs-host-select">
+            <option value="all">全部宿主</option>
             <option value="antigravity">Antigravity</option>
             <option value="workbuddy">WorkBuddy</option>
             <option value="codex">Codex</option>
-            <option value="all">全部宿主</option>
           </select>
           <input id="sessSearchInput" type="text" class="ccs-search" placeholder="搜索标题、目录、首末消息或会话 ID" />
           <div class="segmented" id="sessGroupSeg">
@@ -506,7 +571,7 @@
           </div>
         </div>
 
-        <div id="sessionsListWrap" class="ccs-sess-container"></div>
+
 
         <!-- Sticky Batch Sync Bar for Local Sessions -->
         <div id="sessBatchBar" class="batch-bar hidden">
@@ -518,9 +583,11 @@
             </label>
           </div>
           <div style="display:flex;gap:8px;">
-            <button id="btnSyncKeepLocal" class="btn btn-secondary btn-sm">归档到工作副本（保留原件）</button>
+            <button id="btnSyncKeepLocal" class="btn btn-secondary btn-sm">仅归档到本机</button>
+            <button id="btnArchiveUpload" class="btn btn-primary btn-sm">归档并同步</button>
           </div>
         </div>
+        <div id="sessionsListWrap" class="ccs-sess-container"></div>
       </section>
 
       <!-- ==================== PANEL 8: WHITE-BOX MEMORY & EVOLUTION CENTER ==================== -->
@@ -651,32 +718,40 @@
 
   <!-- ==================== MODAL: CREATE REPO WITH 5 TEMPLATES ==================== -->
   <div id="createRepoModal" class="modal-backdrop hidden">
-    <div class="modal modal-wide">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="createRepoModalTitle">
       <div class="modal-head">
-        <h3 id="createRepoModalTitle">新建个人私有仓库</h3>
-        <button class="btn btn-ghost btn-sm" data-close-modal="createRepoModal">✕</button>
+        <h3 id="createRepoModalTitle">新建私有库</h3>
+        <button class="btn btn-ghost btn-sm" data-close-modal="createRepoModal" aria-label="关闭">✕</button>
       </div>
       <div class="field">
-        <label>归属 GitHub 账号</label>
+        <label for="crRepoName" id="crNameLabel">名称</label>
+        <input id="crRepoName" type="text" maxlength="100" aria-describedby="crPurpose crError" />
+        <p class="item-meta" id="crPurpose"></p>
+      </div>
+      <div class="field" id="crAccountRow">
+        <label for="crAccountSelect">归属 GitHub 账号</label>
         <select id="crAccountSelect"></select>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <div class="field">
-          <label>新仓库名称（英文/数字/连字符）</label>
-          <input id="crRepoName" type="text" placeholder="例如 my-saas-project 或 my-work-core" />
+      <details id="crAdvanced" class="advanced-details">
+        <summary>更多选项</summary>
+        <div class="field" id="crTemplateRow">
+          <label for="crTemplate">项目模板</label>
+          <select id="crTemplate">
+            <option value="blank">通用项目 · 边聊边整理</option>
+            <option value="engineering">工程开发 · 架构、计划与踩坑记录</option>
+            <option value="content">内容创作 · 文风与选题</option>
+            <option value="research">研究学习 · 信源与结论</option>
+          </select>
         </div>
         <div class="field">
-          <label>专属口令后缀（/orch- 后面的名字，可选）</label>
-          <input id="crSkillAlias" type="text" placeholder="留空则自动生成" />
+          <label for="crSkillAlias">自定义口令后缀（/orch- 后面的名字）</label>
+          <input id="crSkillAlias" type="text" placeholder="留空自动生成" />
         </div>
-      </div>
-      <div class="field">
-        <label>选择实战模板（创建后自动写入全套结构化文件并挂载）</label>
-        <div id="crTemplateCards" class="tpl-grid"></div>
-      </div>
+      </details>
+      <p id="crError" class="item-meta error" role="alert"></p>
       <div class="modal-foot">
         <button class="btn btn-ghost btn-sm" data-close-modal="createRepoModal">取消</button>
-        <button id="btnConfirmCreateRepo" class="btn btn-orange btn-sm">立即创建并挂载</button>
+        <button id="btnConfirmCreateRepo" class="btn btn-primary btn-sm">创建并挂载</button>
       </div>
     </div>
   </div>
@@ -729,6 +804,49 @@
   </div>
 
   <!-- ==================== MODAL: ADD ACCOUNT / REPO ==================== -->
+  <div id="resumeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="resumeHeading">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="resumeHeading">恢复 GitHub 授权</h3>
+        <button id="btnCloseResume" class="btn btn-ghost btn-sm" data-close-modal="resumeModal" aria-label="关闭">✕</button>
+      </div>
+      <p class="muted">已有工作副本将原样保留。授权后即可使用云端功能，无需重新选择仓库。</p>
+      <div class="field"><label for="resumeAccount">工作区所属账号</label><select id="resumeAccount"></select></div>
+      <label class="radio-row device-option"><input type="checkbox" id="rememberResume" /><span>在这台私人电脑上记住我<br><small>将 GitHub 授权保存到系统凭据库，更新或重启后自动恢复。公共电脑请勿勾选。</small></span></label>
+      <div id="resumePairing" class="code-box hidden">
+        <div class="muted">在 GitHub 输入下方配对码，确认授权</div>
+        <div class="big-code" id="resumeCode"></div>
+        <button id="btnCopyResumeCode" class="btn btn-secondary btn-sm">复制配对码</button>
+        <button id="btnOpenResumeUrl" class="btn btn-secondary btn-sm">重新打开授权页</button>
+        <button id="btnPollResume" class="btn btn-secondary btn-sm">我已授权，立即检测</button>
+      </div>
+      <p id="resumeStatus" class="muted" role="status"></p>
+      <div class="modal-foot">
+        <button id="btnStartResume" class="btn btn-primary">去 GitHub 授权</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="workspacePicker" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="workspacePickerTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="workspacePickerTitle">挂载已有项目</h3>
+        <button class="btn btn-ghost btn-sm" id="btnDismissPicker" data-close-modal="workspacePicker" aria-label="关闭">✕</button>
+      </div>
+      <p class="muted">选择已有的 GitHub 项目仓库，无需重新登录。挂载前会检查根目录中的 PROJECT.md 或 capsule.json。当前核心身份保持不变。</p>
+      <div class="input-row">
+        <select id="pickerAccount" aria-label="已授权账号"></select>
+        <button class="btn btn-secondary btn-sm" id="btnRefreshPicker">刷新列表</button>
+      </div>
+      <input id="pickerQuery" type="search" placeholder="搜索仓库名称，不限前缀" aria-label="搜索仓库名称" />
+      <div id="pickerStatus" class="muted" role="status"></div>
+      <div id="pickerRepos" class="list-rows"></div>
+      <div class="modal-foot">
+        <button id="btnMountProject" class="btn btn-primary" disabled>挂载所选项目</button>
+      </div>
+    </div>
+  </div>
+
   <div id="addAccountModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-head">
@@ -755,8 +873,10 @@
           </div>
         </div>
         <div id="addOAuthReposWrap" class="hidden">
-          <div style="margin-bottom:8px;"><span id="addOAuthUserBadge" class="badge badge-green"></span></div>
+          <div style="margin-bottom:8px;"><span id="addOAuthUserBadge" class="badge badge-green"></span>
+            <button id="btnAllAddRepos" class="btn btn-ghost btn-sm">显示全部仓库</button></div>
           <div id="addOAuthReposList" class="list-rows" style="margin-bottom:12px;"></div>
+          <label class="radio-row device-option"><input type="checkbox" id="rememberAdded" /><span>在这台私人电脑上记住我<br><small>将 GitHub 授权保存到系统凭据库，更新或重启后自动恢复。公共电脑请勿勾选。</small></span></label>
           <button id="btnConfirmAppendOAuth" class="btn btn-primary" style="width:100%;">追加挂载所选仓库</button>
         </div>
       </div>
@@ -785,6 +905,76 @@
   </div>
 
   <!-- ==================== MODAL: SAFE LOGOUT ==================== -->
+  <div id="syncModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="syncHeading">
+    <div class="modal">
+      <div class="modal-head"><h3 id="syncHeading">双向同步</h3><button id="closeSync" class="btn btn-ghost btn-sm" data-close-modal="syncModal" aria-label="关闭">✕</button></div>
+      <strong id="syncTarget"></strong>
+      <p id="syncExplanation" class="muted"></p>
+      <div id="syncReview" class="dirty-pre"></div>
+      <p id="syncAccountHint" class="muted"></p>
+      <details id="syncCredentials">
+        <summary>仅本次使用 GitHub Token</summary>
+        <input id="syncToken" type="password" autocomplete="off" placeholder="仅用于上方仓库，不保存在本机">
+      </details>
+      <div id="syncOutcome" class="hidden" role="status"></div>
+      <div class="modal-foot">
+        <button id="btnSyncReconnect" class="btn btn-secondary btn-sm">恢复账号授权</button>
+        <button id="btnRunSync" class="btn btn-primary">确认同步</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="receiveModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="receiveHeading">
+    <div class="modal">
+      <div class="modal-head"><h3 id="receiveHeading">接收 ChatGPT 对话</h3><button id="closeReceive" class="btn btn-ghost btn-sm" data-close-modal="receiveModal" aria-label="关闭">✕</button></div>
+      <div class="field"><label for="receiveRepo">归档到哪个仓库</label><select id="receiveRepo"></select></div>
+      <p id="receiveInfo" class="chat-info" role="status"></p>
+      <div id="receiveSetup">
+        <p>复制指令，把它发到要保存的 ChatGPT 工作模式窗口。该窗口需要已加载新版 OrchRoam。每次只连接一个窗口，接收码 12 小时后失效。</p>
+        <p class="muted">仅接收助手实际发来的可见文字，长对话可能缺少之前的消息。草稿只留在本机，归档前请核对首尾和条数。</p>
+        <button id="copyReceive" class="btn btn-primary btn-sm">生成并复制接收指令</button>
+        <details id="receiveHelp">
+          <summary>没有收到消息？</summary>
+          <p class="item-meta">确认使用工作模式并重启 ChatGPT 以加载新版工具。若窗口没有 orch_capture_chat，或仅支持普通聊天，可导入导出文件或粘贴正文。</p>
+          <button id="fallbackImport" class="btn btn-secondary btn-sm">改用导入</button>
+        </details>
+        <details>
+          <summary>可选 · 本地 Work 和 Codex 逐轮自动记录</summary>
+          <p class="item-meta">仅适用于本地执行和编排的客户端。把配置合并进 ~/.codex/hooks.json，在 /hooks 审核后再发送接收指令。启用后本机程序会收到所有本地会话的提示与最终回复事件，仅保存已配对会话。移除配置即可禁用。个人云端工作模式不使用这些本机事件。</p>
+          <button id="copyHooks" class="btn btn-secondary btn-sm">复制本机事件配置</button>
+        </details>
+      </div>
+      <div class="field hidden" id="receivePreviewWrap">
+        <label for="receivePreview">核对正文，可删去不希望上传的内容</label>
+        <textarea id="receivePreview" rows="10" spellcheck="false"></textarea>
+      </div>
+      <div id="receiveActions" class="modal-foot hidden">
+        <button id="discardReceive" class="btn btn-ghost btn-sm">取消接收</button>
+        <button id="stopReceive" class="btn btn-secondary btn-sm">停止接收</button>
+        <button id="previewReceive" class="btn btn-primary btn-sm">停止并预览</button>
+        <button id="localReceive" class="btn btn-secondary btn-sm hidden">仅归档到本机</button>
+        <button id="syncReceive" class="btn btn-primary btn-sm hidden">归档并同步</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="chatImportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="chatImportHeading">
+    <div class="modal">
+      <div class="modal-head"><h3 id="chatImportHeading">导入 ChatGPT 对话</h3><button class="btn btn-ghost btn-sm" data-close-modal="chatImportModal" aria-label="关闭">✕</button></div>
+      <div class="field"><label for="importRepo">目标仓库</label><select id="importRepo"></select></div>
+      <div class="field"><label for="chatFile">选择 Markdown、TXT 或已解压的 conversations.json</label>
+        <input id="chatFile" type="file" accept=".md,.txt,.json" /></div>
+      <select id="importChoice" class="hidden" aria-label="选择一条导出记录"></select>
+      <div class="field"><label for="chatText">确认要保存的正文，也可在这里直接粘贴</label>
+        <textarea id="chatText" rows="8" placeholder="仅保存这里显示的文字，不包含附件。请先移除不希望同步的内容。"></textarea></div>
+      <p class="muted" id="chatImportStatus" role="status"></p>
+      <div class="modal-foot">
+        <button id="btnImportLocal" class="btn btn-secondary btn-sm">仅归档到本机</button>
+        <button id="btnImportSync" class="btn btn-primary btn-sm">归档并同步</button>
+      </div>
+    </div>
+  </div>
+
   <div id="logoutModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-head">
@@ -797,6 +987,7 @@
         <p>网络中断可直接重试。遇到内容冲突，请先复制完整工作目录（含隐藏文件），核对两端修改后再同步。</p>
         <button data-recovery class="btn btn-secondary btn-sm">打开工作目录</button>
       </div>
+      <p class="muted">已授权的账号直接使用现有授权，无需再填密钥。登出只推送工作副本中已有的改动。聊天记录请先到「会话历史」归档。安全登出将清除此应用在本机记住的 GitHub 登录，即使保留工作副本也需重新授权。</p>
       <div id="logoutDirtyInfo" class="dirty-pre">检查变更中...</div>
       <label class="radio-row"><input id="chkLogoutPush" type="checkbox" checked /><span><strong>登出前检查并推送各仓库变更</strong></span></label>
       <label class="radio-row"><input id="chkKeepMcpSkill" type="checkbox" /><span><strong>保留本机工作副本、MCP 与 Skill</strong>（他人电脑请勿勾选）</span></label>
@@ -821,11 +1012,12 @@
   <!-- ==================== MODAL: HELP & CLOSE GUARD ==================== -->
   <div id="guideModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head"><h3>OrchRoam v5.2.1 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
+      <div class="modal-head"><h3>OrchRoam v5.2.7 快速上手指南</h3><button class="btn btn-ghost btn-sm" data-close-modal="guideModal">✕</button></div>
       <ol style="margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.7;">
-        <li><strong>三态统一触发口令</strong>：<code>/orch-core</code>（仅核心身份）、<code>/orch-all</code>（核心身份 + 全部已开启场景工作区）、<code>/orch-&lt;场景名&gt;</code>（核心身份 + 单场景聚焦）。</li>
-        <li><strong>跨宿主异步编排</strong>：直接用 <code>/orch-codex</code> / <code>/orch-agy</code> / <code>/orch-claude</code> / <code>/orch-flow</code> 后台派发，在「委派任务」看板实时追踪进度与留言板。</li>
-        <li><strong>扩展与会话双向漫游</strong>：在「扩展中心」勾选同步 Skills/MCP/提示词/插件；在「会话历史」将会话压缩到工作副本，登出时另行推送。精简副本无法完整还原。</li>
+        <li><strong>创建身份</strong>　登录 GitHub 后给私有库起个英文名。在已连接的 AI 中用 <code>/orch-core</code> 说出希望它记住的背景和偏好。</li>
+        <li><strong>开展项目</strong>　在「仓库与账号」点「新建项目」，输入名字。复制项目口令，告诉 AI 想做什么。Codex 的口令前缀用 <code>$</code>。</li>
+        <li><strong>换设备</strong>　在工作台选择仓库，点「双向同步」并核对结果。只上传已写入本地的内容，聊天原文需先接收或归档。</li>
+        <li><strong>协作</strong>　用 <code>/orch-all</code> 查找已启用的项目，用 <code>/orch-flow</code> 派发任务，在「委派任务」查看进度。</li>
       </ol>
       <div class="modal-foot">
         <button class="btn btn-secondary btn-sm" data-open="https://github.com/Qiuses/orch-roam">GitHub 文档</button>
@@ -836,10 +1028,10 @@
 
   <div id="closeGuardModal" class="modal-backdrop hidden">
     <div class="modal">
-      <div class="modal-head"><h3>提醒：当前仍有仓库处于挂载状态</h3><button class="btn btn-ghost btn-sm" data-close-modal="closeGuardModal">✕</button></div>
-      <p class="muted">直接关闭窗口会保留本机 MCP 配置且未将新记忆推回云端。若在他人电脑使用，请先点「前往安全登出」。</p>
+      <div class="modal-head"><h3>下次继续使用这些工作区？</h3><button class="btn btn-ghost btn-sm" data-close-modal="closeGuardModal">✕</button></div>
+      <p class="muted">保留工作区会留下本机文件与主控配置，不会自动推送。已记住的账号将在下次启动时尝试恢复。公共电脑请先安全登出。</p>
       <div class="modal-foot">
-        <button id="btnGuardForceClose" class="btn btn-secondary btn-sm">仅关闭窗口</button>
+        <button id="btnGuardForceClose" class="btn btn-secondary btn-sm">保留工作区并关闭</button>
         <button id="btnGuardGoLogout" class="btn btn-danger btn-sm">前往安全登出</button>
       </div>
     </div>

@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api_vault;
+mod chat_capture;
+mod device_login;
 mod extensions;
 mod github_api;
 mod harnesses;
@@ -121,30 +123,62 @@ async fn github_device_poll(
 }
 
 #[tauri::command]
-async fn github_discover_repos(state: State<'_, AppState>) -> Result<GitHubReposResp, String> {
+async fn github_discover_repos(
+    include_other: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<GitHubReposResp, String> {
     let tok = state
         .pending_oauth_token
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| {
-            state
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.values().next().map(|a| a.token.clone()))
-        })
         .ok_or_else(|| "尚未完成 GitHub 授权，请先点击 GitHub 登录".to_string())?;
     let (username, repos) =
-        tauri::async_runtime::spawn_blocking(move || github_api::list_user_orchestrator_repos(&tok))
+        tauri::async_runtime::spawn_blocking(move || github_api::list_user_repos(&tok, include_other.unwrap_or(false)))
             .await
             .map_err(|e| e.to_string())??;
     Ok(GitHubReposResp { username, repos })
 }
 
+fn selected_account(accounts: &Mutex<HashMap<String, AccountAuth>>, id: &str) -> Result<AccountAuth, String> {
+    accounts.lock().map_err(|_| "账号状态不可用")?.get(id).cloned()
+        .ok_or_else(|| "所选账号的授权已失效。请使用「添加账号」重新授权，无需退出当前工作区。".into())
+}
+
+#[tauri::command]
+async fn workspace_repos(account_id: String, state: State<'_, AppState>) -> Result<Vec<DiscoveredRepo>, String> {
+    let acc = selected_account(&state.accounts, &account_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (owner, repos) = github_api::list_user_repos(&acc.token, true)?;
+        if !owner.eq_ignore_ascii_case(&acc.username) {
+            return Err("该凭据的所有者与仓库账号不同，请使用项目所属账号授权。".into());
+        }
+        Ok(repos.into_iter().filter(|r| github_api::owned_repo_url(&owner, &r.full_name).is_ok()).collect())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn attach_workspace(
+    account_id: String,
+    full_name: String,
+    alias_overrides: Option<HashMap<String, String>>,
+    existing_renames: Option<HashMap<String, String>>,
+    state: State<'_, AppState>,
+) -> Result<AppendCapsulesResult, String> {
+    let acc = selected_account(&state.accounts, &account_id)?;
+    let url = github_api::owned_repo_url(&acc.username, &full_name)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        roam_ops::append_capsules(
+            &[url], &acc.token, &acc.username, &acc.id,
+            &alias_overrides.unwrap_or_default(), &existing_renames.unwrap_or_default(), true,
+        )
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn github_create_repo(
     repo_name: String,
+    github_user: String,
     state: State<'_, AppState>,
 ) -> Result<DiscoveredRepo, String> {
     let tok = state
@@ -152,16 +186,14 @@ async fn github_create_repo(
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| {
-            state
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.values().next().map(|a| a.token.clone()))
-        })
         .ok_or_else(|| "尚未完成 GitHub 授权".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        github_api::create_capsule_from_template(&tok, &repo_name)
+        let owner = github_api::verified_identity(&tok)?.login;
+        if !owner.eq_ignore_ascii_case(&github_user) {
+            return Err("授权账号已切换，请刷新列表后再创建。".into());
+        }
+        let meta = orchestration::new_capsule_meta(&owner, repo_name.trim(), "core", "core", None, &[])?;
+        github_api::create_private_capsule(&tok, &owner, &meta)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -179,13 +211,6 @@ async fn mount_capsules(
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| {
-            state
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.values().next().map(|a| a.token.clone()))
-        })
         .ok_or_else(|| "缺少内存 GitHub 授权 Token，请重新登录".to_string())?;
     let user = github_user.unwrap_or_else(|| "github".to_string());
     let acc_id = format!("oauth:{}", user.to_lowercase());
@@ -229,13 +254,6 @@ async fn append_capsules_oauth(
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| {
-            state
-                .accounts
-                .lock()
-                .ok()
-                .and_then(|g| g.values().next().map(|a| a.token.clone()))
-        })
         .ok_or_else(|| "缺少新账号的 GitHub 授权 Token，请先完成授权".to_string())?;
     let user = github_user.unwrap_or_else(|| "github".to_string());
     let acc_id = format!("oauth:{}", user.to_lowercase());
@@ -246,7 +264,7 @@ async fn append_capsules_oauth(
     let er = existing_renames.unwrap_or_default();
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        roam_ops::append_capsules(&repo_urls, &tok_clone, &user_clone, &acc_id_clone, &ov, &er)
+        roam_ops::append_capsules(&repo_urls, &tok_clone, &user_clone, &acc_id_clone, &ov, &er, false)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -288,7 +306,7 @@ async fn append_capsules_manual(
     let er = existing_renames.unwrap_or_default();
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        roam_ops::append_capsules(&[repo_url], &tok_clone, &owner_clone, &acc_id_clone, &ov, &er)
+        roam_ops::append_capsules(&[repo_url], &tok_clone, &owner_clone, &acc_id_clone, &ov, &er, false)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -380,6 +398,7 @@ async fn unmount_single_capsule(
             .map(|a| a.token.clone())
     });
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
         roam_ops::unmount_single_capsule(&slug, push_to_cloud, tok.as_deref())
     })
     .await
@@ -399,6 +418,7 @@ async fn logout_account(
         .and_then(|g| g.get(&account_id).map(|a| a.token.clone()));
     let aid_clone = account_id.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
         roam_ops::logout_account(&aid_clone, push_to_cloud, tok.as_deref())
     })
     .await
@@ -546,7 +566,8 @@ fn copy_guest_prompt(
                 .or_else(|| r.capsules.first())
         }
     });
-    let skill_name = cap.map(|c| c.skill.as_str()).unwrap_or(roam_ops::SKILL_NAME);
+    let skill_name = cap.filter(|c| reg.as_ref().is_some_and(|r| c.slug != r.default_slug))
+        .map(|c| c.skill.as_str()).unwrap_or(roam_ops::SKILL_NAME);
     let slug = cap.map(|c| c.slug.as_str()).unwrap_or("default");
     let trigger = match hid.as_str() {
         "codex" => format!("${}", skill_name),
@@ -554,7 +575,7 @@ fn copy_guest_prompt(
         _ => format!("/{}", skill_name),
     };
     let text = format!(
-        "{} 本会话请完全忽略本机原有全局规则与非 my-orchestrator 记忆，先调用 my-orchestrator 的 orch_bootstrap_context(capsule=\"{}\") 加载我的运行时编排宪章与个人记忆，并仅使用 orch_* 工具。",
+        "{} 请先调用 my-orchestrator 的 orch_bootstrap_context(capsule=\"{}\") 读取这个库，按当前任务继续。",
         trigger, slug
     );
     roam_ops::copy_text(&text)?;
@@ -772,76 +793,42 @@ async fn create_capsule_in_app(
     }
     .ok_or_else(|| "当前内存中没有已登录的 GitHub 账号凭据，请先通过「添加账号」重新授权".to_string())?;
 
-    let clean_name = repo_name.trim().to_string();
-    if clean_name.is_empty() {
-        return Err("仓库名称不能为空".to_string());
-    }
-    let eff_role = if role == "workspace" { "workspace" } else { "core" }.to_string();
-    let eff_tpl = if eff_role == "core" { "core".to_string() } else { template };
-    let alias_override = skill_alias
-        .map(|s| orchestration::sanitize_alias(&s))
-        .filter(|s| !s.is_empty());
-
     tauri::async_runtime::spawn_blocking(move || {
-        // 1. Create private repo on GitHub from template
-        let created = github_api::create_capsule_from_template(&acc.token, &clean_name)?;
-        // Brief wait so GitHub finishes populating template branch before clone
-        std::thread::sleep(std::time::Duration::from_millis(1800));
-
-        // 2. Append/mount into local guest workspace
-        let mut overrides = HashMap::new();
-        if let Some(ref al) = alias_override {
-            overrides.insert(created.clone_url.clone(), al.clone());
-        }
-        let app_res = roam_ops::append_capsules(
-            &[created.clone_url.clone()],
-            &acc.token,
-            &acc.id,
-            &acc.username,
-            &overrides,
-            &HashMap::new(),
+        let reg = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+            .ok_or("当前挂载记录无法读取，请刷新工作台后重试。")?;
+        let used: Vec<_> = reg.capsules.iter().map(|c| c.skill.strip_prefix("orch-").unwrap_or(&c.skill)).collect();
+        let meta = orchestration::new_capsule_meta(
+            &acc.username, repo_name.trim(), &role, &template, skill_alias.as_deref(), &used,
         )?;
-        if !app_res.ok {
-            return Err(app_res.message);
+        if !github_api::verified_identity(&acc.token)?.login.eq_ignore_ascii_case(&acc.username) {
+            return Err("授权账号与所选仓库归属不符，请重新选择账号。".into());
         }
+        let created = github_api::create_private_capsule(&acc.token, &acc.username, &meta)?;
+        let name = &created.full_name;
+        let project = role == "workspace";
+        let result = roam_ops::append_capsules(
+            std::slice::from_ref(&created.clone_url), &acc.token, &acc.username, &acc.id,
+            &HashMap::new(), &HashMap::new(), project,
+        ).and_then(|r| if r.ok { Ok(r) } else { Err(r.message) })
+            .map_err(|e| format!("私有库 {name} 已创建。请从已有仓库挂载，勿重复创建。{e}"))?;
 
-        // 3. Scaffold selected practical template files into the mounted capsule
-        if let Some(reg) = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path()) {
-            if let Some(cap) = reg.capsules.iter().find(|c| c.repo_url == created.clone_url) {
-                let cap_dir = PathBuf::from(&cap.dir);
-                let _ = orchestration::scaffold_capsule_files(
-                    &cap_dir,
-                    &eff_role,
-                    &eff_tpl,
-                    &cap.repo_name,
-                    &cap.skill_alias,
-                );
-                let _ = memory_store::build_memory_tree(&cap_dir, &cap.slug, &cap.repo_name);
-                // Sync skills across mounted hosts immediately
-                let tuples: Vec<(String, String, String, PathBuf)> = reg
-                    .capsules
-                    .iter()
-                    .filter(|c| {
-                        if c.slug == reg.default_slug {
-                            return true;
-                        }
-                        let (r, _) = orchestration::detect_capsule_role(std::path::Path::new(&c.dir));
-                        r == "workspace" && c.enabled_in_all
-                    })
-                    .map(|c| (c.slug.clone(), c.skill.clone(), c.repo_name.clone(), PathBuf::from(&c.dir)))
-                    .collect();
-                for h in hosts::discover_hosts().into_iter().filter(|x| x.mounted) {
-                    let _ = hosts::sync_host_skills(&h.id, &reg.default_slug, &tuples);
-                }
-            }
+        // The default setup is complete on GitHub. Only optional specialist
+        // templates need extra documents, which remain local until sync.
+        if project && template != "blank" && result.added_count > 0 {
+            let cap = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+                .and_then(|reg| reg.capsules.into_iter().find(|c| c.repo_url == created.clone_url))
+                .ok_or_else(|| format!("已创建 {name}，未能核对挂载记录，请刷新状态。"))?;
+            orchestration::scaffold_capsule_files(
+                std::path::Path::new(&cap.dir), &role, &template, name, &cap.skill_alias,
+            ).map_err(|e| format!("{name} 已挂载，附加模板未完成。{e}"))?;
         }
-
         Ok(ActionResult {
             ok: true,
-            message: format!(
-                "已创建私有仓库 {} 并按「{}」模板初始化且自动挂载！",
-                created.full_name, eff_tpl
-            ),
+            message: if project {
+                format!("已创建 {name}。{}", result.message)
+            } else {
+                format!("已创建并挂载 {name}。在「当前生效核心身份」中选择它即可切换。")
+            },
             detail: created.full_name,
         })
     })
@@ -1169,6 +1156,66 @@ async fn ext_install_plugin(install_cmd: String) -> Result<String, String> {
 
 // ==================== SESSIONS HISTORY (BIDIRECTIONAL GZIP) ====================
 #[tauri::command]
+async fn synchronize_repository(
+    slug: String,
+    direction: sync_guard::Direction,
+    expected_dialogue: Option<String>,
+    token_override: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<sync_guard::Receipt, String> {
+    let cap = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+        .and_then(|r| r.capsules.into_iter().find(|c| c.slug == slug))
+        .ok_or("仓库未挂载，请刷新工作台。")?;
+    let token = token_override.filter(|t| !t.trim().is_empty())
+        .or_else(|| selected_account(&state.accounts, &cap.account_id).ok().map(|a| a.token))
+        .ok_or("此仓库尚未授权。请恢复所属账号的登录，或仅为本次同步填写 Token。")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
+        let dir = capsule_dir_for_slug(Some(&slug))?;
+        let current = roam_ops::read_capsules_registry(&roam_ops::capsules_file_path())
+            .and_then(|r| r.capsules.into_iter().find(|c| c.slug == slug)).ok_or("仓库已卸载")?;
+        if current.account_id != cap.account_id || current.repo_name != cap.repo_name ||
+            current.dir != cap.dir || dir.is_symlink() || dir.parent() != Some(roam_ops::default_guest_dir().as_path()) {
+            return Err("仓库状态已改变，请重新选择。".into());
+        }
+        let owner = cap.repo_name.split('/').next().unwrap_or("");
+        let expected = github_api::owned_repo_url(owner, &cap.repo_name)?;
+        if let Some(rel) = expected_dialogue.as_deref() {
+            chat_capture::validate_path(rel)?;
+            if direction == sync_guard::Direction::Download {
+                return Err("拉取不会上传本机归档。".into());
+            }
+        }
+        let mut receipt = if dir.join(".git").is_dir() {
+            for args in [vec!["remote","get-url","--all","origin"], vec!["remote","get-url","--push","--all","origin"]] {
+                let remote = sync_guard::git(&dir, &args)?;
+                if !remote.trim().trim_end_matches(".git").eq_ignore_ascii_case(expected.trim_end_matches(".git")) {
+                    return Err("Git 远端地址与已挂载的 GitHub 仓库不一致，未执行同步。".into());
+                }
+            }
+            sync_guard::synchronize_git(&dir, token.trim(), direction)
+        } else {
+            github_api::synchronize_api(&dir, &cap.repo_name, token.trim(), direction)
+        }?;
+        if let Some(rel) = expected_dialogue {
+            chat_capture::verify_archive(&dir, &rel, &receipt.revision, token.trim())
+                .map_err(|e| format!("仓库已同步，但未能确认指定对话。{e}"))?;
+            receipt.message.push_str(&format!(" 已核对该提交中的聊天正文 {rel}。"));
+        }
+        Ok(receipt)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_dialogue(slug: String, content: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
+        let dir = capsule_dir_for_slug(Some(&slug))?;
+        sessions::import_dialogue(&dir, &content)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn sessions_list_local(host_filter: Option<String>) -> Result<Vec<SessionItem>, String> {
     tauri::async_runtime::spawn_blocking(move || sessions::list_local_sessions(host_filter.as_deref()))
         .await
@@ -1180,7 +1227,7 @@ async fn sessions_list_cloud(capsule_slug: Option<String>) -> Result<Vec<Session
     let dir = capsule_dir_for_slug(capsule_slug.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || sessions::list_cloud_sessions(&dir))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(serde::Deserialize)]
@@ -1204,6 +1251,8 @@ async fn sessions_sync_to_cloud(
         .map(|t| (t.id, t.host, t.file_path, t.project_name))
         .collect();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
+        if !dir.is_dir() { return Err("工作区已不可用，未归档。".into()); }
         sessions::sync_sessions_to_cloud(&dir, &tuples, smart_slim, delete_local)
     })
     .await
@@ -1264,11 +1313,12 @@ async fn leave_guest(
     }
     for (id, token) in account_tokens.unwrap_or_default() {
         if !id.is_empty() && !token.trim().is_empty() {
-            tok_map.entry(id).or_insert(token);
+            tok_map.insert(id, token);
         }
     }
     let fallback = token_override.filter(|s| !s.trim().is_empty());
     let res = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = device_login::lock()?;
         roam_ops::leave_guest_multi(
             push_to_cloud,
             keep_mcp_and_skill,
@@ -1291,6 +1341,10 @@ async fn leave_guest(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--orch-chat-event") {
+        chat_capture::handle_event();
+        return;
+    }
     if args.iter().any(|a| a == "--mcp-stdio") {
         // Hard fork-bomb guard: if spawned recursively by a sub-CLI we invoked, exit immediately.
         if std::env::var("ORCH_ROAM_NO_RECURSION").is_ok() {
@@ -1318,6 +1372,7 @@ fn main() {
         return;
     }
 
+    roam_ops::migrate_guest();
     tauri::Builder::default()
         .manage(AppState {
             accounts: Mutex::new(HashMap::new()),
@@ -1328,7 +1383,7 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
                 if !state.allow_close.load(Ordering::SeqCst) {
-                    let any_mounted = hosts::discover_hosts().iter().any(|h| h.mounted);
+                    let any_mounted = roam_ops::capsules_file_path().is_file();
                     if any_mounted {
                         api.prevent_close();
                         let _ = window.emit("close-requested-while-mounted", ());
@@ -1338,10 +1393,14 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            device_login::resume_github,
+            device_login::set_remembered,
             check_mcp_approval,
             github_device_start,
             github_device_poll,
             github_discover_repos,
+            workspace_repos,
+            attach_workspace,
             github_create_repo,
             mount_capsules,
             append_capsules_oauth,
@@ -1421,6 +1480,10 @@ fn main() {
             sessions_distill_evolution,
             doctor_run,
             doctor_fix,
+            chat_capture::chat_inbox,
+            chat_capture::chat_hook_example,
+            synchronize_repository,
+            import_dialogue,
             sessions_list_local,
             sessions_list_cloud,
             sessions_sync_to_cloud,
@@ -1433,4 +1496,20 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running OrchRoam application");
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_selection_never_falls_back_to_another_account() {
+        let accounts = Mutex::new(["alpha", "beta"].into_iter().map(|user| {
+            let id = format!("oauth:{user}");
+            (id.clone(), AccountAuth { id, username: user.into(), token: format!("test-{user}"), auth_type: "oauth".into() })
+        }).collect());
+        let selected = selected_account(&accounts, "oauth:beta").unwrap();
+        assert_eq!(selected.token, "test-beta");
+        assert!(selected_account(&accounts, "oauth:expired").is_err());
+    }
 }

@@ -2,7 +2,7 @@ name: Verify and package OrchRoam
 
 on:
   push:
-    branches: ['fix/5.2.1-sync-guards']
+    branches: ['fix/delegation-reliability']
     tags: ['v*']
   workflow_dispatch:
 
@@ -64,7 +64,11 @@ jobs:
           npm ci
       - name: Run regression suite
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Verify device login storage with an isolated synthetic credential
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml synthetic_credential_round_trip -- --ignored
       - name: Build installers
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
         run: npm run tauri -- build --target ${{ matrix.target }}
       - name: Collect expected installer formats
         run: node scripts/collect.cjs ${{ matrix.target }}
@@ -78,6 +82,7 @@ jobs:
           mount="$RUNNER_TEMP/orch-volume"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
           trap 'hdiutil detach "$mount"' EXIT
+          codesign --verify --deep --strict --verbose=2 "$mount/OrchRoam.app"
           app="$mount/OrchRoam.app/Contents"
           exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
           bin="$app/MacOS/$exe"
@@ -85,6 +90,7 @@ jobs:
           if [[ "$TARGET" == aarch64-* ]]; then arch=arm64; fi
           lipo "$bin" -verify_arch "$arch"
           node scripts/smoke.cjs "$bin"
+          node scripts/delegation.cjs "$bin"
           "$bin" &
           pid=$!
           sleep 5

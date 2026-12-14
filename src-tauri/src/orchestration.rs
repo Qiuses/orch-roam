@@ -10,6 +10,7 @@ pub const ORCHESTRATION_FILE: &str = "orchestration.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapsuleMeta {
     /// Suffix after `orch-`, e.g. `qiuses-orchestrator` or `writing`.
+    #[serde(default)]
     pub skill_alias: String,
     #[serde(default)]
     pub display_name: String,
@@ -275,6 +276,41 @@ pub fn default_alias_for(repo_full_name: &str) -> String {
     sanitize_alias(&cleaned)
 }
 
+/// Pick a distinct command before creating the private repository. Never
+/// silently replace a user-provided alias or an existing engine command.
+pub fn new_capsule_meta(
+    owner: &str, name: &str, role: &str, template: &str, requested: Option<&str>,
+    used: &[&str],
+) -> Result<CapsuleMeta, String> {
+    crate::github_api::validate_new_name(name)?;
+    if !matches!((role, template), ("core", "core") | ("workspace", "blank" | "engineering" | "content" | "research")) {
+        return Err("请选择有效的仓库类型和模板".into());
+    }
+    let taken = |s: &str| used.contains(&s) || matches!(s,
+        "core" | "all" | "flow" | "agy" | "codex" | "claude" | "workbuddy" | "opencode" | "api");
+    let skill_alias = if let Some(custom) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let alias = sanitize_alias(custom);
+        if taken(&alias) {
+            return Err(format!("口令 /orch-{alias} 已被占用。请换个口令或留空自动生成。"));
+        }
+        alias
+    } else {
+        let base = default_alias_for(&format!("{owner}/{name}"));
+        let mut alias = base.clone();
+        let mut n = 2;
+        while taken(&alias) {
+            let suffix = format!("-{n}");
+            alias = format!("{}{suffix}", base[..base.len().min(42 - suffix.len())].trim_end_matches('-'));
+            n += 1;
+        }
+        alias
+    };
+    Ok(CapsuleMeta {
+        skill_alias, display_name: name.to_string(), enabled_in_all: None,
+        role: role.to_string(), template: template.to_string(),
+    })
+}
+
 pub fn full_skill_name(alias: &str) -> String {
     format!("orch-{}", sanitize_alias(alias))
 }
@@ -283,7 +319,9 @@ pub fn read_capsule_meta(dir: &Path) -> Option<CapsuleMeta> {
     let p = dir.join(CAPSULE_META_FILE);
     let raw = fs::read_to_string(&p).ok()?;
     let mut meta = serde_json::from_str::<CapsuleMeta>(&raw).ok()?;
-    meta.skill_alias = sanitize_alias(&meta.skill_alias);
+    if !meta.skill_alias.trim().is_empty() {
+        meta.skill_alias = sanitize_alias(&meta.skill_alias);
+    }
     Some(meta)
 }
 
@@ -326,6 +364,14 @@ pub fn detect_capsule_role(dir: &Path) -> (String, String) {
     ("core".to_string(), "core".to_string())
 }
 
+pub fn capsule_purpose(role: &str) -> &'static str {
+    if role == "workspace" {
+        "围绕这个项目的目标，按需整理资料、决定和进展，让下次可以接着做。项目内容只留在本项目。"
+    } else {
+        "在日常交流中逐步了解我，根据我明确表达的背景和长期偏好完善核心身份，随我的更正更新。"
+    }
+}
+
 pub fn extract_capsule_summary(dir: &Path, role: &str) -> String {
     let target = if role == "workspace" {
         dir.join("PROJECT.md")
@@ -334,9 +380,9 @@ pub fn extract_capsule_summary(dir: &Path, role: &str) -> String {
     };
     let Ok(raw) = fs::read_to_string(&target) else {
         return if role == "workspace" {
-            "点击「编辑档案」补充项目目标与当前进度".to_string()
+            "用项目口令告诉 AI 你想做什么，资料和进展可以边聊边整理。".to_string()
         } else {
-            "点击「编辑身份画像」补充个人背景与沟通风格".to_string()
+            "用 /orch-core 开始对话，告诉 AI 你希望它记住什么。".to_string()
         };
     };
     for line in raw.lines() {
@@ -353,7 +399,7 @@ pub fn extract_capsule_summary(dir: &Path, role: &str) -> String {
             return cleaned.chars().take(64).collect();
         }
     }
-    "已初始化，点击编辑完善内容".to_string()
+    "已就绪，可在对话中逐步完善。".to_string()
 }
 
 pub fn scaffold_capsule_files(
@@ -377,7 +423,7 @@ pub fn scaffold_capsule_files(
     let meta = CapsuleMeta {
         skill_alias: sanitize_alias(skill_alias),
         display_name: repo_name.split('/').last().unwrap_or(repo_name).to_string(),
-        enabled_in_all: Some(true),
+        enabled_in_all: read_capsule_meta(dir).and_then(|m| m.enabled_in_all),
         role: eff_role.to_string(),
         template: eff_tpl.to_string(),
     };
@@ -389,7 +435,9 @@ pub fn scaffold_capsule_files(
         "research" => "research",
         _ => "general",
     };
-    save_orchestration(dir, &preset_config(preset_name))?;
+    if !dir.join(ORCHESTRATION_FILE).exists() {
+        save_orchestration(dir, &preset_config(preset_name))?;
+    }
 
     let write_if_missing = |rel: &str, body: &str| -> Result<(), String> {
         let p = dir.join(rel);
@@ -404,18 +452,7 @@ pub fn scaffold_capsule_files(
 
     match eff_tpl {
         "core" => {
-            write_if_missing(
-                "PROFILE.md",
-                &format!(
-                    "# 个人核心身份画像（{}）\n\n## 我是谁\n- 角色与领域：填写你的核心职业/身份（例如：全栈独立开发者 / 产品经理 / 研究者）\n- 当前重心：填写近期最关注的 1~2 件事\n\n## 沟通与输出偏好\n- 语言风格：简洁直接、结论先行、不铺垫不奉承\n- 格式偏好：优先给可执行方案和对比结论，少说车轱辘话\n\n## 雷区与底线\n- 不确定就直说，绝不编造事实、数据或链接\n- 未经明确允许，禁止自动执行破坏性操作或 git commit\n",
-                    meta.display_name
-                ),
-            )?;
-            write_if_missing(
-                "memory/habits.md",
-                "# 跨项目长期习惯\n\n> 记录「换个项目依然成立」的个人习惯；单项目细节请写到对应项目工作区。\n",
-            )?;
-            write_if_missing("memory/decisions.jsonl", "")?;
+            write_if_missing("PROFILE.md", &format!("# {}\n", meta.display_name))?;
         }
         "engineering" => {
             write_if_missing(
@@ -434,8 +471,6 @@ pub fn scaffold_capsule_files(
                 "# 项目踩坑录\n\n> 记录本项目已踩过的坑与根因，避免 AI 在后续迭代中重复犯错。\n",
             )?;
             write_if_missing("memory/decisions.jsonl", "")?;
-            // Remove template PROFILE.md if cloned from legacy template so role stays crisp
-            let _ = fs::remove_file(dir.join("PROFILE.md"));
         }
         "content" => {
             write_if_missing(
@@ -455,7 +490,6 @@ pub fn scaffold_capsule_files(
             )?;
             write_if_missing("ROADMAP.md", "# 创作计划\n\n- [ ] 完善账号定位与文风样本\n")?;
             write_if_missing("memory/decisions.jsonl", "")?;
-            let _ = fs::remove_file(dir.join("PROFILE.md"));
         }
         "research" => {
             write_if_missing(
@@ -475,19 +509,9 @@ pub fn scaffold_capsule_files(
             )?;
             write_if_missing("ROADMAP.md", "# 研究进度\n\n- [ ] 收集一手资料并建立基线判断\n")?;
             write_if_missing("memory/decisions.jsonl", "")?;
-            let _ = fs::remove_file(dir.join("PROFILE.md"));
         }
         _ => {
-            write_if_missing(
-                "PROJECT.md",
-                &format!(
-                    "# 项目简报：{}\n\n## 目标与背景\n- 说明这个工作区的核心目标与使用场景\n\n## 关键约定\n- \n",
-                    meta.display_name
-                ),
-            )?;
-            write_if_missing("ROADMAP.md", "# 当前进度与待办\n\n- [ ] 下一步行动：\n")?;
-            write_if_missing("memory/decisions.jsonl", "")?;
-            let _ = fs::remove_file(dir.join("PROFILE.md"));
+            write_if_missing("PROJECT.md", &format!("# {}\n", meta.display_name))?;
         }
     }
     Ok(())
@@ -663,6 +687,35 @@ pub fn compile_runtime_charter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_capsules_have_distinct_commands_and_neutral_defaults() {
+        let core = new_capsule_meta("demo", "Myself", "core", "core", None, &[]).unwrap();
+        let project = new_capsule_meta("demo", "Myself", "workspace", "blank", None, &[&core.skill_alias]).unwrap();
+        assert_eq!(core.skill_alias, "demo-myself");
+        assert_eq!(project.skill_alias, "demo-myself-2");
+        assert!(new_capsule_meta("demo", "Notes", "workspace", "blank", Some("/orch-core"), &[]).is_err());
+        assert!(new_capsule_meta("demo", "Notes", "workspace", "core", None, &[]).is_err());
+        let name = "x".repeat(70);
+        let base = default_alias_for(&format!("demo/{name}"));
+        let other = new_capsule_meta("demo", &name, "workspace", "blank", None, &[&base]).unwrap();
+        assert_ne!(sanitize_alias(&other.skill_alias), base);
+    }
+
+    #[test]
+    fn role_switch_keeps_profile_and_existing_configuration() {
+        let root = std::env::temp_dir().join(format!("orch-roles-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("PROFILE.md"), "original").unwrap();
+        fs::write(root.join(ORCHESTRATION_FILE), "custom").unwrap();
+        for tpl in ["blank", "engineering", "research", "content"] {
+            scaffold_capsule_files(&root, "workspace", tpl, "demo/work", "work").unwrap();
+            assert_eq!(detect_capsule_role(&root).0, "workspace");
+            assert_eq!(fs::read_to_string(root.join("PROFILE.md")).unwrap(), "original");
+            assert_eq!(fs::read_to_string(root.join(ORCHESTRATION_FILE)).unwrap(), "custom");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn test_alias_sanitization() {

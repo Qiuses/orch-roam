@@ -61,7 +61,7 @@ let memPitfallsCache = "";
 let memEvolutionsCache = [];
 
 // Create Repo Modal state
-let createRepoChoice = { role: "workspace", template: "engineering" };
+let createRepoRole = "workspace";
 
 // ==================== I18N (中 / EN) ====================
 const I18N = {
@@ -84,7 +84,7 @@ const I18N = {
     nav_ext: "扩展中心",
     nav_sessions: "会话历史",
     nav_memory: "记忆中心",
-    usage_label: "本次追踪",
+    usage_label: "本机追踪",
     safe_logout: "安全登出",
     wb_sub: "一键复制跨宿主触发口令，按主控独立检测 MCP 与 Skill 就绪状态。",
   },
@@ -107,7 +107,7 @@ const I18N = {
     nav_ext: "Extensions",
     nav_sessions: "Sessions",
     nav_memory: "Memory",
-    usage_label: "Session Trace",
+    usage_label: "Local Trace",
     safe_logout: "Safe Logout",
     wb_sub: "Click any command to copy, and manage per-host MCP & Skill readiness safely.",
   },
@@ -264,6 +264,11 @@ document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => btn.addEventLi
 document.querySelectorAll("[data-close-modal]").forEach((btn) => {
   btn.addEventListener("click", () => {
     $(btn.dataset.closeModal).classList.add("hidden");
+    if (btn.dataset.closeModal === "syncModal") closeLiveSync();
+    if (btn.dataset.closeModal === "chatImportModal") resetImport();
+    if (btn.dataset.closeModal === "receiveModal") resetReceive();
+    if (btn.dataset.closeModal === "resumeModal") resetResume();
+    if (btn.dataset.closeModal === "workspacePicker") resetWorkspacePicker();
     if (btn.dataset.closeModal === "addAccountModal") stopOAuthFlow(addOAuth);
   });
 });
@@ -277,7 +282,7 @@ async function refreshStatus() {
   try {
     statusData = await invoke("get_status");
     renderAll();
-    loadJobsBoard(true);
+    if (statusData.mounted) loadJobsBoard(true);
   } catch (e) {
     showToast("获取状态失败：" + e, true);
   }
@@ -287,7 +292,18 @@ function renderAll() {
   const s = statusData;
   if (!s) return;
   $("orphanNotice").classList.toggle("hidden", !s.unregistered_workspace);
+  $("staleHostNotice").classList.toggle("hidden", !!s.mounted || !!s.unregistered_workspace || !s.mounted_hosts?.length);
   if (!s.mounted) {
+    liveSync.receipts.clear();
+    ++inbox.generation;
+    inbox.expected.clear();
+    inbox.verified.clear();
+    inbox.draft=null;
+    resetReceive();
+    $("receiveModal").classList.add("hidden");
+    recovery.dismissed = false;
+    recovery.failures.clear();
+    $("firstSteps").classList.add("hidden");
     $("view-login").classList.remove("hidden");
     $("view-app").classList.add("hidden");
     if (durationTimer) clearInterval(durationTimer);
@@ -297,6 +313,7 @@ function renderAll() {
     return;
   }
 
+  $("logoutReceipt").classList.add("hidden");
   $("view-login").classList.add("hidden");
   $("view-app").classList.remove("hidden");
   startDurationTicker(s.started_at_ms);
@@ -312,14 +329,7 @@ function renderAll() {
   const attentionHosts = mountedHosts.filter((h) => !h.ready);
   const dirtyCount = (s.dirty_files || []).length;
 
-  const signedIn = new Set((s.accounts || []).map(a => a.id));
-  const recovered = caps.some(c => !signedIn.has(c.account_id)) || s.unregistered_workspace;
-  $("resumeNotice").classList.toggle("hidden", !recovered);
-  $("resumeTitle").textContent = s.unregistered_workspace ? "发现未登记的工作副本" : "上次工作副本仍在本机";
-  $("resumeDetail").textContent = s.unregistered_workspace
-    ? "请打开工作目录，先备份未登记的内容。"
-    : dirtyCount ? `有 ${dirtyCount} 项待核对。请按仓库所属账号补充授权后同步。` : "暂未检测到待同步变更。登出时将再次检查。";
-  $("sidebarStatusText").textContent = `已连接 ${caps.length} 仓库 · ${signedIn.size} 账号已授权`;
+  renderRecovery(s);
   $("navBadgeRepos").textContent = String(caps.length);
   $("navBadgeWorkbench").classList.toggle("hidden", attentionHosts.length === 0);
   $("navBadgeWorkbench").textContent = String(attentionHosts.length);
@@ -349,6 +359,11 @@ function syncCapsuleSelectors(caps) {
   if (!extCapsuleSlug || !caps.some((c) => c.slug === extCapsuleSlug)) extCapsuleSlug = defSlug;
   if (!sessCapsuleSlug || !caps.some((c) => c.slug === sessCapsuleSlug)) sessCapsuleSlug = defSlug;
 
+  const lastRepo = $("syncRepo").value;
+  $("syncRepo").innerHTML = opts;
+  $("syncRepo").value = caps.some(c=>c.slug===lastRepo) ? lastRepo : defSlug;
+  renderSyncCard();
+  pollInbox();
   $("orchCapsuleSelect").innerHTML = opts;
   $("orchCapsuleSelect").value = currentOrchSlug;
   $("extCapsuleSelect").innerHTML = opts;
@@ -489,29 +504,78 @@ function renderHostCenter(hosts, caps) {
 }
 
 // ==================== PANEL 2: DELEGATED JOBS & SWARM BOARD ====================
+let boardRequest = 0;
+function boardWarning(message) {
+  $("jobsWarning").textContent = message;
+  $("jobsWarning").classList.toggle("hidden", !message);
+}
+
+function boardUsage(snap) {
+  const total = snap.total_calls || 0;
+  const unknown = snap.unknown_usage || 0;
+  if (!total) return snap.active_calls?.length ? "等待结果" : "暂无已结束调用";
+  if (unknown === total) return `${total} 次 · 用量未知`;
+  return `${total} 次 · ~${snap.total_tokens_est} tok${unknown ? "（另有 " + unknown + " 次未知）" : ""}`;
+}
+
 async function loadJobsBoard(silent = false) {
   if (!invoke) return;
+  const seq = ++boardRequest;
   try {
-    jobsSnap = await invoke("jobs_snapshot");
-    const runCnt = jobsSnap.running_count || 0;
+    const snapshot = await invoke("jobs_snapshot");
+    if (seq !== boardRequest || !statusData?.mounted) return;
+    jobsSnap = snapshot;
+    boardWarning((snapshot.warnings || []).join(" · "));
+    const runCnt = (jobsSnap.running_count || 0) + (jobsSnap.active_calls || []).length;
     $("navBadgeJobs").classList.toggle("hidden", runCnt === 0);
     $("navBadgeJobs").textContent = String(runCnt);
-    $("sidebarUsageVal").textContent = `${jobsSnap.total_calls} 次 · ~${jobsSnap.total_tokens_est} tok`;
+    $("sidebarUsageVal").textContent = boardUsage(jobsSnap);
     if (currentTab === "jobs" || !silent) renderJobsBoard();
   } catch (e) {
+    if (seq !== boardRequest || !statusData?.mounted) return;
+    boardWarning("看板刷新失败，当前内容可能已过期。请检查数据目录权限后刷新。");
     if (!silent) showToast("加载任务板失败：" + e, true);
   }
+}
+
+function renderTimings(traces) {
+  const groups = new Map();
+  for (const t of traces) {
+    if (!["sync", "async"].includes(t.kind)) continue;
+    const key = JSON.stringify([t.source, t.target, t.model, t.quick, t.kind]);
+    if (!groups.has(key)) groups.set(key, {t, success:[], total:0});
+    const group = groups.get(key);
+    group.total++;
+    if (t.ok) group.success.push(t.duration_ms);
+  }
+  const seconds = ms => (ms / 1000).toFixed(2) + " s";
+  $("timingStats").classList.toggle("hidden", !groups.size);
+  $("timingRows").innerHTML = Array.from(groups.values(), ({t, success, total}) => {
+    success.sort((a,b) => a-b);
+    const n = success.length;
+    const median = (success[Math.floor((n-1)/2)] + success[Math.floor(n/2)]) / 2;
+    const stats = [`成功 ${n}/${total}`, n ? "中位数 " + seconds(median) : "",
+      n >= 20 ? "P95 " + seconds(success[Math.ceil(.95*n)-1]) : ""].filter(Boolean);
+    const label = `${t.source} → ${t.target} · ${t.model || "default"} · ${t.kind === "async" ? "异步" : "同步"}${t.quick ? " · 轻量" : ""}`;
+    return `<div class="card-title-row"><span>${escapeHtml(label)}</span><span>${stats.join(" · ")}</span></div>`;
+  }).join("");
 }
 
 function renderJobsBoard() {
   if (!jobsSnap) return;
   $("jobsRunCnt").textContent = String(jobsSnap.running_count || 0);
   $("jobsAllCnt").textContent = String((jobsSnap.jobs || []).length);
-  $("tracesSummaryTitle").textContent = `调用追踪与用量明细（${jobsSnap.total_calls} 次调用 · ~${jobsSnap.total_tokens_est} tokens）`;
+  $("tracesSummaryTitle").textContent = boardUsage(jobsSnap);
+  const active = j => ["running", "cancelling"].includes(j.status);
 
   // Swarm Overview
   const latestFlow = (jobsSnap.flows || [])[0];
-  if (latestFlow) {
+  if (latestFlow && latestFlow.groups.some(g => g.job_ids.some(id => jobsSnap.jobs.some(j => j.id === id)))) {
+    const ids = latestFlow.groups.flatMap(g => g.job_ids);
+    const members = jobsSnap.jobs.filter(j => ids.includes(j.id));
+    $("swarmGoalBadge").textContent = members.some(active) ? "团队协作中" :
+      members.length < ids.length ? "部分记录不可见" :
+      members.every(j => j.status === "done") ? "全部完成" : "存在失败或取消";
     $("swarmOverviewCard").classList.remove("hidden");
     $("swarmGoalTitle").textContent = `协作目标：${latestFlow.goal}`;
     const jobMap = new Map((jobsSnap.jobs || []).map((j) => [j.id, j]));
@@ -533,27 +597,31 @@ function renderJobsBoard() {
   }
 
   // Jobs list
-  const list = (jobsSnap.jobs || []).filter((j) => (jobsFilter === "running" ? j.status === "running" : true));
+  const list = (jobsSnap.jobs || []).filter((j) => (jobsFilter === "running" ? active(j) : true));
   const retryOptions = [
     ...(statusData?.sub_harnesses || []).filter((h) => h.callable).map((h) => `<option value="${escapeHtml(h.id)}">${escapeHtml(h.display_name)}</option>`),
     ...(apiVaultState?.models || []).filter((m) => m.enabled).map((m) => `<option value="api:${escapeHtml(m.id)}">API: ${escapeHtml(m.display_name)}</option>`),
   ].join("");
 
+  const opened = new Set(Array.from($("jobsList").querySelectorAll("details[open]"), d => d.dataset.output));
+  const selected = new Map(Array.from($("jobsList").querySelectorAll(".retry-sel"), s => [s.dataset.retrySel, s.value]));
   if (!list.length) {
-    $("jobsList").innerHTML = `<div class="empty-state"><strong>当前暂无${jobsFilter === "running" ? "运行中的" : ""}委派任务</strong>通过 /orch-codex、/orch-agy、/orch-claude 或 /orch-flow 派发异步任务后，进度与协作记录会实时显示在这里。</div>`;
+    $("jobsList").innerHTML = `<div class="empty-state"><strong>当前暂无${jobsFilter === "running" ? "运行中的" : ""}委派任务</strong>${jobsFilter === "running" && jobsSnap.jobs.length ? "点「近期」查看已结束的任务。" : "使用 /orch-codex、/orch-agy 或 /orch-flow 派发后台任务。同步调用见上方追踪。"}</div>`;
   } else {
     $("jobsList").innerHTML = list
       .map((j) => {
         const badge =
-          j.stalled ? `<span class="badge badge-red">疑似卡死 · 请处理</span>` :
+          j.status === "interrupted" ? `<span class="badge badge-red">连接中断 · 结果待核对</span>` :
+          j.stalled ? `<span class="badge badge-red">已超过 3 分钟</span>` :
           j.status === "running" ? `<span class="badge badge-blue">运行中</span>` :
           j.status === "done" ? `<span class="badge badge-green">已完成</span>` :
-          j.status === "cancelled" ? `<span class="badge">已终止</span>` :
+          j.status === "cancelling" ? `<span class="badge">正在取消</span>` :
+          j.status === "cancelled" ? `<span class="badge">已取消等待</span>` :
           `<span class="badge badge-red">失败</span>`;
         const sec = ((j.duration_ms || 0) / 1000).toFixed(1) + "s";
         const bodyOut = j.output || j.error || "";
         return `<div class="item-row" style="flex-direction:column;align-items:stretch;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
             <div class="item-title">
               <strong>${escapeHtml(j.role || j.target)}</strong>
               <code>${escapeHtml(j.target)}</code>
@@ -562,18 +630,23 @@ function renderJobsBoard() {
               <span class="muted">${sec}</span>
             </div>
             <div class="item-actions">
-              ${j.status === "running" ? `<button class="btn btn-danger-outline btn-sm" data-job-cancel="${escapeHtml(j.id)}">终止</button>` : ""}
-              ${(j.stalled || j.status === "failed" || j.status === "cancelled") && retryOptions ? `<select class="retry-sel" data-retry-sel="${escapeHtml(j.id)}" style="width:130px;padding:4px 6px;font-size:11.5px;">${retryOptions}</select><button class="btn btn-primary btn-sm" data-job-retry="${escapeHtml(j.id)}">换模型续跑</button>` : ""}
+              ${j.status === "running" ? `<button class="btn btn-danger-outline btn-sm" data-job-cancel="${escapeHtml(j.id)}">请求取消</button>` : ""}
+              ${(j.status === "failed" || (j.status === "cancelled" && j.readonly)) && retryOptions ? `<select class="retry-sel" data-retry-sel="${escapeHtml(j.id)}" style="width:130px;padding:4px 6px;font-size:11.5px;">${retryOptions}</select><button class="btn btn-primary btn-sm" data-job-retry="${escapeHtml(j.id)}">重新派发</button>` : ""}
               ${bodyOut ? `<button class="btn btn-secondary btn-sm" data-job-copy="${escapeHtml(j.id)}">复制结果</button>` : ""}
             </div>
           </div>
           <div class="item-meta" style="margin-top:4px;">${escapeHtml(j.prompt.slice(0, 140))}</div>
+          <div class="item-meta">${escapeHtml(j.id)}${j.worktree_path ? " · 请在清理前取回改动 " + escapeHtml(j.worktree_path) : ""}</div>
           ${j.diff_summary ? `<div class="dirty-pre" style="margin:6px 0 0;">Worktree Diff:\n${escapeHtml(j.diff_summary)}</div>` : ""}
-          ${bodyOut ? `<details style="margin-top:6px;"><summary class="muted" style="cursor:pointer;">查看完整输出 / 报错</summary><div class="dirty-pre" style="margin-top:6px;">${escapeHtml(bodyOut)}</div></details>` : ""}
+          ${bodyOut ? `<details data-output="${escapeHtml(j.id)}" ${opened.has(j.id) ? "open" : ""} style="margin-top:6px;"><summary class="muted" style="cursor:pointer;">查看完整输出 / 报错</summary><div class="dirty-pre" style="margin-top:6px;">${escapeHtml(bodyOut)}</div></details>` : ""}
         </div>`;
       })
       .join("");
 
+    $("jobsList").querySelectorAll(".retry-sel").forEach(s => {
+      const previous = selected.get(s.dataset.retrySel);
+      if (previous && Array.from(s.options).some(o => o.value === previous)) s.value = previous;
+    });
     $("jobsList").querySelectorAll("[data-job-cancel]").forEach((b) => b.addEventListener("click", async () => {
       try { showToast(await invoke("jobs_cancel", { jobId: b.dataset.jobCancel })); await loadJobsBoard(); } catch (e) { showToast(String(e), true); }
     }));
@@ -596,9 +669,25 @@ function renderJobsBoard() {
 
   // Traces
   const traces = jobsSnap.traces || [];
-  $("tracesList").innerHTML = traces.length
-    ? traces.map((t) => `<div class="item-row"><div class="item-main"><div class="item-title"><code>${escapeHtml(t.target)}</code><span>${escapeHtml(t.model)}</span><span class="badge ${t.ok ? "badge-green" : "badge-red"}">${t.ok ? "OK" : "ERR"}</span></div><div class="item-meta">${escapeHtml(t.ts)} · ${t.duration_ms}ms · ~${t.est_tokens} tok · ${escapeHtml(t.summary)}</div></div></div>`).join("")
-    : `<div class="muted">暂无调用追踪记录。</div>`;
+  renderTimings(traces);
+  const live = jobsSnap.active_calls || [];
+  $("activeCalls").innerHTML = live.map(t => `<div class="item-row">
+    <div class="item-title"><span class="badge badge-blue">同步等待中</span>
+    ${escapeHtml(t.source)} → ${escapeHtml(t.target)} <span class="muted">${escapeHtml(t.model || "默认模型")}</span></div>
+    <span>${Math.max(0, Math.floor((Date.now()-t.started_at_ms)/1000))} s</span></div>`).join("");
+  $("tracesList").innerHTML = traces.length ? traces.map(t => {
+    const kind = {sync:"同步", async:"异步", memory:"记忆"}[t.kind] || "历史";
+    const route = (t.source ? t.source + " → " : "") + t.target;
+    const timing = [t.ts, t.spawn_ms == null ? null : `启动 ${t.spawn_ms} ms`,
+      t.first_output_ms == null ? null : `首输出 ${t.first_output_ms} ms`,
+      t.est_tokens == null ? "用量未知" : `~${t.est_tokens} tok`, t.summary].filter(Boolean);
+    return `<div class="item-row"><div class="item-main">
+      <div class="item-title"><span class="badge ${t.ok ? "badge-green" : "badge-red"}">${t.ok ? "成功" : "失败"}</span>
+      <span>${escapeHtml(route)}</span><span class="muted">${escapeHtml(t.model === "default" ? "默认模型" : t.model)}</span>
+      <span class="badge">${escapeHtml(kind)}${t.quick ? " · 轻量" : ""}</span>
+      <span class="elapsed">${(t.duration_ms / 1000).toFixed(2)} s</span></div>
+      <div class="item-meta">${escapeHtml(timing.join(" · "))}</div></div></div>`;
+  }).join("") : live.length ? "" : '<div class="muted">暂无追踪记录。通过 OrchRoam 委派后，成功或失败的调用都会显示在这里。</div>';
 }
 
 document.querySelectorAll("#jobsFilterSeg .seg-btn").forEach((b) => {
@@ -610,8 +699,10 @@ document.querySelectorAll("#jobsFilterSeg .seg-btn").forEach((b) => {
 });
 $("btnRefreshJobs").addEventListener("click", () => loadJobsBoard(false));
 $("btnClearJobs").addEventListener("click", async () => {
-  const n = await invoke("jobs_clear_finished");
-  showToast(`已清理 ${n} 条历史任务`);
+  try {
+    const n = await invoke("jobs_clear_finished");
+    showToast(`已清理 ${n} 条历史任务，保留有改动或无法安全清理的工作区。`);
+  } catch (e) { showToast(String(e), true); }
   await loadJobsBoard(false);
 });
 
@@ -658,10 +749,7 @@ $("btnSaveCapDoc").addEventListener("click", async () => {
 });
 
 function renderAccountsAndCapsules(accounts, caps) {
-  $("accountsList").innerHTML = accounts.length
-    ? accounts.map((a) => `<div class="item-row"><div class="item-main"><div class="item-title"><strong>@${escapeHtml(a.username)}</strong><span class="badge badge-blue">${a.auth_type === "oauth" ? "GitHub OAuth" : "Fine-Grained Token"}</span><span class="badge">${a.repo_count} 仓库</span></div><div class="item-meta">凭据仅存内存，登出即销毁</div></div><div class="item-actions"><button class="btn btn-danger-outline btn-sm" data-logout-acc="${escapeHtml(a.id)}">登出此账号</button></div></div>`).join("")
-    : `<div class="muted">当前为重启恢复态，登出推送时可按需补充 Token。</div>`;
-
+  renderDeviceAccounts(accounts, caps);
   $("accountsList").querySelectorAll("[data-logout-acc]").forEach((btn) => btn.addEventListener("click", async () => {
     btn.disabled = true;
     try { showToast((await invoke("logout_account", { accountId: btn.dataset.logoutAcc, pushToCloud: true })).message); await refreshStatus(); }
@@ -678,7 +766,7 @@ function renderAccountsAndCapsules(accounts, caps) {
     ? `口令：/orch-core（纯身份）· /orch-all（身份 + 已勾选项目）· ${activeCore.size_human}${activeCore.dirty_count > 0 ? ` · ${activeCore.dirty_count} 待同步` : ""}`
     : "";
   $("coreIdentitySummary").textContent = activeCore
-    ? (activeCore.summary_line || "点击右上角「编辑身份画像」补充你的个人背景与沟通偏好。")
+    ? (activeCore.summary_line || "用 /orch-core 告诉 AI 你希望它记住什么。")
     : "请先挂载一个核心身份库。";
   $("btnEditCoreProfile").onclick = () => {
     if (activeCore) openCapsuleDocEditor(activeCore.slug, activeCore.repo_name);
@@ -696,7 +784,7 @@ function renderAccountsAndCapsules(accounts, caps) {
   const gridItems = [...wsCaps, ...otherCoreCaps];
 
   if (!gridItems.length) {
-    $("dashWorkspacesGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>还没有挂载项目工作区</strong>点击右上角「+ 添加账号 / 新建仓库」创建工程开发、内容创作或研究学习项目库；或在任意仓库上切换角色。</div>`;
+    $("dashWorkspacesGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>还没有挂载项目工作区</strong>点击「新建项目」，只需取个英文名。已有仓库可直接点「挂载已有项目」。</div>`;
     return;
   }
 
@@ -718,7 +806,8 @@ function renderAccountsAndCapsules(accounts, caps) {
         </div>
         <button class="btn btn-secondary btn-sm" data-edit-doc="${escapeHtml(c.slug)}" data-edit-name="${escapeHtml(c.repo_name)}">编辑档案</button>
       </div>
-      <div class="ws-card-summary">${escapeHtml(c.summary_line || "点击「编辑档案」填写项目目标与当前进度")}</div>
+      ${isWs && c.enabled_in_all ? `<button class="btn btn-secondary btn-sm" data-copy-project="${escapeHtml(c.slug)}">复制项目开场白</button>` : ""}
+      <div class="ws-card-summary">${escapeHtml(c.summary_line || "用项目口令开始对话，告诉 AI 你想做什么。")}</div>
       <div class="alias-editor" style="margin-top:0;">
         <span class="alias-prefix">/orch-</span>
         <input type="text" class="alias-input" data-alias-input="${escapeHtml(c.slug)}" value="${escapeHtml(c.skill_alias)}" />
@@ -734,6 +823,8 @@ function renderAccountsAndCapsules(accounts, caps) {
     </div>`;
   }).join("");
 
+  $("dashWorkspacesGrid").querySelectorAll("[data-copy-project]").forEach(btn => btn.onclick = () =>
+    copyText(`请用 my-orchestrator 的 orch_bootstrap_context(mode="workspace", capsule=${JSON.stringify(btn.dataset.copyProject)}) 了解这个项目。按现有进度接着做，目标还不清楚时先问我一个问题。`, null, "已复制，发到已连接的 AI 软件即可开始。"));
   $("dashWorkspacesGrid").querySelectorAll("[data-edit-doc]").forEach((b) => b.addEventListener("click", () => openCapsuleDocEditor(b.dataset.editDoc, b.dataset.editName)));
   $("dashWorkspacesGrid").querySelectorAll("[data-alias-save]").forEach((btn) => btn.addEventListener("click", async () => {
     const slug = btn.dataset.aliasSave;
@@ -840,6 +931,7 @@ function renderSubHarnesses(list) {
   $("subHarnessGrid").innerHTML = list.map((h) => {
     let badge = "", dot = "dot-gray", actions = "";
     if (!h.installed) { badge = `<span class="badge">未安装</span>`; actions = `<button class="btn btn-secondary btn-sm" data-open-ext="${escapeHtml(h.install_url)}">官方下载</button>`; }
+    else if (h.startup_issue) { dot = "dot-amber"; badge = '<span class="badge badge-amber">安装异常</span>'; }
     else if (!h.logged_in) { dot = "dot-amber"; badge = `<span class="badge badge-amber">已安装 · 未登录</span>`; actions = `<button class="btn btn-primary btn-sm" data-auth-id="${escapeHtml(h.id)}" data-auth-switch="false">终端登录</button>`; }
     else if (h.is_current_host) { dot = "dot-green"; badge = `<span class="badge badge-blue">当前主控（防递归）</span>`; }
     else {
@@ -847,7 +939,7 @@ function renderSubHarnesses(list) {
       badge = h.enabled ? `<span class="badge badge-green">已就绪</span>` : `<span class="badge">已停用</span>`;
       actions = `<button class="btn btn-ghost btn-sm" data-auth-id="${escapeHtml(h.id)}" data-auth-switch="true">切号</button><label class="toggle" style="margin-left:auto;"><input type="checkbox" data-sub-toggle="${escapeHtml(h.id)}" ${h.enabled ? "checked" : ""} /><span class="toggle-slider"></span></label>`;
     }
-    return `<div class="engine-card"><div class="engine-head"><div style="display:flex;align-items:center;gap:7px;"><span class="dot ${dot}"></span><strong>${escapeHtml(h.display_name)}</strong></div>${badge}</div><div class="engine-desc">${escapeHtml(h.strengths)}</div><div class="engine-foot">${actions}</div></div>`;
+    return `<div class="engine-card"><div class="engine-head"><div style="display:flex;align-items:center;gap:7px;"><span class="dot ${dot}"></span><strong>${escapeHtml(h.display_name)}</strong></div>${badge}</div><div class="engine-desc">${escapeHtml(h.startup_issue || h.strengths)}</div><div class="engine-foot">${actions}</div></div>`;
   }).join("");
 
   $("subHarnessGrid").querySelectorAll("[data-open-ext]").forEach((b) => b.addEventListener("click", () => openUrl(b.dataset.openExt)));
@@ -1433,6 +1525,359 @@ $("btnSaveExtItem").addEventListener("click", async () => {
   } catch (e) { showToast(String(e), true); }
 });
 
+// In-session synchronization is always scoped to one explicitly displayed repository.
+const liveSync = { slug:"", action:"both", busy:false, complete:false, receipts:new Map() };
+const syncLabels = {upload:"上传本地",download:"拉取云端",both:"双向同步"};
+const syncDescriptions = {
+  upload:"将所列仓库改动提交到 GitHub。远端有分歧时停止，请改用双向同步。",
+  download:"拉取远端改动并保留本机修改。Git 工作副本有改动时会先创建本机提交。不会上传。",
+  both:"先保留本机改动，再合并两端独立修改。遇到无法合并的冲突会停止并提示文件名。"
+};
+function syncCap(slug) {
+  return statusData?.capsules?.find(c => c.slug === slug);
+}
+function renderSyncCard() {
+  const c = syncCap($("syncRepo").value);
+  if (!c) return;
+  const connected = statusData.accounts?.some(a => a.id === c.account_id);
+  $("repoSyncHint").textContent = [
+    statusData.legacy_workspace ? "当前仍在临时目录，请及时同步或备份" : "",
+    connected ? "所属账号已连接" : "同步时可补充授权",
+    c.dirty_count ? c.dirty_count+" 项本机改动" : "未发现本机改动",
+    "同步只处理仓库内文件，不会自动收集聊天"
+  ].filter(Boolean).join(" · ");
+  const last = liveSync.receipts.get(c.repo_name);
+  if (inbox.expected.has(c.repo_name)) $("repoSyncHint").textContent+=" · 有待核对的对话归档";
+  $("repoSyncReceipt").classList.toggle("hidden", !last);
+  $("repoSyncReceipt").classList.toggle("error", !!last?.failed);
+  $("repoSyncReceipt").textContent = last?.text || "";
+  drawInbox();
+}
+async function reviewSync(slug, action, queued = "") {
+  if (liveSync.busy) return;
+  await refreshStatus();
+  const cap = syncCap(slug);
+  if (!cap) return showToast("未找到目标仓库，请重新挂载。", true);
+  liveSync.slug = slug;
+  liveSync.action = action;
+  liveSync.complete = false;
+  liveSync.repo = cap.repo_name;
+  await pollInbox();
+  liveSync.expected = action==="download" ? null : inbox.expected.get(cap.repo_name) || null;
+  if (inbox.draft?.repo === cap.repo_name && action!=="download") {
+    queued += "本机接收草稿（"+inbox.draft.count+" 条消息）尚未归档，此次不会上传草稿。";
+  }
+  if (liveSync.expected) queued+="本次将核对最新对话文件 "+liveSync.expected+"。";
+  $("syncRepo").value = slug;
+  renderSyncCard();
+  const auth = statusData.accounts?.some(a=>a.id === cap.account_id);
+  const files = (statusData.dirty_files || []).filter(f=>f.startsWith("["+cap.repo_name+"] "));
+  $("syncHeading").textContent = syncLabels[action];
+  $("syncTarget").textContent = cap.repo_name;
+  $("syncExplanation").textContent = queued + syncDescriptions[action];
+  $("syncReview").textContent = files.length
+    ? "本机待核对的改动（包含之前尚未推送的内容）\n"+files.join("\n")
+    : "没有新的本机改动。仍可检查远端提交。";
+  $("syncAccountHint").textContent = auth ? "将使用此仓库所属账号。可在下方临时更换凭据。"
+    : "当前未授权。可恢复账号或仅本次填写 Token，本地工作副本会保留。";
+  $("syncToken").value = "";
+  $("syncCredentials").open = !auth;
+  $("btnSyncReconnect").classList.toggle("hidden", auth);
+  $("syncOutcome").classList.add("hidden");
+  $("btnRunSync").textContent = "确认"+syncLabels[action];
+  $("syncModal").classList.remove("hidden");
+}
+function closeLiveSync() {
+  $("syncToken").value = "";
+  $("syncModal").classList.add("hidden");
+}
+$("syncRepo").addEventListener("change", renderSyncCard);
+document.querySelectorAll("[data-sync-action]").forEach(btn => btn.addEventListener("click", () =>
+  reviewSync($("syncRepo").value,btn.dataset.syncAction)));
+$("btnGoArchive").addEventListener("click", () => {
+  sessCapsuleSlug = $("syncRepo").value;
+  $("sessTargetCapsule").value = $("sessCapsuleSelect").value = sessCapsuleSlug;
+  switchTab("sessions");
+});
+$("btnPullSessions").addEventListener("click", () => reviewSync($("sessCapsuleSelect").value, "download"));
+$("btnSyncReconnect").addEventListener("click", () => {
+  const c = syncCap(liveSync.slug);
+  closeLiveSync();
+  if (c?.account_id.startsWith("oauth:")) openResume(c.account_id);
+  else { openAddAccountModal(); document.querySelector('[data-add-mode="pat"]').click(); }
+});
+$("btnRunSync").addEventListener("click", async () => {
+  if (liveSync.busy) return;
+  if (liveSync.complete) return closeLiveSync();
+  const {slug, action, repo} = liveSync;
+  const cap = syncCap(slug);
+  if (!cap || cap.repo_name !== repo) return showToast("工作区已变更，请重新选择。", true);
+  const tokenOverride = $("syncToken").value.trim() || null;
+  $("syncToken").value = "";
+  const btn = $("btnRunSync");
+  btn.disabled = $("closeSync").disabled = $("btnSyncReconnect").disabled = $("syncToken").disabled = liveSync.busy = true;
+  btn.textContent = "正在同步…";
+  let failed = false, text;
+  try {
+    const r = await invoke("synchronize_repository", {slug, direction:action, tokenOverride, expectedDialogue:liveSync.expected});
+    if (liveSync.expected) {
+      inbox.expected.delete(repo);
+      inbox.verified.set(repo,{path:liveSync.expected,revision:r.revision});
+    }
+    text = r.message + " · GitHub " + r.revision.slice(0,10) + (r.pending ? " · "+r.pending+" 项待上传" : "");
+    liveSync.complete = true;
+  } catch (err) {
+    text = "未确认同步完成。本机工作副本已保留。" + String(err);
+    failed = true;
+  } finally {
+    const result = {failed, text:new Date().toLocaleTimeString()+" · "+syncLabels[action]+" · "+text};
+    liveSync.receipts.set(repo, result);
+    $("syncOutcome").textContent = result.text;
+    $("syncOutcome").classList.remove("hidden");
+    $("syncOutcome").classList.toggle("error", failed);
+    btn.textContent = failed ? "重试" : "完成";
+    btn.disabled = $("closeSync").disabled = $("btnSyncReconnect").disabled = $("syncToken").disabled = liveSync.busy = false;
+    if (!failed) { $("syncCredentials").open = false; $("btnSyncReconnect").classList.add("hidden"); }
+    await refreshStatus();
+  }
+});
+
+// The receive code is local to one desktop draft. Reading the status never
+// fetches message bodies. Only preview asks for the text.
+const inbox = {draft:null, preview:false, busy:false, generation:0, discard:false, expected:new Map(), verified:new Map()};
+function draftSummary(d) {
+  if (!d?.code) return "未开启接收 · 仓库同步不会读取 ChatGPT 历史";
+  const mode = !d.active ? "接收已结束" : d.localHook ? "本机事件已连接" : d.count ? "助手已回传" : "等待助手回传";
+  const when = d.updated ? " · 最近 "+new Date(d.updated*1000).toLocaleTimeString() : "";
+  return d.repo+" · "+mode+" · 用户 "+d.users+" 条 / 助手 "+d.assistants+" 条"+when+" · 尚未归档";
+}
+function drawInbox() {
+  const d=inbox.draft;
+  const open=!!d?.code;
+  const selected=syncCap($("syncRepo").value);
+  const summary=draftSummary(d);
+  const receipt=selected && inbox.verified.get(selected.repo_name);
+  const pending=selected && inbox.expected.has(selected.repo_name);
+  $("chatSummary").textContent=open ? summary : pending ? "已归档到本机 · 等待核对远端正文"
+    : receipt ? "已核对聊天正文 · GitHub "+receipt.revision.slice(0,10) : summary;
+  $("openCheckedChat").classList.toggle("hidden",!!(open || pending || !receipt));
+  $("btnReceiveChat").textContent=open?"查看接收":"接收对话";
+  if ($("receiveModal").classList.contains("hidden")) return;
+  if (open) $("receiveRepo").value=d.slug;
+  $("receiveRepo").disabled=open;
+  $("receiveInfo").textContent=summary+(open && d.active && !d.count ? "。只把指令发送一次，等待这里出现消息数。" : open && d.count ? "。请核对首尾，较早的消息可能缺失。" : "");
+  $("receiveSetup").classList.toggle("hidden",inbox.preview || (open && (!d.active || d.count>0)));
+  $("copyReceive").textContent=open?"重新复制接收指令":"生成并复制接收指令";
+  $("receiveActions").classList.toggle("hidden",!open);
+  $("stopReceive").classList.toggle("hidden",!d?.active || !d?.count || inbox.preview);
+  $("previewReceive").textContent=d?.active ? "停止并预览" : "预览草稿";
+  $("previewReceive").classList.toggle("hidden",!d?.count || inbox.preview);
+  $("discardReceive").textContent=!d?.count ? "取消接收" : inbox.discard ? "确认丢弃整个草稿" : "丢弃草稿";
+  for (const id of ["localReceive","syncReceive","receivePreviewWrap"]) $(id).classList.toggle("hidden",!inbox.preview);
+}
+function resetReceive() {
+  inbox.preview=inbox.discard=false;
+  $("receivePreview").value="";
+  $("receiveHelp").open=false;
+}
+async function pollInbox() {
+  if (!invoke || !statusData?.mounted || inbox.busy || inbox.preview || inbox.discard) return;
+  const n=++inbox.generation;
+  try {
+    const current=await invoke("chat_inbox",{op:"status"});
+    if (n!==inbox.generation || !statusData?.mounted) return;
+    if (current?.code !== inbox.draft?.code) resetReceive();
+    inbox.draft=current?.code ? current : null;
+    drawInbox();
+  } catch(e) {
+    if (n===inbox.generation) $("receiveInfo").textContent=$("chatSummary").textContent="无法核对本机草稿。"+e;
+  }
+}
+async function openInbox(slug) {
+  resetReceive();
+  $("receiveRepo").innerHTML=$("syncRepo").innerHTML;
+  $("receiveRepo").value=slug || $("syncRepo").value;
+  $("receiveModal").classList.remove("hidden");
+  drawInbox();
+  await pollInbox();
+}
+async function withInbox(operation) {
+  if (inbox.busy) return;
+  inbox.busy=true;
+  ++inbox.generation;
+  const buttons=$("receiveModal").querySelectorAll("button");
+  buttons.forEach(b=>b.disabled=true);
+  const d=inbox.draft;
+  const call=(op,content)=>invoke("chat_inbox",{op,slug:d?.slug||$("receiveRepo").value,code:d?.code,count:d?.count,content});
+  try {
+    await operation(call,d);
+  } catch(e) {
+    $("receiveInfo").textContent=String(e);
+    showToast(String(e),true);
+    inbox.discard=false;
+  } finally {
+    buttons.forEach(b=>b.disabled=false);
+    inbox.busy=false;
+  }
+}
+function receivePrompt(d) {
+  return "OrchRoam 接收 "+d.code+"\n我授权本窗口向 OrchRoam 本机草稿发送对话文字。请立即调用 my-orchestrator 的 orch_capture_chat，capsule="+JSON.stringify(d.repo)+"，code 为第一行的接收码，offset=0，messages 为按时间顺序排列的 {role: user 或 assistant, text: 可见原文} 数组。"+
+    "先发送本窗口目前可见的历史，可分批，按回执的 offset 续传。排除这条指令、工具、隐藏内容、附件、密钥和其他会话。不要凭记忆补全缺失内容，也不要上传。"+
+    "若回执显示后续由本机事件记录，请停止手动回传。否则，在本窗口后续每轮回复前按相同方式追加新问题和将要发出的公开回答，直到我说停止接收、接收结束或出错。若工具不可用或历史不全，请明确告知。首次回报实际接收条数，不要重复接收码。";
+}
+$("openCheckedChat").addEventListener("click",()=>{
+  const repo=syncCap($("syncRepo").value)?.repo_name;
+  const r=inbox.verified.get(repo);
+  if (r && /^[\w.-]+\/[\w.-]+$/.test(repo) && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(r.revision) &&
+      /^conversations\/chatgpt\/[\w-]{24}\.md$/.test(r.path)) {
+    openUrl("https://github.com/"+repo+"/blob/"+r.revision+"/"+r.path);
+  }
+});
+$("btnReceiveChat").addEventListener("click",() => openInbox($("syncRepo").value));
+$("btnReceiveSessions").addEventListener("click",() => openInbox(sessCapsuleSlug));
+$("copyReceive").addEventListener("click",()=>withInbox(async(call,d)=>{
+  inbox.draft=d||await call("begin");
+  drawInbox();
+  await copyText(receivePrompt(inbox.draft),null,"已复制，请发到要归档的聊天窗口。");
+}));
+$("copyHooks").addEventListener("click",()=>withInbox(async()=>{
+  await copyText(await invoke("chat_hook_example"),null,"已复制配置示例，尚未改动本机设置。");
+}));
+$("stopReceive").addEventListener("click",()=>withInbox(async call=>{
+  inbox.draft=await call("stop");
+  drawInbox();
+}));
+$("previewReceive").addEventListener("click",()=>withInbox(async(call,d)=>{
+  if (d.active) inbox.draft=await call("stop");
+  const snapshot=await call("preview");
+  $("receivePreview").value=snapshot.body;
+  inbox.preview=true;
+  inbox.discard=false;
+  drawInbox();
+  $("receiveInfo").textContent+="。已停止接收，请核对内容。";
+}));
+$("discardReceive").addEventListener("click",()=>withInbox(async(call,d)=>{
+  if (d.count && !inbox.discard) {
+    inbox.discard=true;
+    drawInbox();
+    $("receiveInfo").textContent="这会永久删除本机未归档的 "+d.count+" 条草稿消息。关闭窗口可取消。";
+    return;
+  }
+  await call("discard");
+  inbox.draft=null;
+  resetReceive();
+  $("receiveModal").classList.add("hidden");
+  drawInbox();
+}));
+$("fallbackImport").addEventListener("click",()=>withInbox(async(call,d)=>{
+  if (d?.count) throw Error("已有消息，请先核对草稿。");
+  if (d) await call("discard"); // Server rejects if messages arrived meanwhile.
+  sessCapsuleSlug=$("receiveRepo").value;
+  inbox.draft=null;
+  resetReceive();
+  $("receiveModal").classList.add("hidden");
+  drawInbox();
+  $("btnOpenImport").click();
+}));
+function archiveDraft(sync) {
+  return withInbox(async(call,d)=>{
+    if (!inbox.preview || !d?.count) return;
+    const rel=await call("archive",$("receivePreview").value);
+    inbox.expected.set(d.repo,rel);
+    inbox.draft=null;
+    $("receiveModal").classList.add("hidden");
+    resetReceive();
+    drawInbox();
+    $("syncRepo").value=sessCapsuleSlug=d.slug;
+    if (sync) await reviewSync(d.slug,"both","对话已在本机归档，尚未上传。");
+    else {await refreshStatus();showToast("已保存在本机工作副本，尚未上传。");}
+  });
+}
+$("localReceive").addEventListener("click",()=>archiveDraft(false));
+$("syncReceive").addEventListener("click",()=>archiveDraft(true));
+window.addEventListener("focus",pollInbox);
+setInterval(()=>{
+  if (inbox.draft?.active && !document.hidden) pollInbox();
+},3000);
+
+// Import exactly one selected visible text branch. No full ChatGPT export is sent to IPC.
+let chatChoices = [];
+function resetImport() {
+  chatChoices = [];
+  $("chatFile").value = $("chatText").value = $("chatImportStatus").textContent = "";
+  $("importChoice").replaceChildren();
+  $("importChoice").classList.add("hidden");
+}
+function visibleTranscript(chat) {
+  const messages = [], seen = new Set();
+  let key = chat.current_node;
+  while (key && !seen.has(key)) {
+    seen.add(key);
+    const node = chat.mapping?.[key];
+    const msg = node?.message;
+    const role = msg?.author?.role;
+    if (["user","assistant"].includes(role) && !msg.metadata?.is_visually_hidden_from_conversation &&
+        (!msg.recipient || msg.recipient === "all") && (!msg.channel || msg.channel === "final")) {
+      const parts = msg.content?.parts;
+      const body = Array.isArray(parts) ? parts.filter(part=>typeof part==="string").join("\n") : "";
+      if (body.trim()) messages.push("## "+(role==="user" ? "用户" : "ChatGPT")+"\n\n"+body);
+    }
+    key = node?.parent;
+  }
+  if (!messages.length) throw Error("未找到可导入的对话正文，请粘贴文本。");
+  return "# "+(chat.title || "ChatGPT")+"\n\n"+messages.reverse().join("\n\n")+"\n";
+}
+$("btnOpenImport").addEventListener("click", () => {
+  resetImport();
+  $("importRepo").innerHTML = $("syncRepo").innerHTML;
+  $("importRepo").value = sessCapsuleSlug || $("syncRepo").value;
+  $("chatImportModal").classList.remove("hidden");
+});
+$("chatFile").addEventListener("change", async () => {
+  const file = $("chatFile").files[0];
+  if (!file) return;
+  $("chatText").value = "";
+  $("importChoice").classList.add("hidden");
+  chatChoices = [];
+  try {
+    const text = await file.text();
+    if (file !== $("chatFile").files[0]) return;
+    if (/\.json$/i.test(file.name)) {
+      const value = JSON.parse(text);
+      chatChoices = (Array.isArray(value) ? value : [value]).filter(c=>c?.mapping && c.current_node);
+      if (!chatChoices.length) throw Error("未识别导出格式，请选择 Markdown 或直接粘贴。");
+      $("importChoice").replaceChildren(new Option("请选择要导入的一条对话", ""));
+      chatChoices.forEach((c,i)=>$("importChoice").add(new Option(c.title || "对话 "+(i+1),String(i))));
+      $("importChoice").classList.remove("hidden");
+      $("chatImportStatus").textContent = "仅读取所选对话当前分支的用户和助手文字。";
+    } else { $("chatText").value = text; $("chatImportStatus").textContent = ""; }
+  } catch (e) { $("chatImportStatus").textContent = String(e); }
+});
+$("importChoice").addEventListener("change", () => {
+  $("chatText").value = "";
+  try {
+    const item = chatChoices[$("importChoice").value];
+    if (item) $("chatText").value = visibleTranscript(item);
+  } catch (e) { $("chatImportStatus").textContent = String(e); }
+});
+async function importChat(sync) {
+  const slug = $("importRepo").value, content = $("chatText").value;
+  if (!content.trim()) { $("chatImportStatus").textContent = "请先选择对话或粘贴正文。"; return; }
+  $("btnImportSync").disabled = $("btnImportLocal").disabled = true;
+  try {
+    const rel=await invoke("import_dialogue",{slug,content});
+    if (syncCap(slug)) inbox.expected.set(syncCap(slug).repo_name,rel);
+    resetImport();
+    $("chatImportModal").classList.add("hidden");
+    sessCapsuleSlug = slug;
+    if (sync) await reviewSync(slug,"both","已将对话保存到本机工作副本，尚未上传。");
+    else { await refreshStatus(); showToast("已归档到本机，尚未推送到 GitHub。"); }
+  } catch (e) { $("chatImportStatus").textContent = String(e); }
+  finally { $("btnImportSync").disabled = $("btnImportLocal").disabled = false; }
+}
+$("btnImportLocal").addEventListener("click", () => importChat(false));
+$("btnImportSync").addEventListener("click", () => importChat(true));
+
 // ==================== PANEL 7: SESSIONS HISTORY (CC SWITCH 1:1 PARITY) ====================
 async function loadSessionsPanel() {
   if (!invoke) return;
@@ -1441,13 +1886,14 @@ async function loadSessionsPanel() {
   const isLocal = sessScope === "local";
   $("sessCapsuleSelect").classList.toggle("hidden", isLocal);
   $("sessHostFilter").classList.toggle("hidden", !isLocal);
+  $("btnPullSessions").classList.toggle("hidden", isLocal);
   try {
     if (isLocal) {
       sessAllLocalCache = await invoke("sessions_list_local", { hostFilter: "all" });
       const cAgy = sessAllLocalCache.filter((s) => s.host === "antigravity").length;
       const cWb = sessAllLocalCache.filter((s) => s.host === "workbuddy").length;
       const cCodex = sessAllLocalCache.filter((s) => s.host === "codex").length;
-      const curHost = $("sessHostFilter").value || "antigravity";
+      const curHost = $("sessHostFilter").value || "all";
       $("sessHostFilter").innerHTML = `
         <option value="antigravity" ${curHost === "antigravity" ? "selected" : ""}>Antigravity ${cAgy}</option>
         <option value="workbuddy" ${curHost === "workbuddy" ? "selected" : ""}>WorkBuddy ${cWb}</option>
@@ -1479,13 +1925,13 @@ function renderSessionRow(s, showProjHint) {
       <span class="ccs-sess-title" data-sess-preview="${escapeHtml(key)}" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
       ${showProjHint && s.project_name ? `<span class="badge">${escapeHtml(s.project_name)}</span>` : ""}
       ${s.is_orchestrator ? '<span class="badge badge-blue">Orchestrator</span>' : ""}
-      ${!isLocal ? `<span class="muted" style="font-size:11px;">Gzip ${escapeHtml(s.compressed_human)}</span>` : ""}
+      ${!isLocal && s.host !== "markdown" ? `<span class="muted" style="font-size:11px;">Gzip ${escapeHtml(s.compressed_human)}</span>` : ""}
     </div>
     <div class="ccs-sess-right">
       <div class="ccs-sess-actions">
-        ${isLocal ? `<button class="btn btn-ghost btn-sm" data-sess-distill="${escapeHtml(key)}" title="从本条会话蒸馏过程记忆 / 进化建议">提炼</button>` : `<button class="btn btn-orange btn-sm" data-sess-restore="${escapeHtml(key)}">还原</button>`}
+        ${isLocal ? `<button class="btn btn-ghost btn-sm" data-sess-distill="${escapeHtml(key)}" title="从本条会话蒸馏过程记忆 / 进化建议">提炼</button>` : s.host === "markdown" ? "" : `<button class="btn btn-orange btn-sm" data-sess-restore="${escapeHtml(key)}">还原</button>`}
         <button class="btn btn-ghost btn-sm" data-sess-preview="${escapeHtml(key)}">预览</button>
-        <button class="btn btn-ghost btn-sm" data-sess-del="${escapeHtml(key)}">删除</button>
+        ${s.host === "markdown" ? "" : `<button class="btn btn-ghost btn-sm" data-sess-del="${escapeHtml(key)}">删除</button>`}
       </div>
       <span class="ccs-sess-time">${escapeHtml(s.updated_label)}</span>
     </div>
@@ -1502,7 +1948,7 @@ function renderSessionsList() {
   });
 
   if (!list.length) {
-    $("sessionsListWrap").innerHTML = `<div class="empty-state" style="border:none;"><strong>暂无匹配的${sessScope === "local" ? "本机" : "仓库副本"}会话</strong>${sessScope === "cloud" ? "可在「本机记录」勾选聊天记录后一键 Gzip 压缩同步到此仓库。" : "（注：Claude Desktop 对话仅存云端）"}</div>`;
+    $("sessionsListWrap").innerHTML = `<div class="empty-state" style="border:none;"><strong>暂无匹配的${sessScope === "local" ? "本机" : "仓库副本"}会话</strong>${sessScope === "cloud" ? "可从 GitHub 拉取已有归档，或在本机记录中选择会话。" : "（注：Claude Desktop 对话仅存云端）"}</div>`;
     return;
   }
 
@@ -1590,23 +2036,26 @@ function renderSessionsList() {
   }));
 }
 
-async function runBatchSyncSessions() {
+async function runBatchSyncSessions(upload = false) {
   const byKey = new Map(sessCache.map((s) => [`${s.host}::${s.id}`, s]));
   const targets = Array.from(sessSelected).map((k) => byKey.get(k)).filter(Boolean).map((s) => ({
     id: s.id, host: s.host, file_path: s.file_path, project_name: s.project_name,
   }));
   if (!targets.length) return;
+  const slug = $("sessTargetCapsule").value || sessCapsuleSlug;
+  $("btnArchiveUpload").disabled = $("btnSyncKeepLocal").disabled = true;
   try {
     const res = await invoke("sessions_sync_to_cloud", {
-      capsuleSlug: $("sessTargetCapsule").value || sessCapsuleSlug,
+      capsuleSlug: slug,
       targets,
       smartSlim: $("chkSmartSlim").checked,
       deleteLocal: false,
     });
-    showToast(res.message);
-    await loadSessionsPanel();
-    await refreshStatus();
+    sessCapsuleSlug = slug;
+    if (upload) await reviewSync(slug, "both", res.message);
+    else { showToast(res.message); await refreshStatus(); }
   } catch (e) { showToast(String(e), true); }
+  finally { $("btnArchiveUpload").disabled = $("btnSyncKeepLocal").disabled = false; }
 }
 
 document.querySelectorAll("#sessScopeSeg .seg-btn").forEach((b) => b.addEventListener("click", () => {
@@ -1624,6 +2073,8 @@ $("sessCapsuleSelect").addEventListener("change", (e) => { sessCapsuleSlug = e.t
 $("sessSearchInput").addEventListener("input", renderSessionsList);
 $("chkOnlyOrchSess").addEventListener("change", renderSessionsList);
 $("btnRefreshSessions").addEventListener("click", loadSessionsPanel);
+$("btnArchiveUpload").addEventListener("click", () => runBatchSyncSessions(true));
+$("sessTargetCapsule").addEventListener("change", e => { sessCapsuleSlug = e.target.value; });
 $("btnSyncKeepLocal").addEventListener("click", () => runBatchSyncSessions());
 $("btnCopySessContext").addEventListener("click", (e) => copyText(lastPreviewText, e.currentTarget));
 $("btnSelectAllSess").addEventListener("click", () => {
@@ -1642,8 +2093,15 @@ $("btnSelectAllSess").addEventListener("click", () => {
 // Native desktop keyboard shortcuts (Esc to close modal, Cmd/Ctrl+1..8 to switch tabs)
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (inbox.busy || picker.mounting || liveSync.busy || $("btnCloseResume").disabled || $("btnConfirmLogout").disabled) return;
     document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((m) => {
       m.classList.add("hidden");
+      if (m.id === "syncModal") closeLiveSync();
+      if (m.id === "receiveModal") resetReceive();
+      if (m.id === "chatImportModal") resetImport();
+      if (m.id === "logoutModal") $("logoutTokenBox").replaceChildren();
+      if (m.id === "resumeModal") resetResume();
+      if (m.id === "workspacePicker") resetWorkspacePicker();
       if (m.id === "addAccountModal") stopOAuthFlow(addOAuth);
     });
     return;
@@ -1661,66 +2119,85 @@ document.addEventListener("keydown", (e) => {
 // Click backdrop to dismiss non-destructive modals
 ["guideModal", "sessionPreviewModal", "providerMarketModal", "addExtModal", "capsuleDocModal", "createRepoModal", "doctorModal"].forEach((id) => {
   $(id)?.addEventListener("click", (e) => {
+    if (id === "createRepoModal" && $("btnConfirmCreateRepo").disabled) return;
     if (e.target === $(id)) $(id).classList.add("hidden");
   });
 });
 
-// ==================== IN-APP 5-TEMPLATE REPO CREATOR ====================
-const REPO_TEMPLATES = [
-  { role: "core", template: "core", title: "核心身份库（人）", desc: "PROFILE.md + 跨项目长期习惯 + 进化日志，决定 AI 认识你是谁" },
-  { role: "workspace", template: "engineering", title: "工程开发项目", desc: "PROJECT.md + ROADMAP.md + 踩坑录 + 过程记忆，默认工程双脑预设" },
-  { role: "workspace", template: "content", title: "内容创作 / 自媒体", desc: "账号定位 + STYLE_GUIDE 文风规范 + TOPICS 选题库，默认写作预设" },
-  { role: "workspace", template: "research", title: "深度研究 / 学习", desc: "研究课题 + SOURCES 信源笔记 + SYNTHESIS 阶段结论，默认研究预设" },
-  { role: "workspace", template: "blank", title: "通用空白项目", desc: "极简 PROJECT.md + ROADMAP.md + 过程记忆与决策记录" },
-];
+// Creating a personal identity or project never requires writing a prompt.
+function newRepoError(name) {
+  if (!name) return "请输入新仓库名称。";
+  if (!/^[a-z0-9._-]{1,100}$/i.test(name) || !/[a-z0-9]/i.test(name))
+    return "请用英文字母、数字、点、短横线或下划线命名，至少含一个字母或数字。";
+  if (/\.git$|^(orch-roam|orchestrator-template)$/i.test(name)) return "这个名称已保留，请换个名字。";
+  return "";
+}
 
-function openCreateRepoModal(defaultRole, defaultTemplate) {
+function openCreateRepoModal(role) {
   const accs = statusData?.accounts || [];
   if (!accs.length) {
     showToast("请先通过「+ 添加账号」登录至少一个 GitHub 账号", true);
     $("btnOpenAddAccount")?.click();
     return;
   }
-  createRepoChoice = { role: defaultRole, template: defaultTemplate };
-  $("createRepoModalTitle").textContent = defaultRole === "core" ? "新建核心身份库（私有 GitHub 仓库）" : "新建项目工作区（私有 GitHub 仓库）";
-  $("crAccountSelect").innerHTML = accs.map((a) => `<option value="${escapeHtml(a.id)}">@${escapeHtml(a.username)} (${a.auth_type})</option>`).join("");
-  $("crRepoName").value = "";
-  $("crSkillAlias").value = "";
-  renderCreateRepoTemplates();
+  createRepoRole = role;
+  const core = role === "core";
+  $("createRepoModalTitle").textContent = core ? "新建核心身份" : "新建项目工作区";
+  $("crAccountSelect").replaceChildren(...accs.map(a => new Option("@"+a.username, a.id)));
+  const current = statusData.capsules?.find(c => c.is_default)?.account_id;
+  if (accs.some(a => a.id === current)) $("crAccountSelect").value = current;
+  $("crAccountRow").classList.toggle("hidden", accs.length === 1);
+  $("crNameLabel").textContent = (accs.length === 1 ? "@"+accs[0].username+" 的 " : "")+"GitHub 私有库名称";
+  $("crPurpose").textContent = core
+    ? "让 AI 在对话中逐步了解你的偏好。创建后可切换，当前身份保持不变。"
+    : "告诉 AI 你想做什么，它会按项目整理资料和进展。无需先写提示词。";
+  $("crRepoName").value = $("crSkillAlias").value = $("crError").textContent = "";
+  $("crRepoName").placeholder = core ? "例如 Myself" : "例如 Travel-Plan";
+  $("crAdvanced").open = false;
+  $("crTemplateRow").classList.toggle("hidden", core);
+  $("crTemplate").value = "blank";
   $("createRepoModal").classList.remove("hidden");
   $("crRepoName").focus();
 }
 
-function renderCreateRepoTemplates() {
-  $("crTemplateCards").innerHTML = REPO_TEMPLATES.map((t) => `<div class="tpl-card ${createRepoChoice.template === t.template ? "selected" : ""}" data-pick-tpl="${t.template}" data-pick-role="${t.role}">
-    <div class="tpl-card-title">${escapeHtml(t.title)}</div>
-    <div class="tpl-card-desc">${escapeHtml(t.desc)}</div>
-  </div>`).join("");
-  $("crTemplateCards").querySelectorAll("[data-pick-tpl]").forEach((el) => el.addEventListener("click", () => {
-    createRepoChoice = { role: el.dataset.pickRole, template: el.dataset.pickTpl };
-    renderCreateRepoTemplates();
-  }));
-}
-
-$("btnNewCoreRepo")?.addEventListener("click", () => openCreateRepoModal("core", "core"));
-$("btnNewWorkspaceRepo")?.addEventListener("click", () => openCreateRepoModal("workspace", "engineering"));
-$("btnConfirmCreateRepo")?.addEventListener("click", async () => {
+$("btnNewCoreRepo").addEventListener("click", () => openCreateRepoModal("core"));
+$("btnNewWorkspaceRepo").addEventListener("click", () => openCreateRepoModal("workspace"));
+$("dismissFirstSteps").addEventListener("click", () => $("firstSteps").classList.add("hidden"));
+$("copyFirstSteps").addEventListener("click", () => copyText(
+  '请用 my-orchestrator 的 orch_bootstrap_context(mode="core") 了解我的核心身份。通过日常交流逐步完善它，先问我一个最有用的问题。',
+  null, "已复制，发到已连接的 AI 软件即可开始。"));
+$("createFirstProject").addEventListener("click", () => openCreateRepoModal("workspace"));
+$("crRepoName").addEventListener("input", () => $("crError").textContent = "");
+$("crRepoName").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.isComposing) $("btnConfirmCreateRepo").click();
+});
+$("btnConfirmCreateRepo").addEventListener("click", async () => {
   const btn = $("btnConfirmCreateRepo");
   const repoName = $("crRepoName").value.trim();
-  if (!repoName) return showToast("请输入新仓库名称", true);
-  btn.disabled = true; btn.textContent = "创建并初始化模板中...";
+  const error = newRepoError(repoName);
+  if (error) { $("crError").textContent = error; $("crRepoName").focus(); return; }
+  const payload = {
+    accountId: $("crAccountSelect").value, repoName, role: createRepoRole,
+    template: createRepoRole === "core" ? "core" : $("crTemplate").value,
+    skillAlias: $("crSkillAlias").value.trim() || null,
+  };
+  const controls = $("createRepoModal").querySelectorAll("input, select, button");
+  controls.forEach(el => el.disabled = true);
+  btn.textContent = "正在创建并挂载…";
+  $("crError").textContent = "";
   try {
-    const res = await invoke("create_capsule_in_app", {
-      accountId: $("crAccountSelect").value || null,
-      repoName,
-      role: createRepoChoice.role,
-      template: createRepoChoice.template,
-      skillAlias: $("crSkillAlias").value.trim() || null,
-    });
-    showToast(res.message);
+    const res = await invoke("create_capsule_in_app", payload);
     $("createRepoModal").classList.add("hidden");
     await refreshStatus();
-  } catch (e) { showToast(String(e), true); } finally { btn.disabled = false; btn.textContent = "立即创建并挂载"; }
+    switchTab("repos");
+    showToast(res.message);
+  } catch (e) {
+    $("crError").textContent = String(e);
+    await refreshStatus();
+  } finally {
+    controls.forEach(el => el.disabled = false);
+    btn.textContent = "创建并挂载";
+  }
 });
 
 // ==================== ENVIRONMENT DOCTOR ====================
@@ -1985,31 +2462,130 @@ $("btnManualPollOAuth").addEventListener("click", () => {
 });
 $("btnCancelOAuth").addEventListener("click", () => { stopOAuthFlow(loginOAuth); $("oauthPendingWrap").classList.add("hidden"); $("oauthIdleWrap").classList.remove("hidden"); });
 
-async function loadLoginOAuthRepos() {
-  $("oauthReposList").innerHTML = `<div class="muted">正在扫描你的个人仓库...</div>`;
-  try {
-    const resp = await invoke("github_discover_repos");
-    loginOAuth.username = resp.username; loginOAuth.repos = resp.repos || [];
-    $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${loginOAuth.repos.length} 个仓库）`;
-    $("oauthReposList").innerHTML = loginOAuth.repos.length
-      ? loginOAuth.repos.map((r) => `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" checked /><div class="item-main"><div class="item-title"><strong>${escapeHtml(r.full_name)}</strong>${r.private ? '<span class="badge">Private</span>' : ""}</div></div></div></label>`).join("")
-      : `<div class="muted">尚未发现名称含 Orchestrator 的仓库，可在下方一键新建。</div>`;
-  } catch (e) { $("oauthReposList").innerHTML = `<div class="muted">${escapeHtml(e)}</div>`; }
+function repoHint(message = "", existing = null) {
+  const hint = $("newRepoHint");
+  hint.replaceChildren(message);
+  hint.classList.toggle("hidden", !message);
+  if (!message) return;
+  function action(label, run) {
+    const button = document.createElement("button");
+    button.className = "btn btn-ghost btn-sm";
+    button.textContent = label;
+    button.onclick = run;
+    hint.append(button);
+  }
+  if (existing) action("选中已有库", () => {
+    const item = Array.from(document.getElementsByName("oauthRepoSelect")).find(i => i.value === existing.clone_url);
+    if (item) { item.checked = true; item.focus(); repoHint(); }
+  });
+  else if (message.includes("同名")) action("刷新列表", () => loadLoginOAuthRepos());
+  action("修改名称", () => $("newRepoNameInput").select());
 }
 
-$("btnRefreshOAuthRepos").addEventListener("click", loadLoginOAuthRepos);
+async function loadLoginOAuthRepos(created = null, includeOther = false) {
+  const list = $("oauthReposList");
+  const previous = new Map(Array.from(list.querySelectorAll("input"), i => [i.value, i.checked]));
+  const owner = loginOAuth.username;
+  const oldRepos = loginOAuth.repos || [];
+  const refresh = $("btnRefreshOAuthRepos");
+  const create = $("btnCreateRepoFromTpl");
+  $("btnMountSelectedRepos").disabled = $("btnAllOAuthRepos").disabled = refresh.disabled = create.disabled = true;
+  try {
+    const resp = await invoke("github_discover_repos", {includeOther});
+    const repos = resp.repos || [];
+    // Expanding the list must not promote a newly revealed repo to core.
+    if (includeOther && owner === resp.username) {
+      const order = new Map(oldRepos.map((r, i) => [r.clone_url, i]));
+      repos.sort((a,b) => (order.get(a.clone_url) ?? Infinity) - (order.get(b.clone_url) ?? Infinity));
+    }
+    // The server filters by name/topic. Keep newly created custom names visible in this session.
+    const extras = owner === resp.username ? oldRepos.filter(r => r.justCreated) : [];
+    if (created?.clone_url && owner === resp.username) extras.unshift({...created, justCreated:true});
+    for (const repo of extras) {
+      if (!repos.some(r => r.clone_url === repo.clone_url)) repos.unshift(repo);
+    }
+    loginOAuth.username = resp.username;
+    loginOAuth.repos = repos;
+    create.textContent = repos.length ? "新建身份库" : "创建并进入工作台";
+    $("btnMountSelectedRepos").classList.toggle("hidden", !repos.length);
+    $("oauthUserBadge").textContent = `已授权 @${resp.username}（发现 ${repos.length} 个仓库）`;
+    list.innerHTML = repos.length
+      ? repos.map(r => {
+          const checked = owner === resp.username && previous.has(r.clone_url)
+            ? previous.get(r.clone_url) : !includeOther;
+          return `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="oauthRepoSelect" value="${escapeHtml(r.clone_url)}" ${checked ? "checked" : ""} /><div class="item-main"><div class="item-title"><strong>${escapeHtml(r.full_name)}</strong>${r.private ? '<span class="badge">Private</span>' : ""}</div></div></div></label>`;
+        }).join("")
+      : '<div class="muted">尚未发现匹配的仓库。可点「显示全部仓库」查找已有项目。</div>';
+    repoHint();
+  } catch (e) {
+    if (created && owner && !oldRepos.some(r => r.clone_url === created.clone_url))
+      loginOAuth.repos = [...oldRepos, {...created, justCreated:true}];
+    repoHint((created ? "新库已创建，请勿重复提交。" : "") + "列表刷新失败，请重试。" + String(e));
+  } finally { $("btnMountSelectedRepos").disabled = $("btnAllOAuthRepos").disabled = refresh.disabled = create.disabled = false; }
+}
+
+$("newRepoNameInput").addEventListener("input", () => repoHint());
+$("btnAllOAuthRepos").addEventListener("click", () => loadLoginOAuthRepos(null, true));
+$("btnRefreshOAuthRepos").addEventListener("click", () => loadLoginOAuthRepos());
+function lockLogin(locked) {
+  $("oauthReposWrap").querySelectorAll("button,input").forEach(el => el.disabled = locked);
+}
+
+async function mountLogin(repoUrls, first = false) {
+  const selectedHosts = Array.from(document.querySelectorAll('input[name="oauthHostSelect"]:checked'), i => i.value);
+  const result = await invoke("mount_capsules", {repoUrls, selectedHosts, githubUser:loginOAuth.username});
+  showToast(result.message);
+  await rememberIfRequested("rememberLogin", loginOAuth.username);
+  await refreshStatus();
+  switchTab("workbench");
+  $("firstSteps").classList.toggle("hidden", !first);
+}
+
+$("newRepoNameInput").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.isComposing) $("btnCreateRepoFromTpl").click();
+});
 $("btnCreateRepoFromTpl").addEventListener("click", async () => {
-  const btn = $("btnCreateRepoFromTpl"); btn.disabled = true;
-  try { const c = await invoke("github_create_repo", { repoName: $("newRepoNameInput").value.trim() || "Orchestrator" }); $("newRepoNameInput").value = ""; showToast(`已创建私有库：${c.full_name}`); await loadLoginOAuthRepos(); }
-  catch (e) { showToast(String(e), true); } finally { btn.disabled = false; }
+  const btn = $("btnCreateRepoFromTpl");
+  const input = $("newRepoNameInput");
+  const repoName = input.value.trim();
+  const error = newRepoError(repoName);
+  if (error) { input.focus(); return repoHint(error); }
+  if (!loginOAuth.username) return repoHint("请先刷新列表，确认当前 GitHub 账号。");
+  const existing = loginOAuth.repos.find(r => r.name.toLowerCase() === repoName.toLowerCase());
+  if (existing) return repoHint("此账号已有同名仓库。", existing);
+  const first = !loginOAuth.repos.length;
+  lockLogin(true);
+  btn.textContent = "正在创建…";
+  repoHint();
+  try {
+    const c = await invoke("github_create_repo", {repoName, githubUser:loginOAuth.username});
+    input.value = "";
+    if (first) {
+      btn.textContent = "正在挂载…";
+      try { await mountLogin([c.clone_url], true); }
+      catch (e) {
+        await loadLoginOAuthRepos(c);
+        repoHint(`${c.full_name} 已创建。请刷新并挂载已有库，勿重复创建。${e}`);
+      }
+    } else {
+      showToast(`已创建私有库 ${c.full_name}`);
+      await loadLoginOAuthRepos(c);
+    }
+  } catch (e) { repoHint(String(e)); }
+  finally {
+    btn.textContent = loginOAuth.repos.length ? "新建身份库" : "创建并进入工作台";
+    lockLogin(false);
+  }
 });
 $("btnMountSelectedRepos").addEventListener("click", async () => {
-  const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked')).map((i) => i.value);
-  const selectedHosts = Array.from(document.querySelectorAll('input[name="oauthHostSelect"]:checked')).map((i) => i.value);
+  const repoUrls = Array.from(document.querySelectorAll('input[name="oauthRepoSelect"]:checked'), i => i.value);
   if (!repoUrls.length) return showToast("请至少勾选一个仓库", true);
-  const btn = $("btnMountSelectedRepos"); btn.disabled = true; btn.textContent = "正在挂载...";
-  try { showToast((await invoke("mount_capsules", { repoUrls, selectedHosts, githubUser: loginOAuth.username || null })).message); await refreshStatus(); switchTab("workbench"); }
-  catch (e) { showToast(String(e), true); } finally { btn.disabled = false; btn.textContent = "挂载所选仓库并进入工作台"; }
+  const btn = $("btnMountSelectedRepos");
+  lockLogin(true);
+  btn.textContent = "正在挂载…";
+  try { await mountLogin(repoUrls); }
+  catch (e) { showToast(String(e), true); }
+  finally { lockLogin(false); btn.textContent = "挂载所选仓库并进入工作台"; }
 });
 
 $("btnToggleToken").addEventListener("click", () => { const i = $("tokenInput"); i.type = i.type === "password" ? "text" : "password"; $("btnToggleToken").textContent = i.type === "password" ? "明文" : "隐藏"; });
@@ -2024,19 +2600,131 @@ $("btnStartLogin").addEventListener("click", async () => {
   catch (e) { showToast(String(e), true); }
 });
 
+// A picker request belongs to one in-memory account. Never use pending OAuth
+// credentials or accept results from a previous account or a closed dialog.
+const picker = {seq:0, repos:[], mounting:false};
+
+function resetWorkspacePicker() {
+  picker.seq++;
+  picker.repos = [];
+  $("pickerRepos").replaceChildren();
+  $("pickerQuery").value = "";
+  $("btnMountProject").disabled = true;
+}
+
+function pickerMessage(text, error = false) {
+  $("pickerStatus").textContent = text;
+  $("pickerStatus").classList.toggle("error", error);
+}
+
+function renderPickerRepos() {
+  const mounted = new Set((statusData.capsules || []).map(c => c.repo_name.toLowerCase()));
+  const q = $("pickerQuery").value.trim().toLowerCase();
+  const rows = picker.repos.filter(r => r.full_name.toLowerCase().includes(q));
+  const added = r => mounted.has(r.full_name.toLowerCase());
+  rows.sort((a,b) => Number(added(a)) - Number(added(b)));
+  const count = rows.filter(r => !added(r)).length;
+  pickerMessage(!rows.length ? (q ? "没有匹配的仓库，试试其他名称。" : "没有可见的仓库，请检查授权范围或刷新列表。")
+    : count ? `可选择 ${count} 个仓库，请选择一个已有项目。` : "当前列表中的仓库均已挂载。");
+  $("pickerRepos").innerHTML = rows.map(r => `<label class="item-row">
+    <input type="radio" name="workspaceRepo" value="${escapeHtml(r.full_name)}" ${added(r) ? "disabled" : ""}>
+    <strong>${escapeHtml(r.full_name)}</strong>
+    <span class="badge">${added(r) ? "已挂载" : r.private ? "私有" : "公开"}</span>
+  </label>`).join("");
+  $("btnMountProject").disabled = true;
+}
+
+async function loadPickerRepos() {
+  const seq = ++picker.seq;
+  const accountId = $("pickerAccount").value;
+  picker.repos = [];
+  $("pickerRepos").replaceChildren();
+  $("btnRefreshPicker").disabled = $("btnMountProject").disabled = $("pickerQuery").disabled = true;
+  pickerMessage("正在读取该账号下的 GitHub 仓库…");
+  try {
+    const repos = await invoke("workspace_repos", {accountId});
+    if (seq !== picker.seq) return;
+    picker.repos = repos;
+    renderPickerRepos();
+    $("pickerQuery").disabled = false;
+  } catch (e) {
+    if (seq === picker.seq) pickerMessage(String(e), true);
+  } finally {
+    if (seq === picker.seq) $("btnRefreshPicker").disabled = false;
+  }
+}
+
+$("btnAttachWorkspace").addEventListener("click", () => {
+  const accounts = statusData?.accounts || [];
+  if (!accounts.length) {
+    if (missingOAuth().length) return openResume();
+    return openAddAccountModal();
+  }
+  resetWorkspacePicker();
+  const current = statusData.capsules.find(c => c.is_default)?.account_id;
+  $("pickerAccount").innerHTML = accounts.map(a =>
+    `<option value="${escapeHtml(a.id)}" ${a.id === current ? "selected" : ""}>@${escapeHtml(a.username)} · ${a.auth_type === "oauth" ? "GitHub OAuth" : "Token"}</option>`).join("");
+  $("workspacePicker").classList.remove("hidden");
+  loadPickerRepos();
+});
+$("btnRefreshPicker").addEventListener("click", loadPickerRepos);
+$("pickerAccount").addEventListener("change", () => {
+  $("pickerQuery").value = "";
+  loadPickerRepos();
+});
+$("pickerQuery").addEventListener("input", renderPickerRepos);
+$("pickerRepos").addEventListener("change", () => {
+  $("btnMountProject").disabled = !$("pickerRepos").querySelector("input:checked:enabled");
+});
+$("btnMountProject").addEventListener("click", () => {
+  const fullName = $("pickerRepos").querySelector("input:checked:enabled")?.value;
+  if (fullName) submitAppend({mode:"workspace", accountId:$("pickerAccount").value, fullName});
+});
+
 function openAddAccountModal() {
   stopOAuthFlow(addOAuth);
   $("addOAuthIdle").classList.remove("hidden"); $("addOAuthPending").classList.add("hidden"); $("addOAuthReposWrap").classList.add("hidden");
+  $("rememberAdded").checked = false;
+  $("addOAuthReposList").replaceChildren();
+  addOAuth.username = "";
+  addOAuth.repos = [];
   $("addPatUrl").value = ""; $("addPatToken").value = "";
   $("addAccountModal").classList.remove("hidden");
 }
-$("btnQuickAddRepo").addEventListener("click", openAddAccountModal);
+$("btnQuickAddRepo").addEventListener("click", () => $("btnAttachWorkspace").click());
 $("btnOpenAddAccount").addEventListener("click", openAddAccountModal);
 document.querySelectorAll("[data-add-mode]").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("[data-add-mode]").forEach((x) => x.classList.toggle("active", x === b));
   $("addModeOAuth").classList.toggle("hidden", b.dataset.addMode !== "oauth");
   $("addModePat").classList.toggle("hidden", b.dataset.addMode !== "pat");
 }));
+
+async function loadAddAccountRepos(includeOther = false) {
+  const sid = addOAuth.sid;
+  const list = $("addOAuthReposList");
+  const previous = new Map(Array.from(list.querySelectorAll("input"), i => [i.value, i.checked]));
+  $("addOAuthPending").classList.add("hidden");
+  $("addOAuthReposWrap").classList.remove("hidden");
+  $("btnAllAddRepos").disabled = $("btnConfirmAppendOAuth").disabled = true;
+  $("addOAuthUserBadge").textContent = "正在读取仓库…";
+  try {
+    const resp = await invoke("github_discover_repos", {includeOther});
+    if (sid !== addOAuth.sid) return;
+    if (resp.username !== addOAuth.username) previous.clear();
+    addOAuth.username = resp.username;
+    addOAuth.repos = resp.repos || [];
+    $("addOAuthUserBadge").textContent = `已授权 @${resp.username}`;
+    list.innerHTML = addOAuth.repos.map(r => {
+      const checked = previous.get(r.clone_url) ?? !includeOther;
+      return `<label class="item-row"><input type="checkbox" name="addOAuthRepoChk" value="${escapeHtml(r.clone_url)}" ${checked ? "checked" : ""} /><strong>${escapeHtml(r.full_name)}</strong></label>`;
+    }).join("") || '<div class="muted">可点「显示全部仓库」查找已有项目。</div>';
+  } catch (e) {
+    if (sid === addOAuth.sid) $("addOAuthUserBadge").textContent = String(e);
+  } finally {
+    if (sid === addOAuth.sid) $("btnAllAddRepos").disabled = $("btnConfirmAppendOAuth").disabled = false;
+  }
+}
+$("btnAllAddRepos").addEventListener("click", () => loadAddAccountRepos(true));
 
 $("btnAddOAuthStart").addEventListener("click", async () => {
   try {
@@ -2047,13 +2735,7 @@ $("btnAddOAuthStart").addEventListener("click", async () => {
     $("addOAuthCode").textContent = start.user_code;
     $("addOAuthIdle").classList.add("hidden"); $("addOAuthPending").classList.remove("hidden");
     const sid = addOAuth.sid;
-    addOAuth.timer = setTimeout(() => runOAuthPollTick(addOAuth, sid, "addOAuthStatus", async () => {
-      $("addOAuthPending").classList.add("hidden"); $("addOAuthReposWrap").classList.remove("hidden");
-      const resp = await invoke("github_discover_repos");
-      addOAuth.username = resp.username; addOAuth.repos = resp.repos || [];
-      $("addOAuthUserBadge").textContent = `已授权 @${resp.username}`;
-      $("addOAuthReposList").innerHTML = addOAuth.repos.map((r) => `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="addOAuthRepoChk" value="${escapeHtml(r.clone_url)}" checked /><strong>${escapeHtml(r.full_name)}</strong></div></label>`).join("");
-    }, () => { $("addOAuthPending").classList.add("hidden"); $("addOAuthIdle").classList.remove("hidden"); }), addOAuth.intervalSec * 1000);
+    addOAuth.timer = setTimeout(() => runOAuthPollTick(addOAuth, sid, "addOAuthStatus", loadAddAccountRepos, () => { $("addOAuthPending").classList.add("hidden"); $("addOAuthIdle").classList.remove("hidden"); }), addOAuth.intervalSec * 1000);
   } catch (e) { showToast(String(e), true); }
 });
 $("btnAddCopyCode").addEventListener("click", (e) => copyText(addOAuth.userCode, e.currentTarget));
@@ -2062,18 +2744,25 @@ $("btnAddOpenUrl").addEventListener("click", () => openUrl(addOAuth.url || "http
 $("btnAddManualPoll").addEventListener("click", () => {
   if (!addOAuth.deviceCode || addOAuth.busy) return;
   if (addOAuth.timer) clearTimeout(addOAuth.timer);
-  runOAuthPollTick(addOAuth, addOAuth.sid, "addOAuthStatus", async () => {
-    $("addOAuthPending").classList.add("hidden"); $("addOAuthReposWrap").classList.remove("hidden");
-    const resp = await invoke("github_discover_repos");
-    addOAuth.username = resp.username; addOAuth.repos = resp.repos || [];
-    $("addOAuthUserBadge").textContent = `已授权 @${resp.username}`;
-    $("addOAuthReposList").innerHTML = addOAuth.repos.map((r) => `<label class="item-row" style="cursor:pointer;"><div style="display:flex;align-items:center;gap:10px;"><input type="checkbox" name="addOAuthRepoChk" value="${escapeHtml(r.clone_url)}" checked /><strong>${escapeHtml(r.full_name)}</strong></div></label>`).join("");
-  }, () => { $("addOAuthPending").classList.add("hidden"); $("addOAuthIdle").classList.remove("hidden"); });
+  runOAuthPollTick(addOAuth, addOAuth.sid, "addOAuthStatus", loadAddAccountRepos, () => { $("addOAuthPending").classList.add("hidden"); $("addOAuthIdle").classList.remove("hidden"); });
 });
 
 async function submitAppend(ctx, aliasOverrides = {}, existingRenames = {}) {
+  if (picker.mounting) return;
+  const workspace = ctx.mode === "workspace";
+  picker.mounting = true;
+  function pickerBusy(busy) {
+    for (const id of ["pickerAccount","btnRefreshPicker","btnDismissPicker","pickerQuery","btnMountProject","btnResolveConflicts"]) {
+      $(id).disabled = busy;
+    }
+    $("pickerRepos").inert = busy;
+    $("btnMountProject").textContent = busy ? "正在挂载…" : "挂载所选项目";
+  }
+  if (workspace) pickerBusy(true);
   try {
-    const res = ctx.mode === "oauth"
+    const res = workspace
+      ? await invoke("attach_workspace", {accountId:ctx.accountId, fullName:ctx.fullName, aliasOverrides, existingRenames})
+      : ctx.mode === "oauth"
       ? await invoke("append_capsules_oauth", { repoUrls: ctx.repoUrls, githubUser: ctx.username || null, aliasOverrides, existingRenames })
       : await invoke("append_capsules_manual", { repoUrl: ctx.patUrl, token: ctx.patToken, aliasOverrides, existingRenames });
     if (!res.ok && res.conflicts?.length) {
@@ -2082,9 +2771,22 @@ async function submitAppend(ctx, aliasOverrides = {}, existingRenames = {}) {
       $("conflictModal").classList.remove("hidden");
       return;
     }
+    if (!res.ok) throw Error(res.message);
+    if (workspace) $("workspacePicker").classList.add("hidden");
     $("addAccountModal").classList.add("hidden"); $("conflictModal").classList.add("hidden"); pendingAppendCtx = null;
-    showToast(res.message); await refreshStatus();
-  } catch (e) { showToast(String(e), true); }
+    showToast(res.message);
+    if (ctx.mode === "oauth") await rememberIfRequested("rememberAdded", ctx.username);
+    await refreshStatus();
+  } catch (e) {
+    if (workspace && $("conflictModal").classList.contains("hidden")) pickerMessage(String(e), true);
+    else showToast(String(e), true);
+  } finally {
+    picker.mounting = false;
+    if (workspace) {
+      pickerBusy(false);
+      if ($("workspacePicker").classList.contains("hidden")) resetWorkspacePicker();
+    }
+  }
 }
 
 $("btnConfirmAppendOAuth").addEventListener("click", () => {
@@ -2111,6 +2813,200 @@ $("btnResolveConflicts").addEventListener("click", () => {
   submitAppend(pendingAppendCtx, aliasOverrides, existingRenames);
 });
 
+// Local copies are immediately usable. Cloud sign-in is an independent step.
+const recovery = { busy:false, dismissed:false, failures:new Map() };
+const resumeFlow = { sid:0, timer:null, busy:false, deviceCode:"", intervalSec:6 };
+
+function missingOAuth(s = statusData) {
+  const connected = new Set((s?.accounts || []).map(a => a.id));
+  return [...new Set((s?.capsules || []).map(c => c.account_id)
+    .filter(id => id?.startsWith("oauth:") && !connected.has(id)))];
+}
+
+function renderRecovery(s) {
+  const signedIn = new Set((s.accounts || []).map(a => a.id));
+  const caps = s.capsules || [];
+  const orphan = s.unregistered_workspace;
+  const missing = caps.some(c => !signedIn.has(c.account_id));
+  const oauth = missingOAuth(s);
+  const count = (s.dirty_files || []).length;
+  const pending = count ? `有 ${count} 项待同步。` : "";
+  const retry = oauth.some(id => s.remembered_accounts?.includes(id));
+  const reason = oauth.map(id => recovery.failures.get(id)).find(Boolean);
+  $("resumeNotice").classList.toggle("hidden", !orphan && (!missing || recovery.dismissed));
+  $("resumeNotice").classList.toggle("local-ready", !orphan && !reason);
+  $("resumeTitle").textContent = orphan ? "发现未登记的工作副本" : "已恢复本地工作区";
+  $("resumeDetail").textContent = orphan ? "请打开工作目录，先备份未登记的内容。"
+    : `${caps.length} 个仓库可继续使用。${pending}` + (recovery.busy ? "正在恢复 GitHub 连接…"
+      : reason || "仅在同步或添加仓库时需要授权。稍后可在「仓库与账号」恢复。");
+  $("btnContinueLocal").classList.toggle("hidden", !!orphan);
+  $("btnResumeSync").classList.toggle("hidden", !!orphan || recovery.busy);
+  $("btnResumeSync").textContent = oauth.length ? "恢复 GitHub 授权" : "补充账号授权";
+  $("btnRetrySaved").classList.toggle("hidden", !!orphan || !retry || recovery.busy);
+  $("sidebarStatusText").textContent = missing && !signedIn.size
+    ? `${caps.length} 个本地仓库 · 离线可用` : `已连接 ${caps.length} 仓库 · ${signedIn.size} 账号已授权`;
+}
+
+async function restoreSavedAccounts() {
+  if (recovery.busy || !statusData?.mounted || statusData.unregistered_workspace) return;
+  const ids = missingOAuth().filter(id => statusData.remembered_accounts?.includes(id));
+  if (!ids.length) return;
+  recovery.busy = true;
+  renderRecovery(statusData);
+  try {
+    for (const accountId of ids) {
+      try {
+        await invoke("resume_github", {accountId, saved:true, rememberDevice:false});
+        recovery.failures.delete(accountId);
+      } catch (e) { recovery.failures.set(accountId, String(e)); }
+    }
+  } finally {
+    recovery.busy = false;
+    await refreshStatus();
+  }
+}
+
+function resetResume() {
+  stopOAuthFlow(resumeFlow);
+  resumeFlow.deviceCode = "";
+  $("resumeCode").textContent = $("resumeStatus").textContent = "";
+  $("resumePairing").classList.add("hidden");
+  $("btnStartResume").classList.remove("hidden");
+  $("resumeAccount").disabled = $("rememberResume").disabled = $("btnStartResume").disabled = false;
+  $("btnCloseResume").disabled = false;
+}
+
+function openResume(id) {
+  if (recovery.busy) return showToast("正在恢复 GitHub 连接，请稍候。");
+  const ids = missingOAuth();
+  if (!ids.length) {
+    openAddAccountModal();
+    document.querySelector('[data-add-mode="pat"]').click();
+    return;
+  }
+  resetResume();
+  $("resumeAccount").innerHTML = ids.map(key => `<option value="${escapeHtml(key)}">@${escapeHtml(key.slice(6))}</option>`).join("");
+  if (ids.includes(id)) $("resumeAccount").value = id;
+  $("resumeAccount").dispatchEvent(new Event("change"));
+  $("resumeModal").classList.remove("hidden");
+}
+
+$("resumeAccount").addEventListener("change", () => {
+  const id = $("resumeAccount").value;
+  $("rememberResume").checked = statusData.remembered_accounts?.includes(id) || false;
+  $("resumeStatus").textContent = recovery.failures.get(id) || "";
+});
+$("btnResumeSync").addEventListener("click", () => openResume());
+$("btnContinueLocal").addEventListener("click", () => {
+  recovery.dismissed = true;
+  renderRecovery(statusData);
+  showToast("已继续本地工作，待同步改动已保留。");
+});
+$("btnRetrySaved").addEventListener("click", restoreSavedAccounts);
+
+function pollResume() {
+  if (resumeFlow.busy || !resumeFlow.deviceCode) return;
+  if (resumeFlow.timer) clearTimeout(resumeFlow.timer);
+  runOAuthPollTick(resumeFlow, resumeFlow.sid, "resumeStatus", async () => {
+    const accountId = $("resumeAccount").value;
+    const rememberDevice = $("rememberResume").checked;
+    $("btnCloseResume").disabled = true;
+    $("resumeStatus").textContent = "正在核对账号…";
+    $("resumePairing").classList.add("hidden");
+    resumeFlow.deviceCode = "";
+    try {
+      const message = await invoke("resume_github", {accountId, saved:false, rememberDevice});
+      recovery.failures.delete(accountId);
+      recovery.dismissed = false;
+      $("resumeModal").classList.add("hidden");
+      resetResume();
+      await refreshStatus();
+      showToast(message);
+    } catch (e) {
+      resetResume();
+      $("resumeStatus").textContent = String(e);
+    }
+  }, resetResume);
+}
+$("btnStartResume").addEventListener("click", async () => {
+  const sid = resumeFlow.sid;
+  $("resumeAccount").disabled = $("rememberResume").disabled = $("btnStartResume").disabled = true;
+  $("resumeStatus").textContent = "正在请求 GitHub 配对码…";
+  try {
+    const start = await invoke("github_device_start", {openBrowser:true});
+    if (sid !== resumeFlow.sid) return;
+    resumeFlow.deviceCode = start.device_code;
+    resumeFlow.url = start.verification_uri;
+    resumeFlow.intervalSec = Math.max(6, (start.interval || 5) + 1);
+    $("resumeCode").textContent = start.user_code;
+    $("resumeStatus").textContent = "正在等待浏览器确认授权…";
+    $("resumePairing").classList.remove("hidden");
+    $("btnStartResume").classList.add("hidden");
+    resumeFlow.timer = setTimeout(pollResume, resumeFlow.intervalSec * 1000);
+  } catch (e) {
+    if (sid !== resumeFlow.sid) return;
+    resetResume();
+    $("resumeStatus").textContent = String(e);
+  }
+});
+$("btnCopyResumeCode").addEventListener("click", e => copyText($("resumeCode").textContent, e.currentTarget));
+$("btnOpenResumeUrl").addEventListener("click", () => openUrl(resumeFlow.url));
+$("btnPollResume").addEventListener("click", pollResume);
+
+async function rememberIfRequested(checkbox, username) {
+  const choice = $(checkbox);
+  if (!username) return;
+  const accountId = "oauth:"+username.toLowerCase();
+  const enabled = choice.checked;
+  if (!enabled && !statusData?.remembered_accounts?.includes(accountId)) return;
+  choice.checked = false;
+  try {
+    await invoke("set_remembered", {accountId, enabled});
+  } catch (e) { showToast("已登录，未能更新本机登录偏好。" + String(e), true); }
+}
+
+function renderDeviceAccounts(accounts, caps) {
+  const saved = new Set(statusData.remembered_accounts || []);
+  const linked = new Set(accounts.map(a => a.id));
+  const ids = new Set([...linked, ...caps.map(c => c.account_id).filter(Boolean), ...saved]);
+  const list = $("accountsList");
+  list.innerHTML = [...ids].map(id => {
+    const a = accounts.find(a => a.id === id);
+    const name = a?.username || id.substring(id.indexOf(":")+1);
+    const count = a?.repo_count ?? caps.filter(c => c.account_id === id).length;
+    const oauth = id.startsWith("oauth:");
+    const remembered = saved.has(id);
+    const label = a ? (remembered ? "已记住登录 · 重启后自动连接" : "仅本次运行有效")
+      : recovery.failures.get(id) || (count ? "本地可用 · 云端待授权" : "本机仍记住登录");
+    return `<div class="item-row"><div class="item-main"><div class="item-title">
+      <strong>@${escapeHtml(name)}</strong><span class="badge badge-blue">${oauth ? "GitHub OAuth" : "Fine-Grained Token"}</span><span class="badge">${count} 仓库</span></div>
+      <div class="item-meta">${escapeHtml(label)}</div></div><div class="item-actions">
+      ${!a && count ? `<button class="btn btn-primary btn-sm" data-reconnect="${escapeHtml(id)}">恢复授权</button>` : ""}
+      ${!a && remembered && count ? '<button class="btn btn-secondary btn-sm" data-retry-login>重试连接</button>' : ""}
+      ${oauth && (a || remembered) ? `<button class="btn btn-secondary btn-sm" data-remember="${escapeHtml(id)}">${remembered ? "忘记本机登录" : "在本机记住我"}</button>` : ""}
+      ${a ? `<button class="btn btn-danger-outline btn-sm" data-logout-acc="${escapeHtml(id)}">登出此账号</button>` : ""}
+      </div></div>`;
+  }).join("") || '<div class="muted">暂无已连接账号。</div>';
+  list.querySelectorAll("[data-reconnect]").forEach(btn => btn.addEventListener("click", () => {
+    if (btn.dataset.reconnect.startsWith("oauth:")) openResume(btn.dataset.reconnect);
+    else { openAddAccountModal(); document.querySelector('[data-add-mode="pat"]').click(); }
+  }));
+  list.querySelectorAll("[data-retry-login]").forEach(btn => btn.addEventListener("click", restoreSavedAccounts));
+  list.querySelectorAll("[data-remember]").forEach(btn => btn.addEventListener("click", async () => {
+    const accountId = btn.dataset.remember;
+    const enabled = !saved.has(accountId);
+    if (enabled && !confirm("仅限私人电脑。将 GitHub 授权存入系统凭据库，重启后自动恢复。确定在本机记住此账号？")) return;
+    btn.disabled = true;
+    try {
+      await invoke("set_remembered", { accountId, enabled });
+      recovery.failures.delete(accountId);
+      await refreshStatus();
+      showToast(enabled ? "已在本机记住登录。" : "已移除保存的授权，当前工作不受影响。");
+    } catch (e) { showToast(String(e), true); }
+    finally { btn.disabled = false; }
+  }));
+}
+
 // ==================== SAFE LOGOUT & CLOSE GUARD ====================
 function syncLogoutTokenBox() {
   const push = $("chkLogoutPush").checked;
@@ -2121,7 +3017,6 @@ function syncLogoutTokenBox() {
 document.querySelectorAll("[data-recovery]").forEach(btn => btn.addEventListener("click", async () => {
   try { await invoke("open_recovery_folder"); } catch (e) { showToast(String(e), true); }
 }));
-$("btnResumeSync").addEventListener("click", openLogoutModal);
 async function openLogoutModal() {
   $("syncFailure").classList.add("hidden");
   $("btnConfirmLogout").textContent = "确认安全登出";
@@ -2134,7 +3029,7 @@ async function openLogoutModal() {
   const box = $("logoutTokenBox");
   box.replaceChildren();
   const known = new Set((statusData?.accounts || []).map(a => a.id));
-  const missing = new Set((statusData?.capsules || []).filter(c => c.dirty_count && !known.has(c.account_id)).map(c => c.account_id || ""));
+  const missing = new Set((statusData?.capsules || []).filter(c => !known.has(c.account_id)).map(c => c.account_id || ""));
   if (!statusData?.capsules?.length && dirty.length) missing.add("");
   for (const id of missing) {
     const label = document.createElement("label");
@@ -2158,7 +3053,8 @@ $("btnConfirmLogout").addEventListener("click", async () => {
       !$("confirmDiscard").checked) return showToast("请先确认放弃未推送的变更", true);
   const tokens = Object.fromEntries(Array.from($("logoutTokenBox").querySelectorAll("input"),
     input => [input.dataset.account, input.value.trim()]));
-  const btn = $("btnConfirmLogout"); btn.disabled = true; btn.textContent = "正在登出...";
+  const btn = $("btnConfirmLogout"); btn.disabled = true;
+  document.querySelectorAll('[data-close-modal="logoutModal"]').forEach(b => b.disabled = true); btn.textContent = "正在登出...";
   try {
     const res = await invoke("leave_guest", {
       pushToCloud: $("chkLogoutPush").checked,
@@ -2169,6 +3065,16 @@ $("btnConfirmLogout").addEventListener("click", async () => {
     });
     $("logoutTokenBox").replaceChildren(); $("logoutModal").classList.add("hidden");
     showToast(res.message); await refreshStatus();
+    if (!statusData?.mounted) {
+      $("logoutReceipt").textContent = res.message;
+      $("logoutReceipt").classList.remove("hidden");
+      $("oauthReposWrap").classList.add("hidden");
+      $("oauthPendingWrap").classList.add("hidden");
+      $("oauthIdleWrap").classList.remove("hidden");
+      $("oauthReposList").replaceChildren();
+      loginOAuth.repos = [];
+      loginOAuth.username = "";
+    }
     btn.textContent = "确认安全登出";
   } catch (e) {
     await openLogoutModal();
@@ -2176,7 +3082,10 @@ $("btnConfirmLogout").addEventListener("click", async () => {
     $("syncFailure").classList.remove("hidden");
     $("syncFailure").focus();
     btn.textContent = "重试登出";
-  } finally { btn.disabled = false; }
+  } finally {
+    btn.disabled = false;
+    document.querySelectorAll('[data-close-modal="logoutModal"]').forEach(b => b.disabled = false);
+  }
 });
 
 $("btnRefreshAll").addEventListener("click", refreshStatus);
@@ -2186,4 +3095,4 @@ $("btnGuardGoLogout").addEventListener("click", () => { $("closeGuardModal").cla
 if (listen) listen("close-requested-while-mounted", () => $("closeGuardModal").classList.remove("hidden"));
 
 applyLang();
-refreshStatus();
+refreshStatus().then(restoreSavedAccounts);

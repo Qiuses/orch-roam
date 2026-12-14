@@ -41,10 +41,42 @@ try {
   assert.ok(tools.tools.some(t => t.name === "orch_memory_add_habit"));
   assert.ok(bad.isError);
   assert.ok(!added.isError && !repeated.isError);
+  fs.writeFileSync(path.join(capsules[1].dir, "capsule.json"), JSON.stringify({role:"workspace",template:"blank"}));
+  const bootstrap = (mode,capsule) => call("orch_bootstrap_context",{mode,capsule});
+  const [identity, workspace, combined] = invoke([bootstrap("core"), bootstrap("workspace","work"), bootstrap("all")]);
+  assert.match(identity.content[0].text,/长期偏好/);
+  assert.doesNotMatch(identity.content[0].text,/跨机 smoke 521/);
+  assert.match(workspace.content[0].text,/项目的目标/);
+  assert.match(workspace.content[0].text,/跨机 smoke 521/);
+  assert.match(combined.content[0].text,/fixture\/work/);
+  assert.deepEqual(tools.tools.find(t=>t.name==="orch_bootstrap_context").inputSchema.properties.mode.enum,["core","workspace","all"]);
   const events = path.join(capsules[1].dir, "memory", "events.jsonl");
   assert.equal(fs.readFileSync(events, "utf8").trim().split("\n").length, 1);
   const [found] = invoke([call("orch_memory_search", {capsule:"work", keyword:"smoke 521"})]);
   assert.match(found.content[0].text, /跨机 smoke 521/);
+  const archive = {capsule:"fixture/work",content:"# Sample"};
+  const [missingTarget, saved, retry] = invoke([
+    call("orch_archive_conversation",{content:"private"}),
+    call("orch_archive_conversation",archive), call("orch_archive_conversation",archive)]);
+  assert.ok(missingTarget.isError && !saved.isError && !retry.isError);
+  const dir = path.join(capsules[1].dir,"conversations","chatgpt");
+  assert.equal(fs.readdirSync(dir).length,1);
+  assert.equal(fs.readFileSync(path.join(dir,fs.readdirSync(dir)[0]),"utf8"),archive.content);
+  assert.ok(!fs.existsSync(path.join(capsules[0].dir,"conversations")));
+  assert.ok(tools.tools.some(t => t.name === "orch_capture_chat"));
+  const inbox = path.join(root,".orch-chat-inbox");
+  const replay = call("orch_capture_chat",{capsule:"fixture/work",code:"fixture-code",offset:0,
+    messages:[{role:"user",text:"local question"},{role:"assistant",text:"local answer"}]});
+  assert.ok(invoke([replay])[0].isError);
+  fs.mkdirSync(inbox);
+  const draft = path.join(inbox,"draft.json");
+  fs.writeFileSync(draft,JSON.stringify({slug:"work",repo:"fixture/work",account:"",expires:Math.floor(Date.now()/1000)+600,updated:0,code:"fixture-code",messages:[]}));
+  for (const response of [invoke([replay])[0],invoke([replay])[0]]) {
+    assert.match(response.content[0].text,/offset=2/);
+    assert.doesNotMatch(response.content[0].text,/local question/);
+  }
+  assert.equal(JSON.parse(fs.readFileSync(draft,"utf8")).messages.length,2);
+  assert.equal(fs.readdirSync(dir).length,1);
   fs.unlinkSync(registry);
   assert.ok(invoke([add("work")])[0].isError);
   assert.ok(!fs.existsSync(path.join(capsules[0].dir, "memory", "events.jsonl")));

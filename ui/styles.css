@@ -627,17 +627,10 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:f
 .segmented .seg-btn { white-space: nowrap; }
 .ccs-sess-toolbar .ccs-search { flex: 1; min-width: 180px; }
 
-.tpl-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 9px;
-}
-.tpl-card {
-  border: 1.5px solid var(--border); border-radius: 10px; padding: 10px 12px;
-  cursor: pointer; background: #fff; transition: border-color .14s, background .14s;
-}
-.tpl-card:hover { border-color: #fdba74; background: #fffaf5; }
-.tpl-card.selected { border-color: #f97316; background: #fff7ed; }
-.tpl-card-title { font-size: 13px; font-weight: 600; color: #0f172a; margin-bottom: 3px; }
-.tpl-card-desc { font-size: 11.5px; color: #64748b; line-height: 1.4; }
+#crError { margin: 8px 0 0; color: #b42318; overflow-wrap: anywhere; }
+#crError:empty { display: none; }
+#createRepoModal summary::before { content: "＋ "; }
+#createRepoModal details[open] summary::before { content: "− "; }
 
 .sync-notice {
   padding: 14px 16px;
@@ -653,3 +646,65 @@ input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:f
 .sync-notice p { margin: 5px 0 10px; color: var(--text-secondary); }
 #syncFailure { border-left-color: #cd5145; }
 #syncFailureText { white-space: pre-wrap; max-height: 145px; overflow-y: auto; }
+
+/* Delegation history */
+#jobsWarning { color: var(--amber); background: var(--amber-bg); padding: 10px 14px; border-radius: var(--radius); }
+#tracesList { max-height: 245px; overflow-y: auto; }
+#tracesList .item-row { padding: 9px 12px; }
+#tracesList .item-title .elapsed { margin-left: auto; font-variant-numeric: tabular-nums; }
+#panel-jobs .item-meta, #panel-jobs .dirty-pre, #panel-jobs code { overflow-wrap: anywhere; }
+#panel-jobs .item-actions, #panel-jobs .card-title-row { flex-wrap: wrap; }
+#panel-jobs .empty-state { padding: 16px; }
+#panel-jobs .trace-note { margin-top: 10px; }
+
+#activeCalls:not(:empty) { margin-bottom: 8px; }
+#timingStats { margin-top: 12px; font-size: 12px; }
+#timingStats summary { cursor: pointer; color: var(--accent); }
+#timingRows { margin-top: 10px; max-height: 190px; overflow-y: auto; overflow-wrap: anywhere; }
+
+#workspacePicker .input-row, #pickerQuery, #pickerStatus { margin: 10px 0; }
+#pickerQuery, #pickerAccount { width: 100%; min-width: 0; }
+#pickerRepos { max-height: 34vh; overflow-y: auto; }
+#pickerRepos label { cursor: pointer; }
+#pickerRepos label:has(input:checked) { border-color: var(--accent); background: var(--accent-bg); }
+#pickerRepos label:has(input:disabled) { opacity: .65; cursor: default; }
+#pickerRepos strong { flex: 1; overflow-wrap: anywhere; }
+#pickerStatus.error { color: var(--red); }
+
+
+/* Local work remains available independently of GitHub. */
+#resumeNotice.local-ready { border-left-color: #10946b; }
+#resumeNotice .page-actions { justify-content: flex-start; flex-wrap: wrap; }
+.device-option { margin: 12px 0 16px; line-height: 1.55; }
+.device-option small { color: var(--text-secondary); font-size: 12px; }
+#resumeStatus { margin: 12px 0 0; overflow-wrap: anywhere; }
+#resumeAccount { width: 100%; }
+#accountsList .item-row, #accountsList .item-actions { flex-wrap: wrap; gap: 8px; }
+
+.repo-sync-card .card-title-row { margin-bottom: 8px; }
+.repo-sync-controls select { flex: 1 1 190px; width: auto; min-width: 0; }
+#repoSyncHint, .chat-import-strip p { margin: 7px 0 0; }
+#syncExplanation, #syncAccountHint, #chatImportStatus { line-height: 1.6; margin: 12px 0; }
+#syncOutcome, #repoSyncReceipt { margin-top: 12px; border-radius: 8px; padding: 11px 13px; background: #e9f8f1; color: #116c50; overflow-wrap: anywhere; font-size: 13px; }
+#syncOutcome.error, #repoSyncReceipt.error { color: #a0291e; background: #fef1f1; }
+#syncCredentials summary { font-size:13px; cursor:pointer; }
+#syncCredentials input { margin-top:9px; }
+#chatImportModal textarea { width:100%; min-height:140px; resize:vertical; }
+#chatImportModal .modal, #syncModal .modal { max-height:90vh; overflow-y:auto; }
+#syncReview { max-height:150px; overflow:auto; overflow-wrap:anywhere; }
+.chat-import-strip { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:14px 0; padding:14px; border:1px solid var(--border); border-radius:12px; background:var(--surface); font-size:13px; }
+#sessBatchBar { position:sticky; top:0; bottom:auto; flex-wrap:wrap; z-index:2; margin-bottom:10px; }
+#panel-sessions .ccs-page-head, #panel-sessions .ccs-page-head > div { flex-wrap: wrap; }
+#logoutReceipt { border-left-color:#10946b; }
+
+.chat-receive-bar { display:flex; align-items:center; justify-content:space-between; gap:14px; border-top:1px solid var(--border); padding-top:12px; margin-top:12px; }
+.chat-receive-bar strong {font-size:13px}
+.chat-receive-bar p {margin:3px 0 0;overflow-wrap:anywhere}
+.chat-receive-bar button {flex-shrink:0}
+#receiveModal .modal {width:min(600px,92vw);max-height:90vh;overflow-y:auto}
+#receiveModal p {font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+#receiveModal details {margin-top:14px;font-size:13px}
+#receiveModal summary {cursor:pointer;font-weight:600}
+#receiveModal .modal-foot {flex-wrap:wrap}
+#receiveModal textarea {width:100%;resize:vertical;min-height:180px;line-height:1.55}
+#receiveModal .chat-info {padding:10px 12px;background:var(--bg);border-left:3px solid var(--accent,#246ae3);border-radius:5px}

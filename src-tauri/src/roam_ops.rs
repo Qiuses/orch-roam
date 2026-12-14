@@ -138,7 +138,9 @@ pub struct AppStatus {
     pub has_codex: bool,
     pub sub_harnesses: Vec<SubHarnessInfo>,
     pub has_in_memory_token: bool,
+    pub remembered_accounts: Vec<String>,
     pub unregistered_workspace: bool,
+    pub legacy_workspace: bool,
     pub dirty_files: Vec<String>,
     pub platform: String,
 }
@@ -166,8 +168,69 @@ pub fn skill_dir_path() -> PathBuf {
     workbuddy_dir().join("skills").join(SKILL_NAME)
 }
 
-pub fn default_guest_dir() -> PathBuf {
+pub fn legacy_root() -> PathBuf {
     std::env::temp_dir().join("my-orch-guest")
+}
+
+fn data_dir() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(home_dir).join("com.qiuses.orchroam")
+}
+
+pub fn default_guest_dir() -> PathBuf {
+    let stable = data_dir().join("workspaces");
+    let old = legacy_root();
+    if !stable.exists() && old.exists() { old } else { stable }
+}
+
+// Run only when launching the desktop, never from an MCP call. A single
+// directory rename preserves uncommitted files, the Git index and API state.
+fn relocate(old: &Path, stable: &Path) -> Result<(), String> {
+    if !old.exists() || stable.exists() { return Ok(()); }
+    let mut reg = read_capsules_registry(&old.join("capsules.json")).ok_or("旧目录没有完整的挂载记录")?;
+    if !usable_registry(&reg, old) { return Err("旧工作区目录不完整".into()); }
+    for c in &mut reg.capsules {
+        let before = Path::new(&c.dir);
+        check_linked_worktrees(before)?;
+        c.dir = stable.join(before.file_name().ok_or("工作区路径无效")?).to_string_lossy().into_owned();
+    }
+    let body = serde_json::to_string_pretty(&reg).map_err(|e| e.to_string())?;
+    fs::create_dir_all(stable.parent().ok_or("应用目录不可用")?).map_err(|e| e.to_string())?;
+    fs::rename(old, stable).map_err(|e| e.to_string())?;
+    if let Err(e) = memory_store::atomic_write(&stable.join("capsules.json"), &body) {
+        fs::rename(stable, old).map_err(|_| format!("工作副本保留在 {}", stable.display()))?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn migrate_guest() {
+    let old = legacy_root();
+    let stable = data_dir().join("workspaces");
+    if !old.exists() || stable.exists() { return; }
+    if let Err(e) = relocate(&old, &stable) {
+        eprintln!("旧工作区未迁移：{e}");
+        return;
+    }
+    let previous = std::env::temp_dir().join("orch-roam-session.json");
+    if let Ok(raw) = fs::read(previous) {
+        if let Ok(mut meta) = serde_json::from_slice::<SessionMeta>(&raw) {
+            if let Ok(rel) = Path::new(&meta.guest_dir).strip_prefix(&old) {
+                meta.guest_dir = stable.join(rel).to_string_lossy().into_owned();
+                if write_session_meta(&meta).is_ok() {
+                    let _ = fs::remove_file(std::env::temp_dir().join("orch-roam-session.json"));
+                }
+            }
+        }
+    }
+}
+
+fn usable_registry(reg: &CapsulesRegistry, root: &Path) -> bool {
+    !root.is_symlink() && reg.capsules.iter().any(|c| c.slug == reg.default_slug)
+        && reg.capsules.iter().all(|c| {
+            let p = Path::new(&c.dir);
+            p.parent() == Some(root) && p.is_dir() && !p.is_symlink()
+                && (p.join(".git").is_dir() || p.join(".orchroam-api-sync.json").is_file())
+        })
 }
 
 pub fn capsules_file_path() -> PathBuf {
@@ -200,7 +263,11 @@ pub fn active_default_capsule_dir() -> PathBuf {
 }
 
 pub fn session_meta_path() -> PathBuf {
-    std::env::temp_dir().join("orch-roam-session.json")
+    if default_guest_dir() == legacy_root() {
+        std::env::temp_dir().join("orch-roam-session.json")
+    } else {
+        data_dir().join("session.json")
+    }
 }
 
 pub fn onboard_flag_path() -> PathBuf {
@@ -228,7 +295,7 @@ pub fn read_session_meta() -> Option<SessionMeta> {
 
 pub fn write_session_meta(meta: &SessionMeta) -> Result<(), String> {
     let text = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-    fs::write(session_meta_path(), text).map_err(|e| e.to_string())
+    memory_store::atomic_write(&session_meta_path(), &text)
 }
 
 pub fn parse_repo_name(url: &str) -> String {
@@ -373,9 +440,9 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
             expected_skills.push(SKILL_NAME.to_string());
             expected_skills.push(SKILL_ALL_NAME.to_string());
         }
-        for c in &r.capsules {
-            if !expected_skills.contains(&c.skill) {
-                expected_skills.push(c.skill.clone());
+        for (_, skill, _, _) in registry_to_tuples(r) {
+            if !expected_skills.contains(&skill) {
+                expected_skills.push(skill);
             }
         }
     }
@@ -386,10 +453,10 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
         .filter(|h| h.mounted)
         .map(|h| h.id.clone())
         .collect();
-    let has_capsules = reg.as_ref().map(|r| !r.capsules.is_empty()).unwrap_or(false);
+    let has_capsules = reg.as_ref().is_some_and(|r| usable_registry(r, &default_guest_dir()));
     let unregistered_workspace = !has_capsules && fs::read_dir(default_guest_dir())
         .is_ok_and(|mut files| files.next().is_some());
-    let mounted = has_capsules || !mounted_hosts.is_empty();
+    let mounted = has_capsules;
 
     let mut capsule_views = Vec::new();
     let mut all_dirty = Vec::new();
@@ -463,7 +530,7 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
     let started_at_iso = meta.as_ref().map(|m| m.started_at_iso.clone()).unwrap_or_default();
     let github_user = meta.as_ref().map(|m| m.github_user.clone()).unwrap_or_default();
     // v4.0: no forced blocking login wizard; mounted == ready to enter Workbench
-    let login_completed = mounted;
+    let login_completed = mounted && has_in_memory_token;
     let needs_workbuddy_approval = mounted_hosts.iter().any(|h| h == "workbuddy");
     let mcp_approved = mounted && (!needs_workbuddy_approval || hosts::is_workbuddy_mcp_approved());
 
@@ -512,7 +579,9 @@ pub fn collect_status(has_in_memory_token: bool, account_list: Vec<AccountView>)
         has_codex: find_cli("codex").is_some(),
         sub_harnesses: discover_sub_harnesses(&guest_dir, &primary_host),
         has_in_memory_token,
+        remembered_accounts: crate::device_login::remembered(),
         unregistered_workspace,
+        legacy_workspace: default_guest_dir() == legacy_root(),
         dirty_files,
         platform: std::env::consts::OS.to_string(),
     }
@@ -672,11 +741,8 @@ pub fn mount_capsules(
     if token.is_empty() {
         return Err("缺少 GitHub 授权 Token".to_string());
     }
-    let targets: Vec<String> = if selected_hosts.is_empty() {
-        vec!["workbuddy".to_string()]
-    } else {
-        selected_hosts.to_vec()
-    };
+    // A user may want to connect a host later. Respect an empty selection.
+    let targets = selected_hosts.to_vec();
 
     let root_guest = default_guest_dir();
     if root_guest.exists() {
@@ -719,6 +785,7 @@ pub fn mount_capsules(
         let meta_opt = orchestration::read_capsule_meta(&cap_dir);
         let mut alias = meta_opt
             .as_ref()
+            .filter(|m| !m.skill_alias.trim().is_empty())
             .map(|m| m.skill_alias.clone())
             .unwrap_or_else(|| orchestration::default_alias_for(&repo_name));
         if used_aliases.contains(&alias) {
@@ -749,6 +816,9 @@ pub fn mount_capsules(
         return Err("没有有效的仓库地址".to_string());
     }
 
+    // GitHub lists recently updated projects first. Prefer a selected identity
+    // over a project, preserving the ordering within each role.
+    records.sort_by_key(|c| orchestration::detect_capsule_role(Path::new(&c.dir)).0 == "workspace");
     let default_slug = records[0].slug.clone();
     let default_dir = PathBuf::from(&records[0].dir);
     let reg = CapsulesRegistry {
@@ -799,6 +869,7 @@ pub fn mount_capsules(
 /// Append one or more repositories (from the same or a DIFFERENT GitHub account)
 /// while already logged in. Detects Skill alias collisions and returns bilateral conflicts
 /// if any existing capsule shares the same `orch-<alias>`.
+#[allow(clippy::too_many_arguments)]
 pub fn append_capsules(
     repo_urls: &[String],
     token: &str,
@@ -806,19 +877,53 @@ pub fn append_capsules(
     account_id: &str,
     alias_overrides: &HashMap<String, String>,
     existing_renames: &HashMap<String, String>,
+    project_only: bool,
 ) -> Result<AppendCapsulesResult, String> {
-    let token = token.trim();
+    static APPENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = APPENDING.try_lock().map_err(|_| "已有仓库正在挂载，请稍后重试")?;
+    if token.trim().is_empty() { return Err("缺少 GitHub 授权".into()); }
+    let root = default_guest_dir();
+    let result = append_in(&root, repo_urls, github_user, account_id, alias_overrides, existing_renames,
+        project_only, |url, path| clone_or_download_repo(url, token.trim(), path))?;
+    if !project_only || !result.ok || result.added_count == 0 { return Ok(result); }
+    let reg = read_capsules_registry(&capsules_file_path()).ok_or("挂载后无法读取工作区列表，请刷新状态")?;
+    let tuples = registry_to_tuples(&reg);
+    let mut failed = vec![];
+    for host in hosts::discover_hosts().into_iter().filter(|h| h.mounted) {
+        if hosts::sync_host_skills(&host.id, &reg.default_slug, &tuples).is_err() {
+            failed.push(host.id);
+        }
+    }
+    let mut result = result;
+    result.message = if failed.is_empty() {
+        "项目已挂载，已刷新工作区列表和主控口令。".into()
+    } else {
+        format!("项目已挂载。请在工作台为 {} 补充口令。", failed.join("、"))
+    };
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_in(
+    root_guest: &Path,
+    repo_urls: &[String],
+    github_user: &str,
+    account_id: &str,
+    alias_overrides: &HashMap<String, String>,
+    existing_renames: &HashMap<String, String>,
+    project_only: bool,
+    clone_repo: impl Fn(&str, &Path) -> Result<(), String>,
+) -> Result<AppendCapsulesResult, String> {
     if repo_urls.is_empty() {
         return Err("请至少选择一个仓库".to_string());
     }
-    if token.is_empty() {
-        return Err("缺少 GitHub 授权 Token".to_string());
+    let registry = root_guest.join("capsules.json");
+    let mut reg = read_capsules_registry(&registry)
+        .ok_or("当前挂载记录无法读取，已停止追加。请刷新工作台检查原工作区。")?;
+    if !reg.capsules.iter().any(|c| c.slug == reg.default_slug && Path::new(&c.dir).is_dir()) {
+        return Err("当前核心身份目录不可用，已保留原工作区。".into());
     }
-
-    let mut reg = read_capsules_registry(&capsules_file_path()).unwrap_or(CapsulesRegistry {
-        default_slug: String::new(),
-        capsules: Vec::new(),
-    });
+    let original = serde_json::to_value(&reg).map_err(|e| e.to_string())?;
 
     // Build effective existing aliases after applying any requested existing_renames
     let mut existing_effective: Vec<(String, String, String, String)> = Vec::new();
@@ -841,10 +946,13 @@ pub fn append_capsules(
         ));
     }
 
-    let root_guest = default_guest_dir();
-    fs::create_dir_all(&root_guest).map_err(|e| e.to_string())?;
     let staging = root_guest.join(format!("_staging_{}", Utc::now().timestamp_millis()));
-    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    fs::create_dir(&staging).map_err(|e| e.to_string())?;
+    struct Staging<'a>(&'a Path);
+    impl Drop for Staging<'_> {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(self.0); }
+    }
+    let _cleanup = Staging(&staging);
 
     struct StagedItem {
         url: String,
@@ -867,9 +975,9 @@ pub fn append_capsules(
         }
         let owner = repo_name.split('/').next().unwrap_or(github_user).to_string();
         let st_dir = staging.join(format!("r{}", idx));
-        if let Err(e) = clone_or_download_repo(url, token, &st_dir) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(e);
+        clone_repo(url, &st_dir)?;
+        if project_only && orchestration::detect_capsule_role(&st_dir).0 != "workspace" {
+            return Err(format!("{repo_name} 未识别为项目。请检查根目录的 PROJECT.md 或 capsule.json 中的 workspace 角色。原有工作区未改变。"));
         }
         let override_opt = alias_overrides
             .get(url)
@@ -879,6 +987,7 @@ pub fn append_capsules(
             (ov, true)
         } else {
             let from_repo = orchestration::read_capsule_meta(&st_dir)
+                .filter(|m| !m.skill_alias.trim().is_empty())
                 .map(|m| m.skill_alias)
                 .unwrap_or_else(|| orchestration::default_alias_for(&repo_name));
             (from_repo, false)
@@ -894,7 +1003,6 @@ pub fn append_capsules(
     }
 
     if staged.is_empty() {
-        let _ = fs::remove_dir_all(&staging);
         return Ok(AppendCapsulesResult {
             ok: true,
             message: "所选仓库均已挂载，无需重复添加。".to_string(),
@@ -921,13 +1029,17 @@ pub fn append_capsules(
     }
 
     if !conflicts.is_empty() {
-        let _ = fs::remove_dir_all(&staging);
         return Ok(AppendCapsulesResult {
             ok: false,
             message: format!("检测到 {} 个 Skill 名称冲突，请修改重名仓库的口令后缀。", conflicts.len()),
             conflicts,
             added_count: 0,
         });
+    }
+
+    // Cloning may take a while. A logout, switch or rename must win over a stale snapshot.
+    if read_capsules_registry(&registry).and_then(|r| serde_json::to_value(r).ok()).as_ref() != Some(&original) {
+        return Err("挂载期间工作区已变更，请刷新列表后重试。".into());
     }
 
     // Apply existing_renames first (persisted to each existing repo's capsule.json!)
@@ -1013,8 +1125,8 @@ pub fn append_capsules(
         added += 1;
     }
 
-    let _ = fs::remove_dir_all(&staging);
-    write_capsules_registry(&reg)?;
+    let body = serde_json::to_string_pretty(&reg).map_err(|e| e.to_string())? + "\n";
+    memory_store::atomic_write(&registry, &body)?;
 
     Ok(AppendCapsulesResult {
         ok: true,
@@ -1222,10 +1334,29 @@ pub fn push_single_capsule(orch_dir: &Path, tok: &str) -> Result<bool, String> {
 }
 
 fn ensure_synced(root: &Path) -> Result<(), String> {
+    if root.join(".git").is_dir() {
+        let other = crate::sync_guard::git(root, &["status", "--porcelain", "-uall", "--", ".", ":(exclude)memory/.mem.lock"])?;
+        if !other.is_empty() {
+            return Err(format!("仓库仍有未同步文件，已停止清理。请先备份并核对：{}", other.chars().take(400).collect::<String>()));
+        }
+    }
     if !crate::sync_guard::pending(root)?.is_empty() {
         return Err(format!("{} 仍有待同步变更，已停止清理", root.display()));
     }
     Ok(())
+}
+
+// Removing the primary .git directory also destroys the linked worktrees'
+// object store, including commits made on a detached HEAD.
+fn check_linked_worktrees(dir: &Path) -> Result<(), String> {
+    let metadata = dir.join(".git/worktrees");
+    match fs::read_dir(&metadata).map(|mut entries| entries.next().is_some()) {
+        Ok(true) => Err(format!(
+            "{} 仍有关联的 Git 工作区。请先取回改动，在委派看板清理已完成任务，再用 git worktree list 核对剩余目录。也可选择保留本机工作副本。", dir.display()
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("无法检查关联工作区: {e}")),
+        _ => Ok(()),
+    }
 }
 
 fn remove_workspace(root: &Path, dir: &Path) -> Result<(), String> {
@@ -1236,6 +1367,13 @@ fn remove_workspace(root: &Path, dir: &Path) -> Result<(), String> {
         || !dir.canonicalize().map_err(|e| e.to_string())?.starts_with(
             root.canonicalize().map_err(|e| e.to_string())?) {
         return Err(format!("目录不在预期位置，已停止清理：{}", dir.display()));
+    }
+    check_linked_worktrees(dir)?;
+    if dir == root {
+        for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() && !path.is_symlink() { check_linked_worktrees(&path)?; }
+        }
     }
     for attempt in 0..3 {
         match fs::remove_dir_all(dir) {
@@ -1269,6 +1407,7 @@ pub fn unmount_single_capsule(
         return Err(format!("未找到仓库 '{}'", slug));
     };
     let cap = reg.capsules[pos].clone();
+    crate::chat_capture::before_detach(&default_guest_dir(), Some(slug))?;
     let cap_dir = PathBuf::from(&cap.dir);
     let mut pushed = false;
     if push_to_cloud && !get_dirty_memory_files(&cap_dir).is_empty() {
@@ -1281,6 +1420,9 @@ pub fn unmount_single_capsule(
 
     reg.capsules.remove(pos);
     if push_to_cloud { ensure_synced(&cap_dir)?; }
+    if !reg.capsules.iter().any(|c| c.account_id == cap.account_id) {
+        crate::device_login::forget(Some(&cap.account_id))?;
+    }
     remove_workspace(&default_guest_dir(), &cap_dir)?;
 
     if reg.capsules.is_empty() {
@@ -1321,6 +1463,9 @@ pub fn logout_account(
         .cloned()
         .collect();
 
+    for c in &targets {
+        crate::chat_capture::before_detach(&default_guest_dir(), Some(&c.slug))?;
+    }
     let mut pushed = 0usize;
     if push_to_cloud {
         for c in &targets {
@@ -1337,6 +1482,7 @@ pub fn logout_account(
         }
     }
 
+    crate::device_login::forget(Some(account_id))?;
     for c in &targets {
         let p = PathBuf::from(&c.dir);
         if push_to_cloud && p.exists() { ensure_synced(&p)?; }
@@ -1568,7 +1714,17 @@ pub fn leave_guest_multi(
     let meta = read_session_meta();
     let root_guest = default_guest_dir();
     let reg = read_capsules_registry(&capsules_file_path());
+    crate::chat_capture::before_detach(&root_guest, None)?;
+    if push_to_cloud && !reg.as_ref().is_some_and(|r| usable_registry(r, &root_guest)) {
+        return Err("没有可同步的完整工作区，未推送、未清理。请检查工作目录后重新挂载。".into());
+    }
 
+    if !keep_mcp_and_skill {
+        check_linked_worktrees(&root_guest)?;
+        if let Some(reg) = &reg {
+            for cap in &reg.capsules { check_linked_worktrees(Path::new(&cap.dir))?; }
+        }
+    }
     let mut pushed_count = 0usize;
     if push_to_cloud {
         let entries: Vec<(PathBuf, String)> = if let Some(ref r) = reg {
@@ -1636,6 +1792,8 @@ pub fn leave_guest_multi(
     if clean_chat_mode != "keep" && (started_ms == 0 || repo_name_str.is_empty()) {
         return Err("缺少会话归属信息，请选择保留本地对话".into());
     }
+    // A deliberate logout also forgets sign-in when the user retains the workspace.
+    crate::device_login::forget(None)?;
     if mounted_hosts.iter().any(|h| h == "workbuddy") {
         cleaned_chats += clean_workbuddy_conversations(clean_chat_mode, started_ms, repo_name_str);
     }
@@ -1680,7 +1838,9 @@ pub fn leave_guest_multi(
 
     let mut summary = Vec::new();
     if pushed {
-        summary.push("新记忆已推回云端".to_string());
+        summary.push(format!("已推送并核对 {pushed_count} 个仓库"));
+    } else if push_to_cloud {
+        summary.push("没有待推送的仓库改动，未上传新会话".to_string());
     }
     if cleaned_chats > 0 {
         summary.push(format!("已清理 {} 条本地 Orchestrator 对话记录", cleaned_chats));
@@ -1691,7 +1851,7 @@ pub fn leave_guest_multi(
     if keep_mcp_and_skill {
         summary.push("已保留本机工作副本、MCP 与 Skill".to_string());
     } else {
-        summary.push("临时工作目录已清理".to_string());
+        summary.push("工作副本已清理".to_string());
         let remaining: Vec<_> = hosts::all_host_ids().into_iter()
             .filter(|h| hosts::is_host_mounted(h)).collect();
         if !remaining.is_empty() {
@@ -1731,6 +1891,18 @@ pub fn run_environment_doctor() -> Vec<DoctorCheckItem> {
             "尚未挂载任何个人仓库".to_string()
         },
         fix_action: if cap_count > 0 { "rebuild_index".to_string() } else { String::new() },
+    });
+
+    let codex = crate::harnesses::codex_binary();
+    items.push(DoctorCheckItem {
+        id: "codex_path".into(),
+        label: "Codex CLI 路径与原生依赖".into(),
+        status: if codex.is_ok() { "ok" } else { "warn" }.into(),
+        detail: match codex {
+            Ok(path) => format!("{} · 桌面进程 {} · 仅检查安装路径，宿主环境可能不同", path.display(), std::env::consts::ARCH),
+            Err(e) => e,
+        },
+        fix_action: String::new(),
     });
 
     // Check mounted hosts + Skill YAML frontmatter validity
@@ -1846,6 +2018,89 @@ mod logout_tests {
     use super::*;
 
     #[test]
+    fn migrate_workspace_survives_temp_cleanup_without_overwrite() {
+        let top = std::env::temp_dir().join(crate::jobs::gen_id("move"));
+        let old = top.join("temp");
+        let new = top.join("app/workspaces");
+        let core = old.join("core");
+        fs::create_dir_all(core.join(".git")).unwrap();
+        fs::write(core.join("pending.md"),"edit").unwrap();
+        let meta=serde_json::json!({"default_slug":"core","capsules":[{
+            "slug":"core","skill":"orch-test","dir":core,"repo_name":"demo/sample","repo_url":"fixture"
+        }]});
+        fs::write(old.join("capsules.json"),meta.to_string()).unwrap();
+        relocate(&old, &new).unwrap();
+        let reg = read_capsules_registry(&new.join("capsules.json")).unwrap();
+        assert!(!usable_registry(&reg,&old));
+        assert!(usable_registry(&reg,&new));
+        assert_eq!(fs::read_to_string(new.join("core/pending.md")).unwrap(),"edit");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("extra"),"untouched").unwrap();
+        relocate(&old, &new).unwrap();
+        assert!(old.join("extra").exists());
+        fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn append_project_keeps_core_and_picks_up_existing_alias() {
+        let root = std::env::temp_dir().join(crate::jobs::gen_id("attach-test"));
+        let core = root.join("identity");
+        fs::create_dir_all(&core).unwrap();
+        let registry = root.join("capsules.json");
+        let original = serde_json::json!({
+            "default_slug":"identity",
+            "capsules":[{"slug":"identity","skill":"orch-identity","skill_alias":"identity",
+                "repo_name":"alice/Orchestrator","repo_url":"fixture", "dir":core,
+                "account_id":"oauth:alice","owner_user":"alice","enabled_in_all":true}]
+        });
+        fs::write(&registry,original.to_string()).unwrap();
+        let urls = vec!["https://github.com/alice/Notebook.git".to_string()];
+        let append = |alias: &str, role: &str| append_in(
+            &root, &urls, "alice", "oauth:alice", &HashMap::new(), &HashMap::new(), true,
+            |_, dest| {
+                fs::create_dir_all(dest).unwrap();
+                fs::write(dest.join("capsule.json"), serde_json::json!({
+                    "skill_alias":alias, "role":role, "enabled_in_all":true
+                }).to_string()).unwrap();
+                Ok(())
+            });
+        assert!(append("alt", "core").is_err());
+        assert!(!append("identity", "workspace").unwrap().ok);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        assert_eq!(append("notes","workspace").unwrap().added_count, 1);
+        assert_eq!(append("notes","workspace").unwrap().added_count, 0);
+        let reg = read_capsules_registry(&registry).unwrap();
+        assert_eq!(reg.default_slug, "identity");
+        assert_eq!(reg.capsules.len(), 2);
+        assert_eq!(serde_json::to_value(&reg.capsules[0]).unwrap(), original["capsules"][0]);
+        assert_eq!(reg.capsules[1].account_id, "oauth:alice");
+        assert_eq!(reg.capsules[1].owner_user, "alice");
+        assert_eq!(registry_to_tuples(&reg)[1].1, "orch-notes");
+        assert!(root.join("notes/capsule.json").is_file());
+        let linked = |before_commit: bool| append_in(
+            &root, &["https://github.com/bob/Demo.git".into()], "bob", "oauth:bob",
+            &HashMap::new(), &HashMap::new(), true,
+            |_, dest| {
+                fs::create_dir_all(dest).unwrap();
+                fs::write(dest.join("capsule.json"), r#"{"role":"workspace"}"#).unwrap();
+                if before_commit {
+                    let mut changed = reg.clone();
+                    changed.capsules[1].enabled_in_all = false;
+                    fs::write(&registry, serde_json::to_string(&changed).unwrap()).unwrap();
+                }
+                Ok(())
+            });
+        assert!(linked(true).unwrap_err().contains("工作区已变更"));
+        assert!(!root.join("bob-demo").exists());
+        assert_eq!(linked(false).unwrap().added_count, 1);
+        let after = read_capsules_registry(&registry).unwrap();
+        assert_eq!(after.capsules[2].skill, "orch-bob-demo");
+        assert!(!after.capsules[2].enabled_in_all);
+        assert_eq!(registry_to_tuples(&after).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn missing_account_never_uses_another_token() {
         let tokens = HashMap::from([("b".into(), "token-b".into())]);
         assert!(sync_token(&tokens, "a", Some("fallback")).is_err());
@@ -1863,6 +2118,11 @@ mod logout_tests {
         fs::create_dir(&other).unwrap();
         assert!(remove_workspace(&guest, &other).is_err());
         assert!(other.exists());
+        let linked = guest.join("capsule/.git/worktrees/job");
+        fs::create_dir_all(&linked).unwrap();
+        assert!(remove_workspace(&guest, &guest).is_err());
+        assert!(linked.exists());
+        fs::remove_dir(&linked).unwrap();
         remove_workspace(&guest, &guest).unwrap();
         assert!(!guest.exists());
         fs::remove_dir_all(dir).unwrap();
