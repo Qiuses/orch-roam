@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 510" fill="none">
+<defs>
+<linearGradient id="fade" x2="0" y2="1"><stop stop-color="#32705d"/><stop offset="1" stop-color="#164236"/></linearGradient>
+<linearGradient id="mount" x2="0.4" y2="1"><stop stop-color="#498d73"/><stop offset="1" stop-color="#215546"/></linearGradient>
+<linearGradient id="folder" x2="0" y2="1"><stop stop-color="#edffc1"/><stop offset="1" stop-color="#acd98f"/></linearGradient>
+<pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#d3ffd4" opacity=".2"/></pattern>
+</defs>
+<path fill="url(#dots)" d="M0 0h600v415H0z"/>
+<g stroke="#c7f8c1" opacity=".18"><circle cx="304" cy="259" r="119"/><circle cx="304" cy="259" r="159"/><circle cx="304" cy="259" r="209"/></g>
+<circle cx="450" cy="180" r="47" fill="#d8edaa"/>
+<path fill="url(#mount)" d="M0 323Q120 214 214 257T429 248T600 181V510H0"/>
+<path fill="url(#fade)" d="M0 221C158 215 239 369 377 343S527 247 600 273V510H0"/>
+<path fill="#154b40" d="M0 451Q164 394 311 417T600 360V510H0"/>
+<path fill="#0f372f" d="M0 347Q160 305 345 418T600 416V510H0"/>
+<path stroke="#dcf7ab" stroke-width="2" stroke-dasharray="5 8" stroke-linecap="round" d="M-28 336C51 235 145 433 260 275S425 96 453 243 544 305 661 290"/>
+<g fill="#c9f5b8" stroke="#1b5446" stroke-width="5"><circle cx="117" cy="325" r="8"/><circle cx="463" cy="284" r="8"/><circle cx="340" cy="174" r="7"/></g>
+<g transform="translate(233 174) rotate(-8 70 60)">
+<path fill="#73c095" d="M0 17Q0 6 11 6H54L72 24H136Q148 24 148 36V115H0Z"/>
+<rect x="22" y="4" width="109" height="100" rx="7" fill="#e6fff0" transform="rotate(13 75 54)"/>
+<path fill="url(#folder)" d="M-3 48Q-4 38 6 38H142Q152 38 151 48L144 112Q143 122 131 122H17Q5 122 4 112Z"/>
+<g stroke="#316348" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M56 80a18 18 0 0 1 30-12l5 6m-11-1 11 1-1-11M92 83a18 18 0 0 1-30 12l-5-6m11 1-11-1 1 11"/></g>
+</g>
+<g stroke="#daf7bc" stroke-width="2"><path d="M147 172h16m-8-8v16M396 307h14m-7-7v14M378 95h9m-4-5v10"/></g>
+</svg>

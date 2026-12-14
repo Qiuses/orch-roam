@@ -1,0 +1,10 @@
+const {spawnSync}=require('node:child_process')
+const assert=require('node:assert/strict')
+const input=['initialize','tools/list','ping'].map((method,index)=>JSON.stringify({jsonrpc:'2.0',id:index+1,method,params:{protocolVersion:'2025-06-18'}})).join('\n')+'\n'
+const p=spawnSync(process.argv[2],['--mcp'],{input,encoding:'utf8',timeout:10000})
+assert.equal(p.status,0,p.stderr||String(p.error))
+const [hello,list,pong]=p.stdout.trim().split('\n').map(s=>JSON.parse(s).result)
+assert.equal(hello.serverInfo.name,'orchroam-next')
+assert.deepEqual(list.tools.map(t=>t.name).sort(),['orch_conflict','orch_files','orch_libraries','orch_move','orch_open','orch_read','orch_resolve','orch_turn','orch_write'])
+assert.deepEqual(pong,{})
+console.log(hello.serverInfo, 'MCP handshake and all tools verified')
